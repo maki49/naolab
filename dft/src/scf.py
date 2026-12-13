@@ -1,5 +1,6 @@
-"""A compact closed-shell LCAO self-consistency loop in Ry and Bohr."""
+"""A compact scalar LCAO self-consistency loop in Ry and Bohr."""
 from collections import deque
+import warnings
 
 import numpy as np
 from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential, cuda_available
@@ -13,7 +14,9 @@ from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
 from lr.parallel import configure_device, get_comm, map_tasks, root_call
 from xc import gga_potential, ground_state_xc
+from xc.core import CoreCharge
 from .inputs import System
+from .occupations import occupations
 
 
 def _normalize(rho, ne, dv, domain):
@@ -31,21 +34,24 @@ def _initial_density(g, fft):
     return fft.field(sf*np.exp(-.5*fft.g2)*fft.keep).real/dv
 
 
-def _potential(g, rho, fft, libxc):
+def _potential(g, rho, core, fft, libxc):
     spectrum = fft.spectrum(rho)
     vh = fft.field(fft.kernel*spectrum).real
+    total = rho + core
     sigma = None
     if g.functional == "pbe":
         ig = 1j*fft.g*fft.keep[..., None]
+        if g.nlcc:
+            spectrum = fft.spectrum(total)
         grad = fft.field(ig*spectrum[..., None]).real
         sigma = np.sum(grad**2, axis=-1)
-    eps, vr, vs = ground_state_xc(rho, sigma, g.functional, libxc)
+    eps, vr, vs = ground_state_xc(abs(total), sigma, g.functional, libxc)
     if sigma is None:
         vxc = vr
     else:
         def divergence(flux):
             return fft.field(np.sum(ig*fft.spectrum(flux), axis=-1)).real
-        vxc = gga_potential(rho, grad, sigma, (vr, vs), divergence)
+        vxc = gga_potential(total, grad, sigma, (vr, vs), divergence)
     return vh, 2*vxc, 2*eps
 
 
@@ -79,8 +85,10 @@ class _Orbitals:
                                    device=device, grid_slice=domain.real_slice)
         self.offsets = np.cumsum([0]+[len(basis.orbital_indices(it)) for it in g.species])
         self.nbands = g.nbands or self.grid.nao
-        if not g.ne//2 <= self.nbands <= self.grid.nao:
+        if not (g.ne <= 2*self.nbands and 0 < self.nbands <= self.grid.nao):
             raise ValueError("Require occupied band count <= nbands <= AO count")
+        if g.smearing != "fixed" and g.ne == 2*self.nbands:
+            raise ValueError("Increase nbands to include empty bands for smearing")
         self.gamma = len(g.k) == 1 and np.all(g.k == 0.)
 
         def core():
@@ -102,7 +110,7 @@ class _Orbitals:
         h = self.h0 + self.project(potential)
         # Keep one conduction band for the gap check even if only occupied
         # states were requested. The Cholesky factors stay on the k owner.
-        n = max(self.nbands, min(self.g.ne//2+1, self.grid.nao))
+        n = min(self.grid.nao, self.nbands + int(self.g.ne == 2*self.nbands))
 
         def diagonalize(k):
             if k not in self.transform:
@@ -115,9 +123,10 @@ class _Orbitals:
         pairs = map_tasks(self.comm, len(h), diagonalize)
         return tuple(map(np.asarray, zip(*pairs)))
 
-    def charge(self, coeff):
-        occupied = coeff[:, :, :self.g.ne//2]
-        dm = 2*self.g.weights[:, None, None]*(occupied @ occupied.conj().transpose(0, 2, 1))
+    def charge(self, coeff, occupation):
+        n = np.flatnonzero(np.any(occupation != 0, axis=0))[-1]+1
+        c = coeff[:, :, :n]
+        dm = self.g.weights[:, None, None]*((c*occupation[:, None, :n]) @ c.conj().transpose(0, 2, 1))
         if self.gamma:
             rho = density(self.grid, dm[0], symmetric=True)
         else:
@@ -127,7 +136,7 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
-    """Run a neutral fixed-occupation LDA/PBE SCF from INPUT, STRU, KPT and basis files.
+    """Run a neutral scalar LDA/PBE SCF from INPUT, STRU, KPT and basis files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
     All ranks receive the final arrays, including normalized density in e/Bohr^3,
@@ -152,22 +161,28 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
     ionic = LocalIonicPotential(g.lattice, g.sites, g.species, g.mesh, g.upf, g.cutoff,
                                 pseudo_rcut=g.rcut, fft=domain)
     eion = root_call(comm, lambda: ion_energy(g.lattice, g.sites, g.charges))
+    core = 0.
+    if g.nlcc:
+        forms = CoreCharge(fft, abs(np.linalg.det(g.lattice)), g.upf, g.rcut)
+        core = forms.density(g.sites, g.species)
     nocc = g.ne//2
     rho = _normalize(_initial_density(g, fft), g.ne, dv, domain)
     mixer = _Pulay(domain, g.beta)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
-        vh, vxc, eps = _potential(g, rho, fft, libxc)
+        vh, vxc, eps = _potential(g, rho, core, fft, libxc)
         eig, coeff = orbitals.solve(ionic.field + vh + vxc)
-        out = orbitals.charge(coeff)
+        occ, fermi, demet = occupations(eig, g.weights, g.ne, g.smearing, g.width)
+        out = orbitals.charge(coeff, occ[:, :orbitals.nbands])
         delta = out-rho
         residual = (dv/g.ne)*domain.sum(np.abs(delta).sum())
-        band = 2*g.weights @ eig[:, :nocc].sum(axis=1)
+        band = g.weights @ (occ*eig).sum(axis=1)
         # Remove the input Hartree and XC potential counted in the occupied
         # eigenvalues, then add the corresponding energy functionals.
-        eh, exc, deband = dv*domain.sum(np.array([.5*np.sum(rho*vh), np.sum(rho*eps),
+        eh, exc, deband = dv*domain.sum(np.array([.5*np.sum(rho*vh), np.sum((rho+core)*eps),
                                                 -np.sum(out*(vh+vxc))]))
-        energy = band + deband + eh + exc + eion
+        internal = band + deband + eh + exc + eion
+        energy = internal + demet
         energies.append(energy)
         residuals.append(residual)
         if verbose and not comm.rank:
@@ -177,16 +192,21 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
         rho = _normalize(mixer.step(rho, delta), g.ne, dv, domain)
 
     converged = bool(residual < g.tol)
-    if converged and eig.shape[1] > nocc and eig[:, nocc].min() <= eig[:, nocc-1].max()+1e-9:
+    if converged and g.smearing == "fixed" and eig.shape[1] > nocc and eig[:, nocc].min() <= eig[:, nocc-1].max()+1e-9:
         raise ValueError("The converged bands have no insulating gap for fixed occupations")
+    if g.smearing != "fixed" and np.max(abs(occ[:, -1])) > 1e-5 and not comm.rank:
+        warnings.warn("Highest band has appreciable occupation. Check nbands and the AO basis", RuntimeWarning)
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=0)
     eig = eig[:, :orbitals.nbands]
-    occupations = np.zeros_like(eig)
-    occupations[:, :nocc] = 2.
-    return dict(energy_Ry=energy, band_Ry=band, double_counting_Ry=deband,
+    result = dict(energy_Ry=energy, free_energy_Ry=energy, internal_energy_Ry=internal,
+                smearing_Ry=demet, fermi_Ry=fermi, smearing_method=g.smearing, smearing_sigma_Ry=g.width,
+                nlcc=g.nlcc, band_Ry=band, double_counting_Ry=deband,
                 hartree_Ry=eh, xc_Ry=exc, ewald_Ry=eion, eigenvalues_Ry=eig,
-                coefficients=coeff, occupations=occupations, density=out, nelec=g.ne,
+                coefficients=coeff, occupations=occ[:, :orbitals.nbands], density=out, nelec=g.ne,
                 kpoints=g.k, weights=g.weights, functional=g.functional, mesh=np.array(g.mesh),
                 lattice=g.lattice, sites=g.sites, converged=converged, iterations=iteration,
                 residual=residual, residuals=np.asarray(residuals), energies_Ry=np.asarray(energies))
+    if g.smearing == "fd":
+        result["entropy_kB"] = -demet/g.width
+    return result

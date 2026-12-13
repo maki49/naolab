@@ -17,11 +17,13 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = ("h2", "water", "si")
 
 
-def prepare(case, name):
+def prepare(case, name, pp_orb=None):
     """Create inputs only. Reference output lives in a separate directory."""
     case.mkdir(parents=True)
     pp = ROOT/"tests/PP_ORB"
-    if name == "si":
+    if name in ("si", "si-core", "al"):
+        if name != "si":
+            pp = pp_orb.resolve()
         source = ROOT/"dft/examples/si"
         fields = read_input(source/"INPUT")
     else:
@@ -32,25 +34,49 @@ def prepare(case, name):
             source = ROOT/"tests/08_RI/lr_tddft_lda_s1_gamma"
             fields.update(nbands=10, gamma_only=1, dft_functional="pbe", ecutwfc=10,
                           nx=64, ny=64, nz=64, mixing_beta=.4)
+    if name == "al":
+        fields.update(nbands=10, smearing_method="fd", smearing_sigma=.025)
     fields.update(suffix="test", pseudo_dir=pp, orbital_dir=pp, scf_thr="1e-10",
                   out_wfc_lcao=1, out_chg="1 12", ks_solver="scalapack_gvx")
     data = "INPUT_PARAMETERS\n" + "".join(f"{key} {val}\n" for key, val in fields.items())
     (case/"INPUT").write_text(data)
     for f in ("KPT", "STRU"):
         (case/f).write_bytes((source/f).read_bytes())
+    if name == "si-core":
+        stru = (case/"STRU").read_text().replace("Si_ONCV_PBE-1.0.upf", "Si_dojo_nsoc.upf")
+        (case/"STRU").write_text(stru)
+    if name == "al":
+        (case/"KPT").write_text("K_POINTS\n0\nGamma\n3 3 3 0 0 0\n")
+        (case/"STRU").write_text("""ATOMIC_SPECIES
+Al 26.98 Al.PD04.PBE.UPF
+NUMERICAL_ORBITAL
+Al_gga_8au_100Ry_4s4p1d.orb
+LATTICE_CONSTANT
+7.65
+LATTICE_VECTORS
+0 .5 .5
+.5 0 .5
+.5 .5 0
+ATOMIC_POSITIONS
+Direct
+Al
+0
+1
+0 0 0 1 1 1
+""")
 
 
-def generate(work, executable):
-    for name in CASES:
+def generate(work, executable, cases, pp_orb):
+    for name in cases:
         ref = work/name/"abacus"
-        prepare(ref, name)
+        prepare(ref, name, pp_orb)
         with (ref/"scf.log").open("w") as stream:
             subprocess.run([executable], cwd=ref, stdout=stream, stderr=subprocess.STDOUT, check=True)
 
 
-def compare(work, name, comm, device, libxc):
+def compare(work, name, comm, device, libxc, pp_orb=None):
     case = work/name/"inputs"
-    root_call(comm, lambda: prepare(case, name) if not case.exists() else None)
+    root_call(comm, lambda: prepare(case, name, pp_orb) if not case.exists() else None)
     if (case/"OUT.test").exists():
         raise ValueError(f"Use a clean input directory for naolab: {case}")
     data = run_scf(case, comm=comm, device=device, libxc=libxc)
@@ -70,11 +96,19 @@ def compare(work, name, comm, device, libxc):
     else:
         bands = [read_k_wavefunctions(out/f"wfk{i+1}_nao.txt") for i in range(len(k))]
     reference = np.array([b[1] for b in bands])
+    occ = np.array([b[2] for b in bands])/w[:, None]
+    np.testing.assert_allclose(data["occupations"], occ, atol=1e-6, rtol=0)
+    if data["smearing_method"] != "fixed":
+        for key, label in (("fermi_Ry", "E_Fermi"), ("smearing_Ry", "E_entropy(-TS)")):
+            value = float(re.findall(r"^\s*" + re.escape(label) + r"\s+(\S+)", log, re.MULTILINE)[-1])
+            np.testing.assert_allclose(data[key], value, atol=1e-6, rtol=0)
     ref_density = read_cube(out/"chg.cube")
     stru = read_stru(case/"STRU")
     lattice, sites, species = cell_geometry(stru)
-    basis = load_orbitals([ROOT/"tests/PP_ORB"/el["orb_file"] for el in stru["species"]])
-    metric = overlap_matrices(basis, lattice, sites, species, k)
+    basis = load_orbitals([Path(read_input(case/"INPUT")["orbital_dir"])/el["orb_file"] for el in stru["species"]])
+    # Automatic KPT.info is rounded to eight decimals. Test orthogonality
+    # at the actual input points after comparing their ordering above.
+    metric = overlap_matrices(basis, lattice, sites, species, data["kpoints"])
     c = data["coefficients"]
     np.testing.assert_allclose(c.conj().swapaxes(-1, -2) @ metric @ c,
                                np.broadcast_to(np.eye(c.shape[2]), (len(k), c.shape[2], c.shape[2])),
@@ -99,11 +133,13 @@ if __name__ == "__main__":
     reference.add_argument("--reuse", action="store_true", help="Read existing ABACUS references")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--libxc")
+    parser.add_argument("--nlcc-pp-orb", type=Path, help="Include Si NLCC and metallic Al using ABACUS tests/PP_ORB")
     args = parser.parse_args()
+    cases = CASES + (("si-core", "al") if args.nlcc_pp_orb else ())
     comm = get_comm()
     if args.abacus:
         if comm.size != 1:
             parser.error("Generate references in serial, then pass --reuse under MPI")
-        generate(args.work, args.abacus.resolve())
-    for name in CASES:
-        compare(args.work, name, comm, args.device, args.libxc)
+        generate(args.work, args.abacus.resolve(), cases, args.nlcc_pp_orb)
+    for name in cases:
+        compare(args.work, name, comm, args.device, args.libxc, args.nlcc_pp_orb)

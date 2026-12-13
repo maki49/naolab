@@ -61,7 +61,7 @@ class GroundStateTest(unittest.TestCase):
             prepare(case, "h2")
             path = case/"INPUT"
             defaults = path.read_text()
-            for option in ("nspin 2", "smearing_method gauss", "nelec 1", "noncolin true"):
+            for option in ("nspin 2", "smearing_method bad", "nelec 1", "noncolin true"):
                 path.write_text(defaults + option + "\n")
                 with self.assertRaises(ValueError):
                     System(case)

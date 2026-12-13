@@ -1,10 +1,12 @@
-"""ABACUS inputs for neutral closed-shell LCAO calculations."""
+"""ABACUS inputs for neutral scalar LCAO calculations."""
 from pathlib import Path
 
 import numpy as np
 from scipy.fft import next_fast_len
 
 from abacus_io import cell_geometry, read_input, read_stru, read_upf_header
+from xc.core import has_core
+from .occupations import smearing_settings
 
 
 def read_kpoints(path):
@@ -62,8 +64,7 @@ class System:
                 raise ValueError(f"Unsupported SCF option {key}")
         if int(inp.get("nspin", 1)) != 1 or inp.get("vdw_method", "none").lower() != "none":
             raise ValueError("Use nspin 1 without dispersion corrections")
-        if inp.get("smearing_method", "fixed").lower() != "fixed":
-            raise ValueError("Only fixed occupations of a closed-shell insulator are supported")
+        self.smearing, self.width = smearing_settings(inp)
         if float(inp.get("kspacing", 0)) != 0:
             raise ValueError("Specify a KPT file instead of kspacing")
 
@@ -76,15 +77,17 @@ class System:
                 raise FileNotFoundError(path)
         headers = [read_upf_header(path) for path in self.upf]
         for header, path in zip(headers, self.upf):
-            if (header.get("pseudo_type") != "NC" or header.get("has_so", "F").lower() not in off
-                    or header.get("core_correction", "").lower() not in off):
-                raise ValueError(f"Use a scalar NC UPF2 without NLCC or SOC: {path}")
+            if header.get("pseudo_type") != "NC" or header.get("has_so", "F").lower() not in off:
+                raise ValueError(f"Use a scalar NC UPF2 without SOC: {path}")
+        self.nlcc = any(has_core(p) for p in self.upf)
         self.charges = np.array([float(h["z_valence"]) for h in headers])[self.species]
         self.ne = round(self.charges.sum())
         nelec = float(inp.get("nelec", 0)) or self.ne
-        if (self.ne <= 0 or self.ne % 2 or abs(self.ne-self.charges.sum()) > 1e-8
+        if (self.ne <= 0 or abs(self.ne-self.charges.sum()) > 1e-8
                 or abs(nelec-self.ne) > 1e-8 or float(inp.get("nelec_delta", 0)) != 0):
-            raise ValueError("A neutral cell with an even number of electrons is required")
+            raise ValueError("A neutral cell with an integer electron count is required")
+        if self.smearing == "fixed" and self.ne % 2:
+            raise ValueError("An odd electron count requires smearing for nspin 1")
         xc = inp.get("dft_functional", "default").lower()
         if xc == "default":
             names = {h["functional"].strip().lower() for h in headers}
