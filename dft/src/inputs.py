@@ -1,0 +1,111 @@
+"""ABACUS inputs for neutral closed-shell LCAO calculations."""
+from pathlib import Path
+
+import numpy as np
+from scipy.fft import next_fast_len
+
+from abacus_io import cell_geometry, read_input, read_stru, read_upf_header
+
+
+def read_kpoints(path):
+    """Return an unreduced ABACUS mesh in fractional coordinates and unit-sum weights."""
+    rows = [line.partition("#")[0].partition("//")[0].split() for line in path.read_text().splitlines()]
+    rows = [row for row in rows if row]
+    if len(rows) < 4 or rows[0][0].upper() not in ("K_POINTS", "KPOINTS"):
+        raise ValueError(f"Invalid KPT file {path}")
+    nk, kind = int(rows[1][0]), rows[2][0].lower()
+    if nk == 0 and kind in ("gamma", "mp", "monkhorst-pack"):
+        mesh = np.array(rows[3][:3], int)
+        shift = np.array(rows[3][3:6], float) if len(rows[3]) > 3 else np.zeros(3)
+        if mesh.size != 3 or shift.size != 3 or np.any(mesh <= 0):
+            raise ValueError("Specify three positive mesh dimensions and three optional shifts")
+        # ABACUS enumerates x fastest and uses half-step shifts for MP.
+        points = np.indices(mesh[::-1])[::-1].reshape(3, -1).T
+        if kind != "gamma":
+            shift = (shift + 1 - mesh)/2
+        k, w = (points + shift)/mesh, np.ones(len(points))
+        k[abs(k) < 1e-10] = 0.
+    elif nk > 0 and kind == "direct":
+        raw = np.array([row[:4] for row in rows[3:3+nk]], float)
+        if raw.shape != (nk, 4):
+            raise ValueError(f"Expected {nk} Direct k points with weights")
+        k, w = raw[:, :3], raw[:, 3]
+    else:
+        raise ValueError("Use Gamma or Monkhorst-Pack mesh, or explicit weighted Direct points")
+    if not (np.isfinite(k).all() and np.isfinite(w).all() and (w > 0).all()):
+        raise ValueError("Require finite k points with positive weights")
+    return k, w/w.sum()
+
+
+def _mesh(inp, lattice, cutoff):
+    mesh = tuple(int(inp.get(key, 0)) for key in ("nx", "ny", "nz"))
+    if not any(mesh):
+        # Bound all reciprocal lattice vectors with |G|² <= cutoff.
+        limits = np.floor(np.sqrt(cutoff)*np.linalg.norm(lattice, axis=1)/(2*np.pi)).astype(int)
+        return tuple(next_fast_len(2*n+1, real=True) for n in limits)
+    if min(mesh) <= 0:
+        raise ValueError("Supply all of nx, ny, nz as positive integers")
+    return mesh
+
+
+class System:
+    """Read the geometry, numerical basis, scalar pseudopotentials and SCF controls."""
+    def __init__(self, case):
+        case = Path(case)
+        inp = read_input(case/"INPUT")
+        if inp.get("calculation", "scf").lower() != "scf" or inp.get("basis_type", "lcao").lower() != "lcao":
+            raise ValueError("Expected calculation scf and basis_type lcao")
+        off = ("0", "f", "false", ".false.")
+        for key in ("lspinorb", "noncolin", "dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
+                    "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
+            if inp.get(key, "0").lower() not in off:
+                raise ValueError(f"Unsupported SCF option {key}")
+        if int(inp.get("nspin", 1)) != 1 or inp.get("vdw_method", "none").lower() != "none":
+            raise ValueError("Use nspin 1 without dispersion corrections")
+        if inp.get("smearing_method", "fixed").lower() != "fixed":
+            raise ValueError("Only fixed occupations of a closed-shell insulator are supported")
+        if float(inp.get("kspacing", 0)) != 0:
+            raise ValueError("Specify a KPT file instead of kspacing")
+
+        stru = read_stru(case/inp.get("stru_file", "STRU"))
+        self.lattice, self.sites, self.species = cell_geometry(stru)
+        self.orbitals = [case/inp.get("orbital_dir", ".")/el["orb_file"] for el in stru["species"]]
+        self.upf = [case/inp.get("pseudo_dir", ".")/el["pp_file"] for el in stru["species"]]
+        for path in self.orbitals + self.upf:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        headers = [read_upf_header(path) for path in self.upf]
+        for header, path in zip(headers, self.upf):
+            if (header.get("pseudo_type") != "NC" or header.get("has_so", "F").lower() not in off
+                    or header.get("core_correction", "").lower() not in off):
+                raise ValueError(f"Use a scalar NC UPF2 without NLCC or SOC: {path}")
+        self.charges = np.array([float(h["z_valence"]) for h in headers])[self.species]
+        self.ne = round(self.charges.sum())
+        nelec = float(inp.get("nelec", 0)) or self.ne
+        if (self.ne <= 0 or self.ne % 2 or abs(self.ne-self.charges.sum()) > 1e-8
+                or abs(nelec-self.ne) > 1e-8 or float(inp.get("nelec_delta", 0)) != 0):
+            raise ValueError("A neutral cell with an even number of electrons is required")
+        xc = inp.get("dft_functional", "default").lower()
+        if xc == "default":
+            names = {h["functional"].strip().lower() for h in headers}
+            if len(names) != 1:
+                raise ValueError("Choose dft_functional explicitly when the UPFs disagree")
+            xc, = names
+        self.functional = "lda" if xc == "pz" else xc
+        if self.functional not in ("lda", "pbe"):
+            raise ValueError("Supported functionals are LDA (PZ) and PBE")
+
+        if inp.get("gamma_only", "0").lower() in ("1", "true", "t", ".true."):
+            self.k, self.weights = np.zeros((1, 3)), np.ones(1)
+        else:
+            self.k, self.weights = read_kpoints(case/inp.get("kpoint_file", "KPT"))
+        self.cutoff = float(inp.get("ecutrho", 0)) or 4*float(inp.get("ecutwfc", 50))
+        self.rcut = float(inp.get("pseudo_rcut", 15))
+        self.nbands = int(inp.get("nbands", 0))
+        self.maxiter = int(inp.get("scf_nmax", 100))
+        self.tol = float(inp.get("scf_thr", 1e-8))
+        self.beta = float(inp.get("mixing_beta", .5))
+        if not (self.maxiter > 0 and self.tol > 0 and self.cutoff > 0 and 0 < self.beta <= 1
+                and np.isfinite((self.tol, self.cutoff)).all()):
+            raise ValueError("Require positive scf_nmax, scf_thr, cutoff and 0 < mixing_beta <= 1")
+        self.mesh = _mesh(inp, self.lattice, self.cutoff)

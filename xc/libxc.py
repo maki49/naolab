@@ -1,6 +1,7 @@
 """Unpolarized derivatives of the XC energy density in Hartree atomic units."""
 import ctypes as ct
 from ctypes.util import find_library
+from functools import lru_cache
 
 import numpy as np
 
@@ -10,7 +11,13 @@ _array = np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")
 _ptr = ct.c_void_p
 
 
-def _coefficients(rho, sigma, functional, library, order, threshold, parameters=None):
+@lru_cache(maxsize=None)
+def _library(path):
+    # Resolve the shared object once per process. Each evaluation owns its functional.
+    return ct.CDLL(str(path or find_library("xc") or "libxc.so"))
+
+
+def _coefficients(rho, sigma, functional, library, order, threshold, parameters=None, *, energy=False):
     """Return density derivatives through order, ordered by the number of sigma derivatives."""
     if order not in (1, 2, 3):
         raise ValueError("Libxc derivative order must be 1, 2 or 3")
@@ -24,7 +31,7 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
         inputs.append(sigma)
         family = "gga"
 
-    lib = ct.CDLL(str(library or find_library("xc") or "libxc.so"))
+    lib = _library(library)
     lib.xc_func_alloc.restype = _ptr
     lib.xc_func_init.argtypes = (_ptr, ct.c_int, ct.c_int)
     lib.xc_func_end.argtypes = lib.xc_func_free.argtypes = (_ptr,)
@@ -55,6 +62,9 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
             result = []
             for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
                 count = degree + 1 if sigma is not None else 1
+                if energy and degree == 1:
+                    name = "exc_vxc"
+                    count += 1
                 fields = [np.empty_like(rho) for _ in range(count)]
                 call = getattr(lib, f"xc_{family}_{name}")
                 call.argtypes = [_ptr, ct.c_size_t] + [_array] * (len(inputs) + count)
@@ -66,6 +76,31 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
             lib.xc_func_end(func)
     finally:
         lib.xc_func_free(func)
+
+
+def ground_state_xc(rho, sigma, functional, libxc=None):
+    """Energy per electron, v_rho and v_sigma in Hartree units for the scalar SCF.
+
+    ABACUS's built-in PBE switches off the gradient correction in the
+    low-density or small-gradient limit. Retain the uniform-gas energy there.
+    """
+    if functional in ("lda", "pz"):
+        if sigma is not None:
+            raise ValueError("Pass sigma=None for LDA")
+        ids = (1, 9)  # Slater exchange, Perdew-Zunger correlation
+    elif functional == "pbe":
+        if sigma is None:
+            raise ValueError("PBE needs the squared density gradient")
+        if np.shape(sigma) != np.shape(rho):
+            raise ValueError("rho and sigma must have the same grid shape")
+        active = (np.asarray(rho) > 1e-6) & (np.asarray(sigma) >= 1e-10)
+        sigma = np.where(active, sigma, 0.)
+        ids = (101, 130)
+    else:
+        raise ValueError(f"Unsupported ground-state XC functional {functional}")
+    x, c = (_coefficients(rho, sigma, fid, libxc, 1, 1e-10, energy=True) for fid in ids)
+    total = [left + right for left, right in zip(x, c)]
+    return total[0], total[1], np.where(active, total[2], 0.) if sigma is not None else None
 
 
 def derivatives_lda(density, library=None, order=3, *, density_cutoff=0., density_threshold=1e-14):

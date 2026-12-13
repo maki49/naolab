@@ -56,67 +56,82 @@ def full_velocity(h, s, dh, ds, r, *, hermitian=True):
     return .5*(v + _adjoint(v)) if hermitian else v
 
 
-def _phases(lattice, kpoints, shifts):
+def _phases(lattice, kpoints, shifts, derivatives):
     phase = np.exp(2j*np.pi*(kpoints @ shifts.T))
-    return phase, 1j*phase[:, None, :]*(shifts @ lattice).T
+    grad = 1j*phase[:, None, :]*(shifts @ lattice).T if derivatives else None
+    return phase, grad
 
 
 def _fold(values, phase, derivative):
     return (np.einsum("kr,rij->kij", phase, values),
-            np.einsum("kar,rij->kaij", derivative, values))
+            np.einsum("kar,rij->kaij", derivative, values) if derivative is not None else None)
 
 
 def fold_with_derivatives(blocks, lattice, kpoints, offsets):
     """Fold sparse (i,j,R) blocks into M(k) and dM/dk in the cell-phase convention."""
+    return fold_blocks(blocks, lattice, kpoints, offsets, derivatives=True)
+
+
+def fold_blocks(blocks, lattice, kpoints, offsets, *, derivatives=False):
+    """Fold oriented (i,j,R) blocks, optionally returning the Cartesian k derivatives."""
     slices = _atom_slices(offsets)
     nk, nao = len(kpoints), offsets[-1]
     matrix = np.zeros((nk, nao, nao), complex)
-    derivative = np.zeros((nk, 3, nao, nao), complex)
+    derivative = np.zeros((nk, 3, nao, nao), complex) if derivatives else None
     phases = {}
     for (i, j, shift), block in blocks.items():
         if shift not in phases:
-            phases[shift] = _phases(lattice, kpoints, np.array([shift]))
+            phases[shift] = _phases(lattice, kpoints, np.array([shift]), derivatives)
         phase, grad = phases[shift]
         matrix[:, slices[i], slices[j]] += phase[:, :, None]*block
-        derivative[:, :, slices[i], slices[j]] += grad[..., None]*block
-    return matrix, derivative
+        if derivatives:
+            derivative[:, :, slices[i], slices[j]] += grad[..., None]*block
+    return (matrix, derivative) if derivatives else matrix
 
 
-def core_matrices(tables, lattice, sites, species, kpoints):
-    """T+Vnl, S and their Cartesian k derivatives. Only the Bloch phases depend on k."""
+def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True):
+    """T+Vnl, S and optionally their Cartesian k derivatives. Only Bloch phases depend on k."""
     channels = [tables.orbitals[it] for it in species]
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
     s = np.empty((nk, nao, nao), complex)
-    ds = np.empty((nk, 3, nao, nao), complex)
-    h, dh = np.zeros_like(s), np.zeros_like(ds)
+    h = np.zeros_like(s)
+    if derivatives:
+        ds = np.empty((nk, 3, nao, nao), complex)
+        dh = np.zeros_like(ds)
     for j, jt in enumerate(species):
         ket = tables.projector_channels[jt]
         b = np.zeros((nk, nao, len(ket)), complex)
-        db = np.zeros((nk, 3, nao, len(ket)), complex)
+        if derivatives:
+            db = np.zeros((nk, 3, nao, len(ket)), complex)
         for i, it in enumerate(species):
             u, w = slices[i], slices[j]
             delta = sites[j] - sites[i]
             reach = tables.basis.rcut_max(it)
             shifts, dr = _images(lattice, delta, reach + tables.basis.rcut_max(jt))
-            phase = _phases(lattice, kpoints, shifts)
+            phase = _phases(lattice, kpoints, shifts, derivatives)
             overlap, _ = tables.s.calculate_batch(channels[i], channels[j], dr)
-            s[:, u, w], ds[:, :, u, w] = _fold(overlap, *phase)
+            s[:, u, w], grad_s = _fold(overlap, *phase)
             kinetic, _ = tables.t.calculate_batch(channels[i], channels[j], dr)
             t, dt = _fold(kinetic, *phase)
             h[:, u, w] += t
-            dh[:, :, u, w] += dt
+            if derivatives:
+                ds[:, :, u, w] = grad_s
+                dh[:, :, u, w] += dt
             if len(ket):
                 shifts, dr = _images(lattice, delta, reach + tables.beta.rcut_max(jt))
                 values, _ = tables.b.calculate_batch(channels[i], ket, dr)
-                b[:, u], db[:, :, u] = _fold(values, *_phases(lattice, kpoints, shifts))
+                b[:, u], grad_b = _fold(values, *_phases(lattice, kpoints, shifts, derivatives))
+                if derivatives:
+                    db[:, :, u] = grad_b
         if len(ket):
             bd = b @ np.asarray(tables.info[jt].coupling)
-            term = bd[:, None] @ _adjoint(db)
             # Keep nonlocal contributions to all AO pairs, including disjoint AOs.
             h += bd @ _adjoint(b)
-            dh += term + _adjoint(term)
-    return h, s, dh, ds
+            if derivatives:
+                term = bd[:, None] @ _adjoint(db)
+                dh += term + _adjoint(term)
+    return (h, s, dh, ds) if derivatives else (h, s)
 
 
 def position_matrices(tables, lattice, sites, species, kpoints):

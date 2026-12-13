@@ -1,8 +1,10 @@
 # 交换关联势与响应核
 
-LR 和 DFPT 共用 `xc`。它返回 Hartree 单位的非自旋极化 Libxc 导数，并在 Γ 点和有限动量使用同一个 GGA 核收缩。调用方提供对应波矢的梯度、散度，另行处理自旋因子和 Ry 单位换算。[Libxc 导数](libxc.py) · [格点响应](response.py)
+DFT、LR 和 DFPT 共用 `xc`。它返回 Hartree 单位的非自旋极化 Libxc 能量和导数，并在 Γ 点和有限动量使用同一个 GGA 核收缩。调用方提供对应波矢的梯度、散度，另行处理自旋因子和 Ry 单位换算。[Libxc 接口](libxc.py) · [格点响应](response.py)
 
 ## Libxc 接口
+
+[`ground_state_xc(rho, sigma, functional)`](libxc.py) 用于[基态自洽](../dft/README.md)，返回每电子能 $\epsilon_{\rm xc}$ 以及能量密度 $e=\rho\epsilon_{\rm xc}$ 的导数 $e_\rho,e_\sigma$。LDA 取 `sigma=None`，最后一项返回 `None`。PBE 在低密度或小梯度区只保留均匀电子气部分。
 
 `derivatives_lda` 将 Slater 交换与 PZ81 相关逐阶相加。`pbe_coefficients` 和 `hse_coefficients` 的输入为同形的 $\rho$ 和 $\sigma=|\nabla\rho|^2$，各阶输出按对 $\sigma$ 求导的次数从少到多排列。第三阶需要支持 KXC 的 Libxc。函数默认查找系统动态库，也可在支持的命令行入口传 `--libxc /path/to/libxc.so`。
 

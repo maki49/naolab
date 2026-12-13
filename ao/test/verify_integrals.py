@@ -41,8 +41,8 @@ def check(pp_orb):
     dk = 1e-6
     for a in range(3):
         delta = dk*lattice[:, a]/(2*np.pi)
-        hp, sp, *_ = core_matrices(tables, lattice, sites, species, kpoints+delta)
-        hm, sm, *_ = core_matrices(tables, lattice, sites, species, kpoints-delta)
+        hp, sp = core_matrices(tables, lattice, sites, species, kpoints+delta, derivatives=False)
+        hm, sm = core_matrices(tables, lattice, sites, species, kpoints-delta, derivatives=False)
         compare(f"dS/dk_{a} vs Cartesian difference", dsdk[:, a], (sp-sm)/(2*dk), 1e-8)
         compare(f"d(T+Vnl)/dk_{a} vs Cartesian difference", dhdk[:, a], (hp-hm)/(2*dk), 1e-8)
     vel = semilocal_velocity(tables, lattice, sites, species, kpoints)

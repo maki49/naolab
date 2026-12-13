@@ -1,6 +1,6 @@
 # 数值原子轨道积分
 
-`ao` 为 [LR](../lr/README.md) 和 [DFPT](../dfpt/README.md) 提供双中心积分、实空间格点积分、位置和速度矩阵。底层的 `ModuleNAO`、`ModuleGint` 和可选的 `ModuleRI` 来自 [pyabacus-int](https://github.com/maki49/pyabacus-int)。
+`ao` 为 [DFT](../dft/README.md)、[LR](../lr/README.md) 和 [DFPT](../dfpt/README.md) 提供双中心积分、实空间格点积分、位置和速度矩阵。底层的 `ModuleNAO`、`ModuleGint` 和可选的 `ModuleRI` 来自 [pyabacus-int](https://github.com/maki49/pyabacus-int)。
 
 ## 安装
 
@@ -23,7 +23,7 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
     -Ccmake.define.LIBCOMM_DIR="$HOME/LibComm"
 ```
 
-安装、下列数值对照和 C++ 计时均可在本仓库完成。生成新的 SCF 基态或原生参考时才需要相应的 ABACUS 可执行文件。[测试数据与单元测试](../tests/README.md)
+安装、下列数值对照和 C++ 计时均可在本仓库完成。[标量 SCF](../dft/README.md) 可直接运行。为现有响应程序生成 ABACUS 基态文件或原生参考时需要相应的 ABACUS 可执行文件。[测试数据与单元测试](../tests/README.md)
 
 ## 共用 AO 积分
 
@@ -31,6 +31,7 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 
 | 入口 | 输入与返回值 |
 |---|---|
+| `core_matrices(..., derivatives=False)`、`fold_blocks(...)` | 分别返回 $T(k)+V_{\rm nl}(k)$ 与 $S(k)$，以及由实空间原子对块折叠出的 $M(k)$。基态可省去 $k$ 导数的计算和存储。 |
 | `position_blocks(tables, lattice, sites, species, projectors=False)` | 以 $(i,j,R)$ 为键返回形状为 `(3,ni,nj)` 的 $\langle\phi_{i0}\vert\mathbf r\vert\phi_{jR}\rangle$，单位为 Bohr。设置 `projectors=True` 将 ket 换成 $\beta_{jR}$。 |
 | `overlap_matrices(..., ket_center_derivative=True)` | 返回 $S(k)$ 和固定 bra 的 $\langle\chi_{\mu k}\vert\partial_{\tau_{\nu\alpha}}\chi_{\nu k}\rangle$，后者形状为 `(nk,3,nao,nao)`。省略开关时只算 $S(k)$。 |
 | `nonlocal_matrices(tables, lattice, sites, species, kpoints)` | 用 `TwoCenter(basis, upf)` 的 AO–投影子表逐中心累加 $V_{\rm nl}(k)=\sum_I B_I(k)D_I B_I(k)^\dagger$。需要多次求导时可构建 `BlochIntegrals`，用 `nonlocal_matrix(k)` 复用投影子重叠，用 `derivative(k,K,atom,axis)` 取移动 AO 的 $\delta S,\delta(T+V_{\rm nl})$ 及固定 AO 的 $\delta V_{\rm nl}$。实 $\Gamma$ 的 `two_center_derivatives` 可只计算指定的 AO 行、列。 |
