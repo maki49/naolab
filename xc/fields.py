@@ -1,0 +1,101 @@
+"""Grid XC energy, spin potentials and longitudinal linear response in Ry."""
+import numpy as np
+
+from .libxc import collinear_xc, derivatives_lda, ground_state_xc, pbe_coefficients
+from .response import gga_potential, gga_response
+
+
+def _gradient(fft, field):
+    ig = 1j*fft.g*fft.keep[..., None]
+    return fft.field(ig*fft.spectrum(field)[..., None])
+
+
+def _divergence(fft, flux):
+    ig = 1j*fft.g*fft.keep[..., None]
+    return fft.field(np.sum(ig*fft.spectrum(flux), axis=-1))
+
+
+def _dot(left, right):
+    return np.sum(left*right, axis=-1)
+
+
+def _flux(vsigma, gradients):
+    uu, ud, dd = np.moveaxis(vsigma, -1, 0)
+    a, b = gradients
+    return (2*uu[..., None]*a + ud[..., None]*b, ud[..., None]*a + 2*dd[..., None]*b)
+
+
+def _symmetric_product(packed, vector):
+    """Contract Libxc's upper triangle without expanding a matrix on every grid point."""
+    n = len(vector)
+    result = np.zeros_like(vector)
+    for p, (i, j) in enumerate(zip(*np.triu_indices(n))):
+        result[i] += packed[..., p]*vector[j]
+        if i != j:
+            result[j] += packed[..., p]*vector[i]
+    return result
+
+
+class LocalXC:
+    """Input and potential have shape (nspin, nx_local, ny, nz). Include frozen cores in rho."""
+    def __init__(self, rho, fft, functional, library=None, *, response=False):
+        self.nspin = len(rho)
+        self.gga = functional == "pbe"
+        self.kernel = None
+        if self.gga:
+            self.grad = np.array([_gradient(fft, r).real for r in rho])
+        if self.nspin == 1:
+            r = rho[0]
+            sigma = _dot(self.grad[0], self.grad[0]) if self.gga else None
+            eps, vr, vs = ground_state_xc(abs(r), sigma, functional, library)
+            if self.gga:
+                vr = gga_potential(r, self.grad[0], sigma, (vr, vs),
+                                   lambda flux: _divergence(fft, flux).real)
+            self.v = 2*vr[None]
+            if response:
+                if self.gga:
+                    active = (r > 1e-6) & (sigma >= 1e-10)
+                    _, _, rr, rs, ss = pbe_coefficients(abs(r), np.where(active, sigma, 0.), library, 2, 1e-10)
+                    self.kernel = (vs, rr, rs*active, ss*active)
+                else:
+                    self.kernel = derivatives_lda(abs(r), library, order=2, density_cutoff=1e-10)[1]
+        elif self.nspin == 2:
+            sigma = None
+            if self.gga:
+                a, b = self.grad
+                sigma = np.stack((_dot(a, a), _dot(a, b), _dot(b, b)), -1)
+            eps, vr, *rest = collinear_xc(np.moveaxis(rho, 0, -1), sigma, functional, library,
+                                          order=2 if response else 1)
+            self.v = 2*np.moveaxis(vr, -1, 0)
+            if self.gga:
+                self.vs = rest.pop(0)
+                for v, flux in zip(self.v, _flux(self.vs, self.grad)):
+                    v -= 2*_divergence(fft, flux).real
+            if response:
+                self.kernel = rest
+        else:
+            raise ValueError("Use one or two spin channels")
+        self.eps = 2*eps
+
+    def apply(self, dn, fft):
+        """Apply fxc at q to a spin density, including any prescribed core displacement."""
+        if self.kernel is None or dn.shape != self.v.shape:
+            raise ValueError("Build XC with response=True and supply a matching density")
+        if self.nspin == 1:
+            if not self.gga:
+                return 2*self.kernel*dn
+            return 2*gga_response(dn[0], _gradient(fft, dn[0]), self.grad[0], self.kernel,
+                                  lambda flux: _divergence(fft, flux))[None]
+        dv = _symmetric_product(self.kernel[0], dn)
+        if self.gga:
+            _, rs, ss = self.kernel
+            a, b = self.grad
+            x, y = [_gradient(fft, d) for d in dn]
+            ds = np.stack((2*_dot(a, x), _dot(x, b)+_dot(a, y), 2*_dot(b, y)))
+            rs = rs.reshape(*rs.shape[:-1], 2, 3)
+            dv = dv + np.einsum("...ij,j...->i...", rs, ds)
+            dvs = _symmetric_product(ss, ds) + np.einsum("...ij,i...->j...", rs, dn)
+            for i, (f1, f2) in enumerate(zip(_flux(np.moveaxis(dvs, 0, -1), self.grad),
+                                             _flux(self.vs, (x, y)))):
+                dv[i] -= _divergence(fft, f1+f2)
+        return 2*dv

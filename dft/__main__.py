@@ -1,4 +1,4 @@
-"""Solve a scalar LCAO ground state from an ABACUS input directory."""
+"""Solve a scalar or collinear LCAO ground state from an ABACUS input directory."""
 import argparse
 from pathlib import Path
 

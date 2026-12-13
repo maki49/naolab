@@ -1,4 +1,4 @@
-"""Periodic closed-shell singlet LR-TDDFT in the Tamm–Dancoff approximation at fixed q."""
+"""Periodic singlet and collinear LR-TDDFT in the Tamm–Dancoff approximation at fixed q."""
 import argparse
 from dataclasses import dataclass
 import json
@@ -13,6 +13,8 @@ from abacus_io import require_core_free_pseudo, save_result
 from ao import project_field
 from bloch import FourierGrid, k_partners, reduced_coordinate
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
+from xc.core import CoreCharge
+from xc.fields import LocalXC
 from lr.solvers import casida_roots
 from lr.parallel import root_call
 from lr.periodic_orbitals import PeriodicOrbitals
@@ -29,17 +31,31 @@ class TDARoots:
     def amplitudes(self):
         return self.x.T.reshape(len(self.energies_ry), *self.sector.gaps.shape)
 
+    @property
+    def spin_amplitudes(self):
+        """One (root,k,occupied,empty) view per nonempty spin channel."""
+        return {s: self.x[sl].T.reshape(len(self.energies_ry), *shape)
+                for s, sl, _, _, shape in self.sector.spin_blocks}
+
     def to_stateid(self):
+        if getattr(self.sector, "spin_blocks", None):
+            raise ValueError("The stateid adapter requires scalar singlet amplitudes")
         from .stateid_adapter import to_stateid
         return to_stateid(self)
 
     def analyze(self, groups=None, **options):
+        if getattr(self.sector, "spin_blocks", None):
+            raise ValueError("The stateid adapter requires scalar singlet amplitudes")
         from .stateid_adapter import analyze
         return analyze(self, groups, **options)
 
 
 class FiniteQTDA:
-    """Spin-adapted TDA on (hole k, occupied i, virtual a at k+q)."""
+    """Singlet or longitudinal collinear TDA on pairs from k to k+q."""
+
+    @classmethod
+    def from_scf(cls, state, q, *, comm=None, **kwargs):
+        return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
     def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None):
         self.g = g = ground
@@ -56,11 +72,39 @@ class FiniteQTDA:
             raise ValueError("Select an RPA, LDA, PBE, HF or HSE kernel")
         if self.kernel in ("hf", "hse") and g.functional != self.kernel:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
+        self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
+        self.fx = self.gga = self.exchange = self.xc = None
+        self.spin_blocks = []
+        if hasattr(g, "spin_density") and self.kernel in ("lda", "pbe"):
+            gamma = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=g.domain)
+            rho = g.spin_density
+            if g.nlcc:
+                core = CoreCharge(gamma, abs(np.linalg.det(g.lattice)), g.upf, g.input["pseudo_rcut"])
+                rho = rho + core.density(g.sites, g.species)/g.nspin
+            self.xc = LocalXC(rho, gamma, self.kernel, libxc, response=True)
+
         def window(requested, name, available):
             if requested is not None:
                 return index(requested)
             value = int(inp[name]) if native_lr else -1
             return value if value > 0 else available
+        if getattr(g, "nspin", 1) == 2:
+            gaps = []
+            start = 0
+            for s, n in enumerate(g.no):
+                if not n:
+                    continue
+                no = window(nocc, "nocc", n)
+                nv = window(nvirt, "nvirt", g.e.shape[-1]-n)
+                if not 0 < no <= n or not 0 < nv <= g.e.shape[-1]-n:
+                    raise ValueError("Transition window exceeds the available bands for a spin channel")
+                occupied, empty = slice(n-no, n), slice(n, n+nv)
+                delta = g.e[s, self.partner, None, empty]-g.e[s, :, occupied, None]
+                self.spin_blocks.append((s, slice(start, start+delta.size), occupied, empty, delta.shape))
+                start += delta.size
+                gaps.append(delta.ravel())
+            self.gaps = np.concatenate(gaps)
+            return
         no = window(nocc, "nocc", g.no)
         nv = window(nvirt, "nvirt", g.e.shape[1]-g.no)
         if not 0 < no <= g.no or not 0 < nv <= g.e.shape[1]-g.no:
@@ -68,11 +112,7 @@ class FiniteQTDA:
         self.occ = slice(g.no-no, g.no)
         self.virt = slice(g.no, g.no+nv)
         self.gaps = g.e[self.partner, None, self.virt]-g.e[:, self.occ, None]
-        self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
-        self.fx = None
-        self.gga = None
-        self.exchange = None
-        if self.kernel in ("lda", "pbe", "hse"):
+        if self.xc is None and self.kernel in ("lda", "pbe", "hse"):
             for path in g.upf:
                 require_core_free_pseudo(path)
             rho = g.density.reshape(self.fft.phase.shape)
@@ -92,10 +132,16 @@ class FiniteQTDA:
             self.exchange = g.exchange
 
     def potential(self, density):
-        """Singlet Hartree/adiabatic XC potential in Ry for a full Bloch transition density."""
+        """Hartree/adiabatic XC potential in Ry for a full Bloch transition density."""
+        if self.spin_blocks:
+            dn = np.asarray(density).reshape(2, *self.fft.phase.shape)
+            fields = np.broadcast_to(self.fft.hartree(dn.sum(axis=0)).reshape(dn.shape[1:]), dn.shape)
+            return fields if self.xc is None else fields + self.xc.apply(dn, self.fft)
         fft = self.fft
         spectrum = fft.spectrum(density)
         v = fft.field(2*fft.kernel*spectrum)
+        if self.xc is not None:
+            v += 2*self.xc.apply(density[None], fft)[0]
         if self.fx is not None:
             v += 4*self.fx*density
         if self.gga is not None:
@@ -105,7 +151,27 @@ class FiniteQTDA:
             v += 4*gga_response(density, grad, self.grad0, self.gga, divergence)
         return v
 
+    def _apply_spin(self, vector):
+        g = self.g
+        x = np.asarray(vector).ravel()
+        dn = np.zeros((2, g.psi.shape[-2]), complex)
+        for s, sl, occ, virt, shape in self.spin_blocks:
+            block = x[sl].reshape(shape)
+            for k, K in enumerate(self.partner):
+                left = g.psi[s, k, :, occ].conj() @ block[k]
+                dn[s] += self.sqrtw[k]*np.sum(left*g.psi[s, K, :, virt], axis=1)
+        fields = self.potential(dn).reshape(dn.shape)
+        local = np.empty(x.size, complex)
+        for s, sl, occ, virt, shape in self.spin_blocks:
+            block = local[sl].reshape(shape)
+            for k, K in enumerate(self.partner):
+                block[k] = self.sqrtw[k]*project_field(g.psi[s, K, :, virt], fields[s],
+                                                      g.psi[s, k, :, occ], g.dv).T
+        return self.gaps*x + g.domain.sum(local)
+
     def apply(self, vector):
+        if self.spin_blocks:
+            return self._apply_spin(vector)
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
         density = np.zeros(g.psi.shape[1], complex)
@@ -159,7 +225,12 @@ class FiniteQTDA:
         # One FFT response per pair suffices for a local kernel. Bound both the
         # dense Hamiltonian size and number of field evaluations for automatic selection.
         if self.exchange is None and n <= 1024 and n*np.prod(self.g.mesh) <= 64*1024**2:
-            hamiltonian = self._local_matrix()
+            if self.spin_blocks:
+                # A column contains only one spin source. The Hartree and mixed
+                # XC derivatives contribute to both spin blocks in the result.
+                hamiltonian = np.column_stack([self.apply(x) for x in np.eye(n)])
+            else:
+                hamiltonian = self._local_matrix()
         else:
             hamiltonian = self.apply
         energies, x, residuals = casida_roots(hamiltonian, self.gaps, count, tol, comm=self.g.comm, dtype=complex)

@@ -1,4 +1,4 @@
-"""ABACUS inputs for neutral scalar LCAO calculations."""
+"""ABACUS inputs for neutral scalar or collinear LCAO calculations."""
 from pathlib import Path
 
 import numpy as np
@@ -62,14 +62,19 @@ class System:
                     "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
             if inp.get(key, "0").lower() not in off:
                 raise ValueError(f"Unsupported SCF option {key}")
-        if int(inp.get("nspin", 1)) != 1 or inp.get("vdw_method", "none").lower() != "none":
-            raise ValueError("Use nspin 1 without dispersion corrections")
+        self.nspin = int(inp.get("nspin", 1))
+        self.nupdown = float(inp.get("nupdown", 0))
+        if self.nspin not in (1, 2) or inp.get("vdw_method", "none").lower() != "none":
+            raise ValueError("Use nspin 1 or 2 without dispersion corrections")
         self.smearing, self.width = smearing_settings(inp)
         if float(inp.get("kspacing", 0)) != 0:
             raise ValueError("Specify a KPT file instead of kspacing")
 
         stru = read_stru(case/inp.get("stru_file", "STRU"))
         self.lattice, self.sites, self.species = cell_geometry(stru)
+        elements = stru["species"]
+        self.symbols = [elements[it]["symbol"] for it in self.species]
+        self.masses = np.array([elements[it]["mass"] for it in self.species], float)
         self.orbitals = [case/inp.get("orbital_dir", ".")/el["orb_file"] for el in stru["species"]]
         self.upf = [case/inp.get("pseudo_dir", ".")/el["pp_file"] for el in stru["species"]]
         for path in self.orbitals + self.upf:
@@ -86,8 +91,18 @@ class System:
         if (self.ne <= 0 or abs(self.ne-self.charges.sum()) > 1e-8
                 or abs(nelec-self.ne) > 1e-8 or float(inp.get("nelec_delta", 0)) != 0):
             raise ValueError("A neutral cell with an integer electron count is required")
-        if self.smearing == "fixed" and self.ne % 2:
-            raise ValueError("An odd electron count requires smearing for nspin 1")
+        self.populations = np.array([self.ne])
+        self.initial = self.charges[None]
+        if self.nspin == 2:
+            moments = np.array([atom.get("mag", el["mag_each"]) for el in elements for atom in el["atom"]], float)
+            if not np.all(np.isfinite(moments)) or np.any(abs(moments) > self.charges):
+                raise ValueError("Initial moments must be finite and bounded by each atom's valence")
+            self.initial = (self.charges + np.array([[1.], [-1.]])*moments)/2
+            self.populations = (self.ne + np.array([self.nupdown, -self.nupdown]))/2
+        if not abs(self.nupdown) <= self.ne or (self.nspin == 1 and self.nupdown):
+            raise ValueError("A nonzero nupdown requires nspin 2 and |nupdown| <= nelec")
+        if self.smearing == "fixed" and np.any(self.populations % (2//self.nspin)):
+            raise ValueError("Fixed occupations require integer band counts. Use smearing or set nupdown")
         xc = inp.get("dft_functional", "default").lower()
         if xc == "default":
             names = {h["functional"].strip().lower() for h in headers}

@@ -1,4 +1,4 @@
-"""Unpolarized derivatives of the XC energy density in Hartree atomic units."""
+"""Scalar and collinear derivatives of the XC energy density in Hartree atomic units."""
 import ctypes as ct
 from ctypes.util import find_library
 from functools import lru_cache
@@ -17,16 +17,19 @@ def _library(path):
     return ct.CDLL(str(path or find_library("xc") or "libxc.so"))
 
 
-def _coefficients(rho, sigma, functional, library, order, threshold, parameters=None, *, energy=False):
+def _coefficients(rho, sigma, functional, library, order, threshold, parameters=None, *, energy=False, polarized=False):
     """Return density derivatives through order, ordered by the number of sigma derivatives."""
     if order not in (1, 2, 3):
         raise ValueError("Libxc derivative order must be 1, 2 or 3")
     rho = np.ascontiguousarray(rho, dtype=np.float64)
+    if polarized and (rho.shape[-1] != 2 or order > 2):
+        raise ValueError("Polarized Libxc needs two density components and order <= 2")
+    shape = rho.shape[:-1] if polarized else rho.shape
     inputs = [rho]
     family = "lda"
     if sigma is not None:
         sigma = np.ascontiguousarray(sigma, dtype=np.float64)
-        if sigma.shape != rho.shape:
+        if sigma.shape != (shape+(3,) if polarized else shape):
             raise ValueError("rho and sigma must have the same grid shape")
         inputs.append(sigma)
         family = "gga"
@@ -41,7 +44,7 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
     if not func:
         raise MemoryError("Libxc functional allocation failed")
     try:
-        if lib.xc_func_init(func, functional, 1):
+        if lib.xc_func_init(func, functional, 2 if polarized else 1):
             raise ValueError(f"Libxc failed to initialize functional {functional}")
         try:
             info = lib.xc_func_get_info(func)
@@ -62,20 +65,35 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
             result = []
             for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
                 count = degree + 1 if sigma is not None else 1
+                # Polarized Libxc packs rr=(uu,ud,dd), rs=(2 x 3) and ss=(upper triangle).
+                widths = ([2, 3] if degree == 1 else [3, 6, 6])[:count] if polarized else [1]*count
                 if energy and degree == 1:
                     name = "exc_vxc"
-                    count += 1
-                fields = [np.empty_like(rho) for _ in range(count)]
+                    widths.insert(0, 1)
+                fields = [np.empty(shape if n == 1 else shape+(n,)) for n in widths]
                 call = getattr(lib, f"xc_{family}_{name}")
-                call.argtypes = [_ptr, ct.c_size_t] + [_array] * (len(inputs) + count)
+                call.argtypes = [_ptr, ct.c_size_t] + [_array] * (len(inputs) + len(fields))
                 call.restype = None
-                call(func, rho.size, *inputs, *fields)
+                call(func, rho.size//(2 if polarized else 1), *inputs, *fields)
                 result.extend(fields)
             return result
         finally:
             lib.xc_func_end(func)
     finally:
         lib.xc_func_free(func)
+
+
+def collinear_xc(rho, sigma, functional, library=None, *, order=1):
+    """Energy per electron and polarized derivatives with components on the last axis."""
+    if functional == "lda" and sigma is None:
+        ids = (1, 9)
+    elif functional == "pbe" and sigma is not None:
+        ids = (101, 130)
+    else:
+        raise ValueError("Expect LDA without sigma or PBE with (uu, ud, dd) gradients")
+    x, c = (_coefficients(rho, sigma, fid, library, order, 1e-10, energy=True, polarized=True)
+            for fid in ids)
+    return tuple(a+b for a, b in zip(x, c))
 
 
 def ground_state_xc(rho, sigma, functional, libxc=None):

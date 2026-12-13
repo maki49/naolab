@@ -52,3 +52,10 @@ class OccupationTest(unittest.TestCase):
             b = core.density([[.7, 1., .7]], [0])
             self.assertAlmostEqual(a.mean()*216, 4*np.pi*8/3)
             np.testing.assert_allclose(np.roll(a, 1, axis=0), b, atol=1e-13)
+            site = np.array([.2, 1., .7])
+            h = 1e-5
+            shift = np.array([h, 0., 0.])
+            fd = (core.density([site+shift], [0])-core.density([site-shift], [0]))/(2*h)
+            np.testing.assert_allclose(core.derivative(site, 0, 0), fd, atol=1e-9)
+            force = core.force([site], [0], b)
+            self.assertAlmostEqual(force[0, 0], -216*np.mean(fd*b), places=8)

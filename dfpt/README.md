@@ -1,10 +1,16 @@
 # 给定 $q$ 的 LCAO DFPT
 
-从一次收敛的 ABACUS 原胞 SCF 出发，计算一个声子波矢上的笛卡尔电子–声子顶角、谐振动力学矩阵和按模归一化的耦合。电子响应使用原胞复 Bloch 轨道，力常数使用同一份一阶电子响应。入口为 `python -m dfpt.run`。[驱动](src/run.py)
+从一次收敛的原胞 SCF 出发，计算一个声子波矢上的笛卡尔电子–声子顶角、谐振动力学矩阵和按模归一化的耦合。电子响应使用原胞复 Bloch 轨道，力常数使用同一份一阶电子响应。入口为 `python -m dfpt.run`。[驱动](src/run.py)
+
+## 从内存读取基态
+
+[`GroundState.from_scf(state)`](src/ground.py) 直接接收 [DFT 自洽结果](../dft/README.md#内存接口)，再调用 `calculate(ground, q)` 或 `WaveVector(ground, q).solve(atom, axis)`。需要完整基组中的全部能带、各自旋通道的整数占据和绝缘带隙。
+
+内存入口支持标量或共线的 LDA 和 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。`D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量情形省略自旋轴。动力学矩阵由所有自旋通道的力共同决定。
 
 ## 输入与运行
 
-从 naolab 根目录运行。先按 [积分库安装说明](../ao/README.md#安装) 配置环境，并安装 [Libxc](../xc/README.md)。基态使用标量、闭壳层、绝缘、总电荷为零的 Slater/PZ LDA，以及无 NLCC 的数值型模守恒 UPF2。设置 `out_wfc_lcao 1`、`nbands = nao`，使用默认的输出布局。STRU 提供质量、晶格及原子位置，INPUT.info 指定轨道和赝势目录。使用完整 $k$ 网格，每个 $k$ 都要有同权的 $k+q$ 伙伴。多 $k$ 点基态设 `symmetry -1`。$q$ 的三个分量是倒格矢分数坐标。可用 `--libxc` 指定动态库。[基态读取与一致性检查](src/ground.py)
+从 naolab 根目录运行。先按 [积分库安装说明](../ao/README.md#安装) 配置环境，并安装 [Libxc](../xc/README.md)。ABACUS 文件入口的基态使用标量、闭壳层、绝缘、总电荷为零的 Slater/PZ LDA，以及无 NLCC 的数值型模守恒 UPF2。设置 `out_wfc_lcao 1`、`nbands = nao`，使用默认的输出布局。STRU 提供质量、晶格及原子位置，INPUT.info 指定轨道和赝势目录。使用完整 $k$ 网格，每个 $k$ 都要有同权的 $k+q$ 伙伴。多 $k$ 点基态设 `symmetry -1`。$q$ 的三个分量是倒格矢分数坐标。可用 `--libxc` 指定动态库。[基态读取与一致性检查](src/ground.py)
 
 对已有基态目录 `scf` 执行
 
@@ -31,7 +37,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | 固定平衡轨道顶角 | `WaveVector.response_potential` 在自洽及最终投影中共用。对 $e^{-i\mathbf q\cdot\mathbf r}\delta n$ 做 FFT，以 $8\pi/\lvert\mathbf G+\mathbf q\rvert^2$ 求解 Ry 单位的 Hartree 响应。拼合 XC、局域和非局域赝势后计算 $D=C_{k+q}^\dagger B C_k$。[复格点场](src/fields.py) · [Bloch 轨道投影](../ao/grid.py) · [算符组装](src/response.py) |
 | 力响应与声子 | 在相容超胞内，沿一阶解给定的 $(u,\delta P,\delta W)$ 评估两次 KS 力，中心差分得到每一列力常数。每次评估包括重叠 Pulay、动能、非局域、局域势、轨道梯度、Hartree、XC 和 Ewald 贡献。质量加权后对角化，使用相同的声子本征矢收缩 $D$。[力常数与按模投影](src/phonons.py) |
 
-NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$\mathbf R$ 是整数晶胞平移。波函数规范沿用 ABACUS 保存的 $C$。
+NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$\mathbf R$ 是整数晶胞平移。波函数规范沿用传入的基态 $C$。
 
 | 字段 | 解释 |
 | --- | --- |

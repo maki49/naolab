@@ -62,6 +62,8 @@ def occupations(e, weights, ne, method, width, *, degeneracy=2):
     if not np.isfinite(width) or width <= 0:
         raise ValueError("Smearing needs positive width")
     capacity = degeneracy*e.size/e.shape[-2]
+    if ne == 0:
+        return np.zeros_like(e), -np.inf, 0.
     if not 0 < ne < capacity:
         raise ValueError("Smearing requires electrons and empty bands. Increase nbands")
     # Work relative to the bottom of the spectrum. Bisection also brackets the
@@ -80,3 +82,27 @@ def occupations(e, weights, ne, method, width, *, degeneracy=2):
         else:
             hi = mid
     raise RuntimeError("Cannot resolve the Fermi energy. Check the smearing width and band count")
+
+
+def fill_bands(g, eig):
+    """Common chemical potential, or two number constraints for fixed magnetization."""
+    if g.smearing != "fixed" and not g.nupdown:
+        return occupations(eig, g.weights, g.ne, g.smearing, g.width, degeneracy=2//g.nspin)
+    occ, mu, corrections = zip(*(occupations(e, g.weights, n, g.smearing, g.width,
+                                             degeneracy=2//g.nspin)
+                                  for e, n in zip(eig, g.populations)))
+    return np.stack(occ), np.asarray(mu) if g.nupdown else max(mu), sum(corrections)
+
+
+def check_gap(g, eig):
+    if g.smearing != "fixed":
+        return
+    valence, conduction = [], []
+    for e, n in zip(eig, g.populations):
+        i = int(n)//(2//g.nspin)
+        valence.append(e[:, i-1].max() if i else -np.inf)
+        conduction.append(e[:, i].min() if i < e.shape[-1] else np.inf)
+    gap = (min(np.subtract(conduction, valence)) if g.nupdown
+           else min(conduction)-max(valence))
+    if gap <= 1e-9:
+        raise ValueError("The converged bands have no insulating gap for fixed occupations")

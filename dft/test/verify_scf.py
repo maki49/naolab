@@ -21,7 +21,10 @@ def prepare(case, name, pp_orb=None):
     """Create inputs only. Reference output lives in a separate directory."""
     case.mkdir(parents=True)
     pp = ROOT/"tests/PP_ORB"
-    if name in ("si", "si-core", "al"):
+    if name == "h3":
+        source = ROOT/"dft/examples/h3"
+        fields = read_input(source/"INPUT")
+    elif name in ("si", "si-core", "al"):
         if name != "si":
             pp = pp_orb.resolve()
         source = ROOT/"dft/examples/si"
@@ -30,6 +33,9 @@ def prepare(case, name, pp_orb=None):
         source = ROOT/"dfpt/examples/h2"
         fields = read_input(source/"INPUT")
         fields.pop("cal_force")
+        if name == "h-spin":
+            fields.update(nspin=2, nupdown=.6, nbands=5, smearing_method="fd",
+                          smearing_sigma=.075, dft_functional="pbe")
         if name == "water":
             source = ROOT/"tests/08_RI/lr_tddft_lda_s1_gamma"
             fields.update(nbands=10, gamma_only=1, dft_functional="pbe", ecutwfc=10,
@@ -42,6 +48,10 @@ def prepare(case, name, pp_orb=None):
     (case/"INPUT").write_text(data)
     for f in ("KPT", "STRU"):
         (case/f).write_bytes((source/f).read_bytes())
+    if name == "h-spin":
+        head = (case/"STRU").read_text().split("Cartesian")[0]
+        head = head.replace("1s.orb", "2s1p.orb").replace("PBE2PZ", "PBE")
+        (case/"STRU").write_text(head+"Cartesian\nH\n1.0\n1\n3.95 4.1 4.05 1 1 1\n")
     if name == "si-core":
         stru = (case/"STRU").read_text().replace("Si_ONCV_PBE-1.0.upf", "Si_dojo_nsoc.upf")
         (case/"STRU").write_text(stru)
@@ -91,18 +101,29 @@ def compare(work, name, comm, device, libxc, pp_orb=None):
     dk = k-data["kpoints"]
     np.testing.assert_allclose(dk, np.rint(dk), atol=1e-8, rtol=0)
     np.testing.assert_allclose(w, data["weights"], atol=1e-8, rtol=0)
-    if (out/"wf_nao.txt").exists():
-        bands = [read_gamma_wavefunctions(out/"wf_nao.txt")]
+    if data["nspin"] == 2:
+        channels = [[read_k_wavefunctions(out/f"wfk{i+1}s{s}_nao.txt") for i in range(len(k))]
+                    for s in (1, 2)]
+        reference = np.array([[b[1] for b in bands] for bands in channels])
+        occ = np.array([[b[2] for b in bands] for bands in channels])/w[:, None]
+        ref_density = np.array([read_cube(out/f"chgs{s}.cube") for s in (1, 2)])
+        np.testing.assert_allclose(data["density"], data["spin_density"].sum(axis=0), atol=1e-12)
+        np.testing.assert_allclose(data["magnetization"], data["nupdown"], atol=1e-10)
     else:
-        bands = [read_k_wavefunctions(out/f"wfk{i+1}_nao.txt") for i in range(len(k))]
-    reference = np.array([b[1] for b in bands])
-    occ = np.array([b[2] for b in bands])/w[:, None]
+        if (out/"wf_nao.txt").exists():
+            bands = [read_gamma_wavefunctions(out/"wf_nao.txt")]
+        else:
+            bands = [read_k_wavefunctions(out/f"wfk{i+1}_nao.txt") for i in range(len(k))]
+        reference = np.array([b[1] for b in bands])
+        occ = np.array([b[2] for b in bands])/w[:, None]
+        ref_density = read_cube(out/"chg.cube")
     np.testing.assert_allclose(data["occupations"], occ, atol=1e-6, rtol=0)
     if data["smearing_method"] != "fixed":
-        for key, label in (("fermi_Ry", "E_Fermi"), ("smearing_Ry", "E_entropy(-TS)")):
-            value = float(re.findall(r"^\s*" + re.escape(label) + r"\s+(\S+)", log, re.MULTILINE)[-1])
-            np.testing.assert_allclose(data[key], value, atol=1e-6, rtol=0)
-    ref_density = read_cube(out/"chg.cube")
+        def last(label):
+            return float(re.findall(r"^\s*" + re.escape(label) + r"\s+(\S+)", log, re.MULTILINE)[-1])
+        mu = [last("E_Fermi_up"), last("E_Fermi_dw")] if data["nupdown"] else last("E_Fermi")
+        np.testing.assert_allclose(data["fermi_Ry"], mu, atol=1e-6, rtol=0)
+        np.testing.assert_allclose(data["smearing_Ry"], last("E_entropy(-TS)"), atol=1e-6, rtol=0)
     stru = read_stru(case/"STRU")
     lattice, sites, species = cell_geometry(stru)
     basis = load_orbitals([Path(read_input(case/"INPUT")["orbital_dir"])/el["orb_file"] for el in stru["species"]])
@@ -111,13 +132,13 @@ def compare(work, name, comm, device, libxc, pp_orb=None):
     metric = overlap_matrices(basis, lattice, sites, species, data["kpoints"])
     c = data["coefficients"]
     np.testing.assert_allclose(c.conj().swapaxes(-1, -2) @ metric @ c,
-                               np.broadcast_to(np.eye(c.shape[2]), (len(k), c.shape[2], c.shape[2])),
+                               np.broadcast_to(np.eye(c.shape[-1]), (*c.shape[:-2], c.shape[-1], c.shape[-1])),
                                atol=1e-10, rtol=0)
     rho = data["density"]
     ne = abs(np.linalg.det(lattice))*rho.mean()
     np.testing.assert_allclose(ne, data["nelec"], atol=1e-10, rtol=0)
     errors = [abs(data["energy_Ry"]-energy), np.max(abs(data["eigenvalues_Ry"]-reference)),
-              np.max(abs(rho-ref_density))]
+              np.max(abs(data.get("spin_density", rho)-ref_density))]
     if not comm.rank:
         print(f"{name}   steps {data['iterations']}   E {data['energy_Ry']:.11f} Ry   "
               f"|ΔE| {errors[0]:.3e}   max |Δε| {errors[1]:.3e}   max |Δρ| {errors[2]:.3e}", flush=True)
@@ -134,8 +155,11 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--libxc")
     parser.add_argument("--nlcc-pp-orb", type=Path, help="Include Si NLCC and metallic Al using ABACUS tests/PP_ORB")
+    parser.add_argument("--spin", action="store_true", help="Include collinear H3 and spin-constrained PBE hydrogen")
     args = parser.parse_args()
     cases = CASES + (("si-core", "al") if args.nlcc_pp_orb else ())
+    if args.spin:
+        cases += ("h3", "h-spin")
     comm = get_comm()
     if args.abacus:
         if comm.size != 1:

@@ -15,6 +15,11 @@ def casida_guess(gaps, count):
     band-pair diagonal. At finite q its virtual energies are taken at k+q.
     """
     gaps = np.asarray(gaps)
+    if gaps.ndim == 1:
+        # Collinear transition spaces can have different sizes for up and down.
+        x = np.zeros((gaps.size, count))
+        x[np.argsort(gaps, kind="stable")[:count], np.arange(count)] = 1.
+        return x
     if gaps.ndim == 2:
         gaps = gaps[None, :, :]
     if gaps.ndim != 3:

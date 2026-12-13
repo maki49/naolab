@@ -1,8 +1,8 @@
 # LCAO 基态自洽计算
 
-[算例](examples/si) · [输入](src/inputs.py) · [自洽循环](src/scf.py) · [与 ABACUS 的功能差距及优先级](ROADMAP.md)
+[Si](examples/si) · [共线 H₃](examples/h3) · [输入](src/inputs.py) · [自洽循环](src/scf.py) · [与 ABACUS 的功能差距及优先级](ROADMAP.md)
 
-`run_scf` 从结构、轨道、赝势和 $k$ 点出发求解 Kohn–Sham 方程。运行时只使用输入文件和本地库，无需 ABACUS 可执行文件、已有密度或波函数。支持中性、非磁的绝缘体和金属。
+`run_scf` 从结构、轨道、赝势和 $k$ 点出发求解 Kohn–Sham 方程。运行时只使用输入文件和本地库，无需 ABACUS 可执行文件、已有密度或波函数。支持中性的非磁和共线磁性体系，可选固定占据或展宽。
 
 ## 运行
 
@@ -27,13 +27,41 @@ if not state["converged"]:
 print(state["energy_Ry"], state["eigenvalues_Ry"])
 ```
 
+## 内存接口
+
+从 [H₃ 算例](examples/h3) 一次求得上下自旋分别有 2 条和 1 条占据带的基态，直接进行自旋守恒的 LR-TDA 和静态 DFPT。下列命令对应单进程 Python 程序。
+
+```python
+from dft import run_scf
+from lr.finite_q import FiniteQTDA
+from dfpt.ground import GroundState
+from dfpt.response import WaveVector
+from dfpt.run import calculate
+
+state = run_scf("dft/examples/h3")
+q = [1/3, 0., 0.]
+roots = FiniteQTDA.from_scf(state, q).solve(nroots=3)
+print(roots.energies_ry, roots.spin_amplitudes[0].shape)
+
+ground = GroundState.from_scf(state)
+response = WaveVector(ground, q).solve(atom=0, axis=0)
+print(response.D.shape)  # (2, 3, 3, 3)
+phonons = calculate(ground, q)
+print(phonons["signed_frequency_THz"])
+```
+
+[共用入口](../io/scf.py)复用 SCF 的能带、系数、占据、几何和网格。两个求解器仍按结果中保存的绝对路径读取 `.orb` 和 UPF 来初始化积分，无需写出或重读 `OUT.*`。同样可以传入 `np.load("scf.npz", allow_pickle=False)` 的结果。多次计算不同 $q$ 时，复用 `PeriodicOrbitals.from_scf(state)` 或 `GroundState.from_scf(state)`。LR 可用 MPI 切分格点，DFPT 在单进程内计算。MPI 基态完成后，可让 rank 0 单独进入 DFPT。
+
+两个入口都检查基态收敛、绝缘带隙、每个自旋通道内的整数占据和空带，并要求 $k\mapsto k+q$ 保持采样权重。DFPT 还要求 `nbands=nao`。金属的费米面响应、自旋翻转、非共线磁性和 SOC 不在本次范围内。H₃ 是非平衡的回归构型，可出现虚频。
+
 ## 输入与范围
 
-- `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1`。支持 `dft_functional lda`（PZ81）和 `pbe`，缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和标量模守恒 UPF 2。支持含 `PP_NLCC` 的赝势，仍不支持 SOC。
+- `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1` 或 `2`。支持 `dft_functional lda`（PZ81）和 `pbe`，缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和标量模守恒 UPF 2。支持含 `PP_NLCC` 的赝势，仍不支持 SOC。
 - `KPT` 支持 Gamma 和 MP 网格（含偏移）或带正权重的 Direct 点列，`gamma_only 1` 直接取 $\Gamma$。自动网格用全部 $k$ 点。手工点列须给出实际采样点，**不能用仅含不可约点和星权重的点列替代完整采样**。目前不按 `symmetry` 做约化或恢复。
 - 电荷截断用 `ecutrho`（Ry），默认 $4\,\mathrm{ecutwfc}$。可显式给出 `nx ny nz`，省略时按倒空间截断选取 FFT 友好的尺寸。与 ABACUS 逐点比较时应指定相同的网格。
-- `nbands` 默认取 AO 数。默认 `smearing_method fixed`，每点前 $N_e/2$ 条带双占据。基组有空带时，收敛后检查间接带隙，即使只请求占据带也会多求一条用于检查。没有空带时无法验证带隙。这个检查只覆盖给定的 $k$ 点。
-- [展宽占据](src/occupations.py)支持 `fd`、`gauss`、`mp`、`mp2` 和 `mv`。用 `smearing_sigma`（默认 0.015 Ry）或 `smearing_sigma_temp`（按 ABACUS 的温度换算）指定宽度。全网格共用一个费米能，允许奇数电子。应检查最高带占据、空带数和展宽收敛。
+- `nbands` 默认取 AO 数。默认 `smearing_method fixed`，标量每点前 $N_e/2$ 条带双占据，共线时每条自旋带满占据为 1。基组有空带时，收敛后检查间接带隙，即使只请求占据带也会多求一条用于检查。没有空带时无法验证带隙。这个检查只覆盖给定的 $k$ 点。
+- [展宽占据](src/occupations.py)支持 `fd`、`gauss`、`mp`、`mp2` 和 `mv`。用 `smearing_sigma`（默认 0.015 Ry）或 `smearing_sigma_temp`（按 ABACUS 的温度换算）指定宽度。全网格求费米能，允许奇数电子。应检查最高带占据、空带数和展宽收敛。
+- `nspin 2` 读取 `STRU` 中每种元素的初始磁矩，单原子的 `mag` 或 `magmom` 可覆盖它。展宽时默认两通道共享费米能。`nupdown` 非零时固定 $N_\uparrow-N_\downarrow$，分开求费米能，空通道用 $-\infty$ 表示。固定占据要求 $(N_e\pm\mathrm{nupdown})/2$ 为整数。两通道共用 Hartree 势，XC 读取完整的自旋密度及 PBE 交叉梯度，非磁芯在每个通道各加一半。
 - [芯修正](../xc/core.py)按 UPF 径向网格积分，在倒空间乘结构因子。`nlcc` 标记有无芯修正。芯电荷只进入 XC 能、势及梯度，输出密度、Hartree 势和电子数均只含价电子。
 - 初猜为周期高斯电荷，混合使用最近六步的 Pulay 历史和 `mixing_beta`。`scf_thr` 控制 $\Delta V\sum_r|\rho_{\rm out}-\rho_{\rm in}|/N_e$，`scf_nmax` 限制迭代次数。只读取上述计算选项及输入路径等少量字段，原生求解器、混合算法和输出控制字段不会改变这里的求解流程。
 
@@ -53,7 +81,9 @@ E = \sum_{kn} w_k f_{kn}\epsilon_{kn}
  + E_{\rm ion}.
 $$
 
-`internal_energy_Ry` 对应以上五项之和，依次为 `band_Ry`、`double_counting_Ry`、`hartree_Ry`、`xc_Ry` 和 `ewald_Ry`。`energy_Ry` 与 `free_energy_Ry` 均为内能加 `smearing_Ry`，对照 ABACUS 的 `E_KohnSham`。FD 下该修正为 $-TS$，另有 `entropy_kB`。固定占据的修正为零，`fermi_Ry` 取最高占据本征值。只比较收敛后的能量。`coefficients` 的轴为 `(k, AO, band)`，`eigenvalues_Ry` 和 `occupations` 的轴为 `(k, band)`。占据数未乘 `weights`。`density` 是最后一次输出密度，单位为电子数/Bohr³，格矢按行、原子位置用笛卡尔坐标，长度以 Bohr 计。
+`internal_energy_Ry` 对应以上五项之和，依次为 `band_Ry`、`double_counting_Ry`、`hartree_Ry`、`xc_Ry` 和 `ewald_Ry`。`energy_Ry` 与 `free_energy_Ry` 均为内能加 `smearing_Ry`，对照 ABACUS 的 `E_KohnSham`。FD 下该修正为 $-TS$，另有 `entropy_kB`。固定占据的修正为零，`fermi_Ry` 取最高占据本征值。只比较收敛后的能量。标量 `coefficients` 的轴为 `(k, AO, band)`，`eigenvalues_Ry` 和 `occupations` 的轴为 `(k, band)`。占据数未乘 `weights`。`density` 是最后一次输出密度，单位为电子数/Bohr³，格矢按行、原子位置用笛卡尔坐标，长度以 Bohr 计。
+
+共线时 `coefficients`、`eigenvalues_Ry` 和 `occupations` 在最前面增加自旋轴，上、下依次为 0、1。`spin_density` 形状为 `(2,nx,ny,nz)`，`density` 仍为总价密度。`magnetization` 和 `absolute_magnetization` 分别为磁化密度及其绝对值的积分，单位为每胞 $\mu_B$。总能中的能带和 XC 势扣除按自旋求和。`fermi_Ry` 在固定非零磁矩下是两个值，其余情况为标量。
 
 ## 并行边界
 
@@ -81,6 +111,8 @@ mpiexec -n 4 .venv/bin/python -m dft.test.verify_scf --reuse --device cuda
 
 另加 `--nlcc-pp-orb /path/to/abacus-develop/tests/PP_ORB` 可测试带 NLCC 的 Si 和金属 Al（27 个 $k$ 点、FD 展宽 0.025 Ry）。首次运行指定新的 `--work`，复跑时给出相同路径。Al 的自由能、费米能、占据数最大绝对误差分别为 7.88e-7 Ry、2.59e-7 Ry、5.08e-9。
 
-原表三组算例在本机 CPU 单进程、2 个 MPI 进程各 2 线程，以及 Fisherd 单张 RTX 3090 上的单进程和 4 个 MPI 进程各 12 线程均通过对照。此处验证数值一致性，未测加速比。
+加 `--spin` 可同时验收 H₃（LDA，固定 $1\,\mu_B$）和氢原胞（PBE，FD 展宽 0.075 Ry，固定 $0.6\,\mu_B$）。两例自由能误差分别为 1.65e-8 和 9.74e-8 Ry。全部七组测试在 CPU 单进程、2 个 MPI 进程各 2 线程，以及 Fisherd 单张 RTX 3090 上的单进程和 4 个 MPI 进程各 12 线程均通过。此处验证数值一致性，未测加速比。
+
+[内存接口回归](test/test_memory.py)另检查闭壳层极限、两个自旋窗口不等的有限 $q$ 响应、XC 核和位移后重新自洽的中心差分。
 
 Si 使用很小的 SZ 基组。同一组输入改为 $\Gamma$ 中心的 $2\times2\times2$ 网格时，固定占据下 80 步仍未收敛，最后的归一化密度残差约 0.10。不同网格的能带排序和占据需要重新检查。算例用于回归，实际计算应另外检查基组、网格、$k$ 点与占据收敛。

@@ -10,7 +10,8 @@ from scipy.constants import physical_constants
 from ao import BlochIntegrals, density as ao_density, fvl, pack_density
 from electrostatics import ion_force
 from linalg import hermitian_eigenpairs
-from xc import derivatives_lda
+from xc.fields import LocalXC
+from xc.core import CoreCharge
 from .fields import FourierGrid
 
 
@@ -52,12 +53,14 @@ class ForceResponse:
         self.super_k = np.array(reps)
         self.groups = np.asarray(group)
         self.bloch = np.exp(2j*np.pi*(g.k @ cells.T))
-        self.p = self.fold(g.p, np.arange(len(g.k)))
-        self.w = self.fold(g.w, np.arange(len(g.k)))
+        self.p = np.array([self.fold(ch.p, np.arange(len(g.k))) for ch in g.channels])
+        self.w = np.array([self.fold(ch.w, np.arange(len(g.k))) for ch in g.channels])
+        self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
+                     if g.nlcc else None)
 
     def fold(self, blocks, partner):
         g = self.g
-        n = len(self.cells)*g.c.shape[1]
+        n = len(self.cells)*g.c.shape[-2]
         result = np.zeros((len(self.super_k), n, n), complex)
         for k, K in enumerate(partner):
             phase = self.bloch[K, :, None] * self.bloch[k].conj()
@@ -66,18 +69,27 @@ class ForceResponse:
 
     def force(self, sites, p, w):
         g = self.g
+        if g.nspin == 1 and p.ndim == 3:
+            p, w = p[None], w[None]
         ints = BlochIntegrals(g.tables, self.lattice, sites, self.species, self.super_k)
         grid = GridIntegrator(self.lattice, sites, self.species, g.basis, self.mesh)
-        packed = pack_density(grid, p, ints.offsets, kpoints=self.super_k)
-        rho = ao_density(grid, packed, symmetric=True, packed=True)
-        ne = g.ne*len(self.cells)
-        normalized = rho*(ne/(grid.grid_weight*rho.sum()))
+        packed = [pack_density(grid, block, ints.offsets, kpoints=self.super_k) for block in p]
+        rho = np.array([ao_density(grid, dm, symmetric=True, packed=True) for dm in packed])
+        for r, ch in zip(rho, g.channels):
+            if ch.ne:
+                r *= ch.ne*len(self.cells)/(grid.grid_weight*r.sum())
+        total = rho.sum(axis=0)
         ions = LocalIonicPotential(self.lattice, sites, self.species, self.mesh, g.upf,
                                    g.cutoff, pseudo_rcut=g.rcut)
-        vxc, = derivatives_lda(normalized, g.libxc, order=1, density_cutoff=1e-10)
-        v = ions.field + self.fft.hartree(normalized).real.reshape(self.mesh) + 2*vxc
-        force = (ion_force(self.lattice, sites, self.charges) + ions.force(normalized)
-                 + fvl(grid, v, packed, packed=True))
+        core = self.core.density(sites, self.species) if self.core is not None else 0.
+        xc = LocalXC(rho+core/g.nspin, self.fft, g.functional, g.libxc)
+        common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
+        force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
+        for vxc, dm in zip(xc.v, packed):
+            force += fvl(grid, common+vxc, dm, packed=True)
+        if self.core is not None:
+            force += self.core.force(sites, self.species, xc.v.mean(axis=0))
+        p, w = p.sum(axis=0), w.sum(axis=0)
         for i in range(len(sites)):
             for a in range(3):
                 for k in range(len(self.super_k)):
@@ -88,11 +100,10 @@ class ForceResponse:
     def column(self, atom, axis, response, step):
         if not np.isfinite(step) or step <= 0:
             raise ValueError("Force differentiation step must be finite and positive (Bohr)")
-        dp = self.fold(response.dp, self.wave.partner)
-        dw = self.fold(response.dw, self.wave.partner)
-        # For a real cosine distortion, the -q density is the adjoint of the +q density.
-        dp = (dp + dp.conj().transpose(0, 2, 1))/2
-        dw = (dw + dw.conj().transpose(0, 2, 1))/2
+        def cosine(blocks):
+            folded = np.array([self.fold(d, self.wave.partner) for d in self.g.split(blocks)])
+            return (folded + folded.conj().swapaxes(-1, -2))/2
+        dp, dw = cosine(response.dp), cosine(response.dw)
         u = np.zeros((len(self.cells), len(self.g.sites), 3))
         u[:, atom, axis] = self.phase.real
         u = u.reshape(-1, 3)
@@ -111,7 +122,7 @@ def phonon_modes(phi, masses, vertices, frequency_floor=1e-6):
     if masses.ndim != 1 or not np.all(np.isfinite(masses)) or np.any(masses <= 0):
         raise ValueError("Atomic masses must be finite and positive")
     n = 3*len(masses)
-    if phi.shape != (n, n) or vertices.ndim != 4 or vertices.shape[0] != n:
+    if phi.shape != (n, n) or vertices.ndim not in (4, 5) or vertices.shape[0] != n:
         raise ValueError("Expected 3 Cartesian perturbations per atomic mass")
     if not np.allclose(phi, phi.conj().T, atol=1e-12, rtol=0):
         raise ValueError("Mode projection requires Hermitian force constants")
@@ -125,5 +136,5 @@ def phonon_modes(phi, masses, vertices, frequency_floor=1e-6):
     valid = omega > frequency_floor
     coupling = np.full((len(omega), *vertices.shape[1:]), np.nan + 0j)
     displacement = (modes[:, valid] * inv[:, None]) / np.sqrt(2*omega[valid])
-    coupling[valid] = np.einsum("iv,ikmn->vkmn", displacement, vertices)
+    coupling[valid] = np.tensordot(displacement.T, vertices, axes=1)
     return dynamical, omega2, omega, modes, valid, coupling

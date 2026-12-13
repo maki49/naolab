@@ -1,19 +1,44 @@
-"""Converged closed-shell, norm-conserving LCAO ground state for static DFPT."""
+"""Converged insulating, norm-conserving LCAO ground state for static DFPT."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from pyabacus.ModuleGint import LocalIonicPotential
 
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
+from abacus_io.scf import SCFBands
 from ao import BlochIntegrals, TwoCenter, density_pair, project_field, sample_bloch
-from xc import derivatives_lda
+from xc.core import CoreCharge
+from xc.fields import LocalXC
 from .fields import FourierGrid
 
 
 class GroundState:
     def __init__(self, case, libxc=None):
-        case = Path(case)
+        self.libxc = libxc
+        if isinstance(case, SCFBands):
+            self._from_memory(case)
+        else:
+            self._from_files(Path(case))
+        self._build()
+
+    @classmethod
+    def from_scf(cls, state, libxc=None):
+        """Reuse converged full-band arrays from run_scf, including both collinear channels."""
+        return cls(SCFBands(state), libxc)
+
+    def _from_memory(self, bands):
+        self.nspin, self.nlcc, self.functional = bands.nspin, bands.nlcc, bands.functional
+        self.k, self.weights, self.mesh = bands.k, bands.weights, bands.mesh
+        self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
+        self.symbols, self.masses, self.charges = np.array(bands.symbols), bands.masses, bands.charges
+        self.upf, self.orbitals = bands.upf, bands.orbital_files
+        self.cutoff, self.rcut = bands.cutoff, bands.rcut
+        self.c, self.e, self.counts = bands.c, bands.e, bands.counts
+
+    def _from_files(self, case):
+        self.nspin, self.nlcc, self.functional = 1, False, "lda"
         inp = read_input(case / "INPUT")
         out = case / ("OUT." + inp.get("suffix", "ABACUS"))
         fields = read_input(out / "INPUT.info")
@@ -41,18 +66,11 @@ class GroundState:
                 raise ValueError(f"Use scalar numeric NC UPF2 without NLCC: {path}")
             charges.append(float(head["z_valence"]))
         self.charges = np.array(charges)[self.species]
-        orbitals = [case / fields["orbital_dir"] / el["orb_file"] for el in elements]
-        self.basis = load_orbitals(orbitals)
-        # Two-center tabulation resamples its radial functions. Gint needs the original .orb mesh.
-        self.tables = TwoCenter(load_orbitals(orbitals), self.upf)
+        self.orbitals = [case / fields["orbital_dir"] / el["orb_file"] for el in elements]
         self.k, self.weights = read_k_mesh(out)
         self.mesh = read_charge_mesh(log)
         self.cutoff = float(fields["ecutrho"])
         self.rcut = float(fields["pseudo_rcut"])
-        self.libxc = libxc
-        self.volume = abs(np.linalg.det(self.lattice))
-        self.ints = BlochIntegrals(self.tables, self.lattice, self.sites, self.species, self.k)
-        self.chi, self.grad, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis, self.mesh, self.k)
         if fields["gamma_only"] == "1":
             if len(self.k) != 1 or np.max(abs(self.k)) > 1e-10:
                 raise ValueError("gamma_only requires the Gamma point")
@@ -64,35 +82,70 @@ class GroundState:
         if not all(np.isfinite(a).all() for a in (self.c, self.e, occ)):
             raise ValueError("Non-finite LCAO coefficients, energies or occupations")
         self.no = int(np.sum(occ[0] > 1))
-        if self.c.shape[1] != self.chi.shape[2] or self.c.shape[1] != self.c.shape[2] or not 0 < self.no < self.c.shape[1]:
+        if not 0 < self.no < self.c.shape[1]:
             raise ValueError("Save all LCAO bands (nbands=nao), including an empty band")
         if (np.max(abs(occ[:, :self.no]-2)) > 1e-6 or np.max(abs(occ[:, self.no:])) > 1e-6
                 or np.min(self.e[:, self.no:]) <= np.max(self.e[:, :self.no]) + 1e-8):
             raise ValueError("Static insulating response requires a gap and integer closed-shell occupations")
-        self.o = self.c[:, :, :self.no]
-        self.p = 2*self.o @ self.o.conj().transpose(0, 2, 1)
-        self.w = 2*(self.o*self.e[:, None, :self.no]) @ self.o.conj().transpose(0, 2, 1)
-        self.ne = 2*self.no
+        self.counts = [self.no]
+
+    def pack(self, values):
+        """Preserve scalar shapes while keeping spin as the leading axis for nspin=2."""
+        return values[0] if self.nspin == 1 else np.stack(values)
+
+    def split(self, value):
+        return value[None] if self.nspin == 1 else value
+
+    def _build(self):
+        if self.c.shape[-2] != self.c.shape[-1]:
+            raise ValueError("DFPT requires all LCAO bands (nbands=nao)")
+        self.volume = abs(np.linalg.det(self.lattice))
+        self.basis = load_orbitals(self.orbitals)
+        # Two-center tabulation resamples its radial functions. Keep Gint's mesh intact.
+        self.tables = TwoCenter(load_orbitals(self.orbitals), self.upf)
+        self.ints = BlochIntegrals(self.tables, self.lattice, self.sites, self.species, self.k)
+        self.chi, self.grad, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis, self.mesh, self.k)
+        if self.c.shape[-1] != self.chi.shape[2]:
+            raise ValueError("SCF band count differs from the AO basis size")
+        self.channels = []
+        d = 2//self.nspin
+        for c, e, n in zip(self.split(self.c), self.split(self.e), self.counts):
+            o = c[:, :, :n]
+            p = d*o @ o.conj().transpose(0, 2, 1)
+            w = d*(o*e[:, None, :n]) @ o.conj().transpose(0, 2, 1)
+            rho = sum(weight*density_pair(a, dm, a).real for weight, a, dm in zip(self.weights, self.chi, p))
+            norm = d*n/(self.dv*rho.sum()) if n else 1.
+            self.channels.append(SimpleNamespace(c=c, e=e, no=n, o=o, p=p, w=w, ne=d*n,
+                                                 norm=norm, rho=norm*rho, ints=self.ints, degeneracy=d))
+        self.ne = d*sum(self.counts)
         if abs(self.charges.sum()-self.ne) > 1e-7:
             raise ValueError("A neutral primitive cell is required")
-        rho = sum(w * density_pair(a, p, a).real for w, a, p in zip(self.weights, self.chi, self.p))
-        self.norm = self.ne / (self.dv*rho.sum())
-        self.rho = self.norm*rho
         ions = LocalIonicPotential(self.lattice, self.sites, self.species, self.mesh, self.upf,
                                    self.cutoff, pseudo_rcut=self.rcut)
         fft = FourierGrid(self.mesh, self.lattice, self.cutoff, np.zeros(3))
-        vxc, fxc = derivatives_lda(self.rho, libxc, order=2, density_cutoff=1e-10)
-        self.v = ions.field.ravel() + fft.hartree(self.rho).real + 2*vxc
-        self.fxc = 2*fxc
-        self.metric_error = 0.
-        self.ks_error = 0.
-        self.h = np.empty_like(self.ints.s)
-        for k, c in enumerate(self.c):
-            h = self.ints.t[k] + project_field(self.chi[k], self.v, self.chi[k], self.dv)
-            h += self.ints.nonlocal_matrix(k)
-            self.h[k] = h
-            s = self.ints.s[k]
-            self.metric_error = max(self.metric_error, np.max(abs(c.conj().T @ s @ c - np.eye(len(c)))))
-            self.ks_error = max(self.ks_error, np.max(abs(h @ c - (s @ c)*self.e[k])))
+        rho = np.array([ch.rho.reshape(self.mesh) for ch in self.channels])
+        core = 0.
+        if self.nlcc:
+            core = CoreCharge(fft, self.volume, self.upf, self.rcut).density(self.sites, self.species)
+        self.xc = LocalXC(rho+core/self.nspin, fft, self.functional, self.libxc, response=True)
+        common = ions.field.ravel() + fft.hartree(rho.sum(axis=0)).real
+        self.metric_error = self.ks_error = 0.
+        for ch, vxc in zip(self.channels, self.xc.v):
+            ch.v = common + vxc.ravel()
+            ch.h = np.empty_like(self.ints.s)
+            for k, c in enumerate(ch.c):
+                h = self.ints.t[k] + project_field(self.chi[k], ch.v, self.chi[k], self.dv)
+                h += self.ints.nonlocal_matrix(k)
+                ch.h[k] = h
+                s = self.ints.s[k]
+                self.metric_error = max(self.metric_error, np.max(abs(c.conj().T @ s @ c - np.eye(len(c)))))
+                self.ks_error = max(self.ks_error, np.max(abs(h @ c - (s @ c)*ch.e[k])))
+        self.no = self.counts[0] if self.nspin == 1 else np.array(self.counts)
+        if self.nspin == 1:
+            ch = self.channels[0]
+            self.o, self.p, self.w, self.norm = ch.o, ch.p, ch.w, ch.norm
+            self.rho, self.v, self.h = ch.rho, ch.v, ch.h
+            if self.functional == "lda":
+                self.fxc = 2*self.xc.kernel.ravel()
         if self.metric_error > 2e-6 or self.ks_error > 5e-5:
             raise ValueError(f"Ground-state replay mismatch: C†SC {self.metric_error:.3g}, KS residual {self.ks_error:.3g} Ry")

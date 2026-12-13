@@ -37,6 +37,7 @@ class CoreCharge:
     """One form factor per species on the local reciprocal slab, including G=0."""
     def __init__(self, fft, volume, paths, rcut):
         self.fft = fft
+        self.volume = volume
         self.g = fft.g[fft.keep]
         shells, self.index = np.unique(fft.g2[fft.keep], return_inverse=True)
         self.forms = [_radial(path, shells, rcut)/volume if has_core(path) else None for path in paths]
@@ -52,3 +53,17 @@ class CoreCharge:
         spectrum = np.zeros(fft.g2.shape, dtype=complex)
         spectrum[fft.keep] = sum(self.atom(r, it) for r, it in zip(sites, species))
         return fft.field(spectrum).real*np.prod(fft.mesh)
+
+    def derivative(self, position, it, axis):
+        """d rho_core/d tau at the q of this FourierGrid, in the cell-phase convention."""
+        spectrum = np.zeros(self.fft.g2.shape, dtype=complex)
+        spectrum[self.fft.keep] = -1j*self.g[:, axis]*self.atom(position, it)
+        return self.fft.field(spectrum)*np.prod(self.fft.mesh)
+
+    def force(self, sites, species, vxc):
+        """Force at q=0 from rigid core translations against spin-averaged Vxc in Ry."""
+        fft = self.fft
+        v = fft.spectrum(vxc)[fft.keep].conj()/np.prod(fft.mesh)
+        result = np.array([-self.volume*((v*self.atom(r, it)).imag @ self.g)
+                           for r, it in zip(sites, species)])
+        return result if fft.domain is None else fft.domain.sum(result)

@@ -2,6 +2,8 @@
 
 从 ABACUS 的 LCAO 基态读取轨道、能量和几何，在 Python 中求解单重态 TDA，计算激子特征标、激发态解析力和速度矩阵。求解代码在 [src/](src/)，模块按 `lr.finite_q` 等名称调用。以下命令都在 naolab 根目录执行。
 
+也可以从 [naolab 的 SCF 数组](../dft/README.md#内存接口)直接调用 `FiniteQTDA.from_scf(state, q)`。这条路径包括标量单重态和共线自旋守恒的 TDA，支持 $q=0$ 及有限 $q$。
+
 先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pylri/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
 ## 算例与参考计算

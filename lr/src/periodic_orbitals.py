@@ -1,4 +1,4 @@
-"""Scalar ABACUS LCAO orbitals for neutral excitations on an unreduced k mesh."""
+"""Scalar and collinear LCAO orbitals for neutral excitations on an unreduced k mesh."""
 from functools import cached_property
 from pathlib import Path
 import re
@@ -8,6 +8,7 @@ from pyabacus.ModuleGint import GridIntegrator
 
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru)
+from abacus_io.scf import SCFBands
 from ao import bloch_tiles, overlap_matrices
 from lr.domain import GridDomain
 from lr.parallel import get_comm
@@ -68,7 +69,9 @@ class ScalarOrbitals:
                               grid_slice=self.domain.real_slice)
 
     def density_matrices(self, rows=slice(None)):
-        """Spin-summed P(k) without k weights, optionally restricted to a set of AO rows."""
+        """Unweighted P(k), with a leading spin axis for collinear SCF results."""
+        if getattr(self, "nspin", 1) == 2:
+            return (self.c[:, :, rows]*self.occupations[:, :, None]) @ self.c.conj().swapaxes(-1, -2)
         occupied = np.flatnonzero(np.any(self.occupations != 0., axis=0))
         if not occupied.size:
             raise ValueError("SCF orbitals contain no occupied bands")
@@ -80,23 +83,56 @@ class ScalarOrbitals:
 class PeriodicOrbitals(ScalarOrbitals):
     """KS data, AO metrics and sampled orbitals shared by calculations at different q."""
     def __init__(self, case, *, comm=None):
-        super().__init__(case, comm=comm)
+        if isinstance(case, SCFBands):
+            self._from_memory(case, comm)
+        else:
+            super().__init__(case, comm=comm)
+            self.nspin = 1
+            self._check_occupations()
+        self._sample()
+
+    @classmethod
+    def from_scf(cls, state, *, comm=None):
+        """Use a converged run_scf result without reading STRU, WFC or charge files."""
+        return cls(SCFBands(state), comm=comm)
+
+    def _from_memory(self, bands, comm):
+        self.comm = get_comm(comm)
+        self.domain = GridDomain(bands.mesh, self.comm if self.comm.size > 1 else None)
+        self.input = {"esolver_type": "ks", "pseudo_rcut": bands.rcut}
+        self.functional, self.nspin = bands.functional, bands.nspin
+        self.mesh, self.cutoff = bands.mesh, bands.cutoff
+        self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
+        self.symbols, self.upf, self.orbital_files = bands.symbols, bands.upf, bands.orbital_files
+        self.auxiliary = []
+        self.basis = load_orbitals(self.orbital_files)
+        self.channels = [self.basis.orbital_indices(it) for it in self.species]
+        self.k, self.weights = bands.k, bands.weights
+        self.c, self.e, self.occupations = bands.c, bands.e, bands.occ
+        self.no = bands.counts[0] if self.nspin == 1 else bands.counts
+        self.spin_density = bands.channels(bands.rho)[(slice(None),)+self.domain.real_slice]
+        self.density = self.spin_density.sum(axis=0).ravel()
+        self.nlcc = bands.nlcc
+
+    def _check_occupations(self):
         occ = self.occupations
         self.no = int(np.count_nonzero(occ[0] > 1.))
         if (not 0 < self.no < self.e.shape[1] or not np.allclose(occ[:, :self.no], 2., atol=2e-6, rtol=0)
                 or not np.allclose(occ[:, self.no:], 0., atol=2e-6, rtol=0)
                 or np.min(self.e[:, self.no:]) <= np.max(self.e[:, :self.no])):
             raise ValueError("Save occupied and empty bands of a gapped, integer-occupied ground state")
+
+    def _sample(self):
         domain = self.domain
         grid = self.grid_integrator()
         self.dv = grid.grid_weight
         nr = (domain.real_slice[0].stop - domain.real_slice[0].start)*self.mesh[1]*self.mesh[2]
-        self.psi = np.empty((len(self.k), nr, self.e.shape[1]), complex)
+        self.psi = np.empty((*self.c.shape[:-2], nr, self.c.shape[-1]), complex)
         for points, chi, _ in bloch_tiles(grid, self.k):
-            self.psi[:, points] = chi @ self.c
+            self.psi[..., points, :] = chi @ self.c
         # Keep self.basis on its original mesh for later Gint calls.
         self.s = overlap_matrices(load_orbitals(self.orbital_files), self.lattice, self.sites, self.species, self.k)
-        err = np.max(abs(self.c.conj().transpose(0, 2, 1) @ self.s @ self.c - np.eye(self.e.shape[1])))
+        err = np.max(abs(self.c.conj().swapaxes(-1, -2) @ self.s @ self.c - np.eye(self.e.shape[-1])))
         if not np.isfinite(err) or err > 3e-6:
             raise ValueError(f"Ground-state C†SC error {err:.3g}. Check the AO basis and k mesh")
 

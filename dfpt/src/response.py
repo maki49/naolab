@@ -7,11 +7,13 @@ from scipy.sparse.linalg import LinearOperator
 from ao import density_pair, project_field
 from bloch import k_partners
 from linalg import solve_linear
+from xc.core import CoreCharge
 from .fields import FourierGrid
 
 
 @dataclass
 class Response:
+    """For collinear spin all five electronic arrays have an extra leading spin axis."""
     D: np.ndarray                # (k, final band m, initial band n), Ry/Bohr
     dp: np.ndarray               # (k, final AO, initial AO)
     dw: np.ndarray               # energy-weighted density matrix, Ry/Bohr
@@ -29,6 +31,9 @@ def sternheimer(ground, partner, h, s, *, check_residual=False):
     p = np.empty_like(h)
     w = np.empty_like(h)
     residual = 0.
+    if not g.no:
+        return np.zeros_like(h), np.zeros_like(h), residual
+    degeneracy = getattr(g, "degeneracy", 2)
     for k, K in enumerate(partner):
         ck, cK = g.c[k], g.c[K]
         ek, eK = g.e[k], g.e[K]
@@ -55,9 +60,9 @@ def sternheimer(ground, partner, h, s, *, check_residual=False):
             residual = max(residual, np.max(abs(cK[:, u:].conj().T @ right_eq)),
                            np.max(abs(left_eq @ ck[:, u:])))
         soo = sm[:u, :u]
-        p[k] = 2*((right - oK @ soo) @ ok.conj().T + oK @ left)
+        p[k] = degeneracy*((right - oK @ soo) @ ok.conj().T + oK @ left)
         woo = hm[:u, :u] - (eK[:u, None]+ek[None, :u])*soo
-        w[k] = 2*((right*ek[:u] + oK @ woo) @ ok.conj().T + (oK*eK[:u]) @ left)
+        w[k] = degeneracy*((right*ek[:u] + oK @ woo) @ ok.conj().T + (oK*eK[:u]) @ left)
     return p, w, residual
 
 
@@ -72,25 +77,44 @@ class WaveVector:
         self.fft = FourierGrid(ground.mesh, ground.lattice, ground.cutoff, self.q)
         self.shells = self.fft.ionic_shells(ground.upf, ground.volume, ground.rcut)
 
+        self.core = CoreCharge(self.fft, ground.volume, ground.upf, ground.rcut) if ground.nlcc else None
+
     def density(self, dp):
+        if self.g.nspin == 1 and dp.ndim == 3:
+            return self.density(dp[None])[0]
         g = self.g
-        return sum(g.weights[k] * density_pair(g.chi[K], dp[k], g.chi[k]) for k, K in enumerate(self.partner))
+        return np.array([sum(g.weights[k]*density_pair(g.chi[K], block[k], g.chi[k])
+                             for k, K in enumerate(self.partner)) for block in dp])
 
     def normalize_response(self, density):
-        g = self.g
-        result = g.norm * density
-        if np.max(abs(self.q)) < 1e-12:
-            result -= g.rho * (g.dv*result.sum()/g.ne)
+        if self.g.nspin == 1 and density.ndim == 1:
+            return self.normalize_response(density[None])[0]
+        result = np.empty_like(density)
+        for i, ch in enumerate(self.g.channels):
+            result[i] = ch.norm*density[i]
+            if ch.ne and np.max(abs(self.q)) < 1e-12:
+                result[i] -= ch.rho*(self.g.dv*result[i].sum()/ch.ne)
         return result
+
+    def _solve_channels(self, h, s, *, check=False):
+        results = [sternheimer(ch, self.partner, block, s, check_residual=check)
+                   for ch, block in zip(self.g.channels, h)]
+        dp, dw, residual = zip(*results)
+        return np.stack(dp), np.stack(dw), max(residual)
 
     def project_field(self, field):
         g = self.g
         return np.array([project_field(g.chi[K], field, g.chi[k], g.dv) for k, K in enumerate(self.partner)])
 
-    def response_potential(self, density, ionic, kb):
-        """Return the screened local field and the full fixed-AO operator B(K,k)."""
-        field = ionic + self.fft.hartree(density) + self.g.fxc*density
-        return field, kb + self.project_field(field)
+    def response_potential(self, density, ionic, kb, core=0.):
+        """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
+        g = self.g
+        if g.nspin == 1 and density.ndim == 1:
+            field, b = self.response_potential(density[None], ionic, kb, core)
+            return field[0], b[0]
+        dvxc = g.xc.apply((density+core/g.nspin).reshape(g.xc.v.shape), self.fft)
+        field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
+        return field, kb + np.array([self.project_field(v) for v in field])
 
     def solve(self, atom, axis, tol=1e-9):
         if not np.isfinite(tol) or tol <= 0:
@@ -102,44 +126,50 @@ class WaveVector:
         ionic = self.fft.ionic_derivative(self.shells[g.species[atom]], g.sites[atom], axis)
         s = np.empty_like(g.ints.s)
         fixed = np.empty_like(s)
-        moving = np.empty_like(s)
-        basis_density = np.zeros(g.rho.shape, complex)
+        moving = np.empty((g.nspin, *s.shape), complex)
+        basis_density = np.zeros((g.nspin, g.chi.shape[1]), complex)
+        dc = 0.
+        if self.core is not None:
+            dc = self.core.derivative(g.sites[atom], g.species[atom], axis).ravel()
         for k, K in enumerate(self.partner):
             s[k], core, fixed[k] = g.ints.derivative(k, K, atom, axis)
             eta_plus = -g.grad[K, axis] * mask
             eta_minus = -g.grad[k, axis] * mask
-            basis_density += g.weights[k] * (density_pair(eta_plus, g.p[k], g.chi[k])
-                                             + density_pair(g.chi[K], g.p[K], eta_minus))
-            moving[k] = (core - fixed[k] + project_field(eta_minus, g.v, g.chi[k], g.dv)
-                         + project_field(g.chi[K], g.v, eta_plus, g.dv))
+            for i, ch in enumerate(g.channels):
+                basis_density[i] += g.weights[k] * (density_pair(eta_plus, ch.p[k], g.chi[k])
+                                                    + density_pair(g.chi[K], ch.p[K], eta_minus))
+                moving[i, k] = (core - fixed[k] + project_field(eta_minus, ch.v, g.chi[k], g.dv)
+                                + project_field(g.chi[K], ch.v, eta_plus, g.dv))
         n0 = self.normalize_response(basis_density)
-        _, b0 = self.response_potential(n0, ionic, fixed)
-        rhs, _, _ = sternheimer(g, self.partner, moving + b0, s)
+        _, b0 = self.response_potential(n0, ionic, fixed, dc)
+        rhs, _, _ = self._solve_channels(moving+b0, s)
         zero = np.zeros_like(s)
 
         def matvec(vector):
-            dp = vector.reshape(s.shape)
+            dp = vector.reshape(rhs.shape)
             dn = self.normalize_response(self.density(dp))
             _, induced = self.response_potential(dn, 0., 0.)
-            response, _, _ = sternheimer(g, self.partner, induced, zero)
+            response, _, _ = self._solve_channels(induced, zero)
             return (dp - response).ravel()
 
         iterations = []
-        op = LinearOperator((s.size, s.size), matvec=matvec, dtype=complex)
+        op = LinearOperator((rhs.size, rhs.size), matvec=matvec, dtype=complex)
         try:
-            coeff = solve_linear(op, rhs.ravel(), method="gmres", initial_guess=np.zeros(s.size, dtype=rhs.dtype),
+            coeff = solve_linear(op, rhs.ravel(), method="gmres", initial_guess=np.zeros(rhs.size, dtype=rhs.dtype),
                                  tol=tol, atol=tol*1e-3, callback=iterations.append)
         except RuntimeError as error:
             raise RuntimeError(f"Screening failed for atom {atom}, direction {axis}: {error}") from error
-        dp = coeff.reshape(s.shape)
+        dp = coeff.reshape(rhs.shape)
         n = self.normalize_response(basis_density + self.density(dp))
-        field, b = self.response_potential(n, ionic, fixed)
-        updated, dw, eq_error = sternheimer(g, self.partner, moving + b, s, check_residual=True)
+        field, b = self.response_potential(n, ionic, fixed, dc)
+        updated, dw, eq_error = self._solve_channels(moving + b, s, check=True)
         dm_error = np.max(abs(updated-dp))
         n_error = np.max(abs(self.normalize_response(self.density(updated-dp))))
         if dm_error > 5*tol*(1+np.linalg.norm(dp)) or n_error > 5*tol*(1+np.linalg.norm(n)):
             raise RuntimeError(f"Inconsistent density response: max |ΔP|={dm_error}, max |Δn|={n_error}")
         if eq_error > max(5*tol, 20*g.ks_error)*(1+np.linalg.norm(moving+b)):
             raise RuntimeError(f"Projected Sternheimer residual {eq_error:.3g} Ry/Bohr exceeds the ground-state accuracy")
-        vertex = g.c[self.partner].conj().transpose(0, 2, 1) @ b @ g.c
-        return Response(vertex, dp, dw, n, field, len(iterations), n_error, dm_error, eq_error)
+        vertex = [ch.c[self.partner].conj().transpose(0, 2, 1) @ block @ ch.c
+                  for ch, block in zip(g.channels, b)]
+        return Response(g.pack(vertex), g.pack(dp), g.pack(dw), g.pack(n), g.pack(field),
+                        len(iterations), n_error, dm_error, eq_error)

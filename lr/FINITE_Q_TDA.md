@@ -1,10 +1,18 @@
-# 有限 $q$ 的单重态 LR-TDA 与激子特征标
+# 有限 $q$ 的 LR-TDA 与激子特征标
 
 用一次 ABACUS LCAO 基态计算不同总动量 $q$ 的电子–空穴激发。输入是闭壳层、整数占据、有带隙的标量基态。当前实现共振 TDA 块，提供 RPA（Hartree）、LDA（Slater/PZ）、PBE、HF 和 HSE 核。输出为激发能、复振幅和本征对残差。stateid 可以直接读取同次求解的数组，分析 $q$ 的小群和指定根子空间的特征标。[求解器](src/finite_q.py) · [内存适配](src/stateid_adapter.py)
 
+## 从内存读取基态
+
+[`FiniteQTDA.from_scf(state, q)`](src/finite_q.py) 接受 [`run_scf` 返回的状态](../dft/README.md#内存接口)。同一基态算多个 $q$ 时，可先构造 `g = PeriodicOrbitals.from_scf(state)`，再调用 `FiniteQTDA(g, q)`。支持 LDA、PBE 和仅含 Hartree 核的 RPA。含 NLCC 时在价密度加芯密度上求核，激发过程中固定原子核。
+
+`nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
+
 ## 运行
 
-基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。LDA、PBE 和 HSE 的局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
+以下命令使用 ABACUS 文件。
+
+基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。文件入口的 LDA、PBE 和 HSE 局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
 
 下面以岩盐 LiF 的 $4\times4\times4$ 网格为例。轨道和赝势目录采用 SG15 和 Orb-v2 的布局，可以把前两条路径改为本机的位置。只运行谱时，Python 环境需要 [pyabacus-int](../ao/README.md#安装)、NumPy、SciPy，以及对应核使用的 Libxc 或 pylri。计算特征标时再安装带有限 $q$ 支持的 stateid，本次验证使用提交 `f04ff36`。[LiF 输入](examples/lif/INPUT) · [原胞和轨道文件名](examples/lif/STRU) · [k 网格](examples/lif/KPT)
 
