@@ -1,0 +1,131 @@
+# 数值原子轨道积分
+
+`ao` 为 [LR](../lr/README.md) 和 [DFPT](../dfpt/README.md) 提供双中心积分、实空间格点积分、位置和速度矩阵。底层的 `ModuleNAO`、`ModuleGint` 和可选的 `ModuleRI` 来自 [pyabacus-int](https://github.com/maki49/pyabacus-int)。
+
+## 安装
+
+从 naolab 根目录运行下面的命令。先准备 C++ 编译器、CMake、OpenMP 和数值库。使用 oneMKL 时可先执行 `source /opt/intel/oneapi/setvars.sh`。其他后端及依赖见 [pyabacus-int 构建说明](https://github.com/maki49/pyabacus-int/blob/main/CONTRIBUTING.md)。
+
+```bash
+git submodule update --init pyabacus-int
+python3 -m venv .venv
+.venv/bin/python -m pip install ./pyabacus-int 'scipy>=1.15'
+```
+
+已有 `~/pyabacus-int` 独立检出时，也可直接执行 `.venv/bin/python -m pip install "$HOME/pyabacus-int" 'scipy>=1.15'`。发行包名为 `pyabacus-int`，Python 中仍用 `import pyabacus`。旧版 `pyabacus` 占用相同的导入路径，迁移已有环境时先用 `.venv/bin/python -m pip uninstall pyabacus` 卸载旧包。算例通过相对链接复用子模块中的数据，两种安装方式都要初始化子模块。可用 `git submodule status` 查看仓库固定的版本。
+
+HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal、LibRI 和 LibComm。用下面的命令启用 `ModuleRI`，再按 [pylri 编译说明](../pylri/README.md#编译和验证) 安装交换收缩扩展。CUDA 格点积分可另加 `-Ccmake.define.PYABACUS_GINT_CUDA=ON`。
+
+```bash
+.venv/bin/python -m pip install './pyabacus-int[mpi]' 'scipy>=1.15' \
+    -Ccmake.define.PYABACUS_RI=ON \
+    -Ccmake.define.LIBRI_DIR="$HOME/LibRI" \
+    -Ccmake.define.LIBCOMM_DIR="$HOME/LibComm"
+```
+
+安装、下列数值对照和 C++ 计时均可在本仓库完成。生成新的 SCF 基态或原生参考时才需要相应的 ABACUS 可执行文件。[测试数据与单元测试](../tests/README.md)
+
+## 共用 AO 积分
+
+调用方给出几何、$k$ 点、格点场或密度矩阵，并负责占据数、$k$ 点权重和响应方程。双中心表会重采样传入的径向轨道。若同时做格点积分，应先用原始径向轨道初始化 Gint，或给双中心表单独加载一份轨道。[双中心积分](two_center.py) · [格点积分](grid.py)
+
+| 入口 | 输入与返回值 |
+|---|---|
+| `position_blocks(tables, lattice, sites, species, projectors=False)` | 以 $(i,j,R)$ 为键返回形状为 `(3,ni,nj)` 的 $\langle\phi_{i0}\vert\mathbf r\vert\phi_{jR}\rangle$，单位为 Bohr。设置 `projectors=True` 将 ket 换成 $\beta_{jR}$。 |
+| `overlap_matrices(..., ket_center_derivative=True)` | 返回 $S(k)$ 和固定 bra 的 $\langle\chi_{\mu k}\vert\partial_{\tau_{\nu\alpha}}\chi_{\nu k}\rangle$，后者形状为 `(nk,3,nao,nao)`。省略开关时只算 $S(k)$。 |
+| `nonlocal_matrices(tables, lattice, sites, species, kpoints)` | 用 `TwoCenter(basis, upf)` 的 AO–投影子表逐中心累加 $V_{\rm nl}(k)=\sum_I B_I(k)D_I B_I(k)^\dagger$。需要多次求导时可构建 `BlochIntegrals`，用 `nonlocal_matrix(k)` 复用投影子重叠，用 `derivative(k,K,atom,axis)` 取移动 AO 的 $\delta S,\delta(T+V_{\rm nl})$ 及固定 AO 的 $\delta V_{\rm nl}$。实 $\Gamma$ 的 `two_center_derivatives` 可只计算指定的 AO 行、列。 |
+| `vlocal(grid, field)`、`dvlocal(grid, field)` | 实 $\Gamma$ 点分别返回 $\langle\mu\vert v\vert\nu\rangle$ 和 $\langle\mu\vert v\vert\nabla_{\!r}\nu\rangle$。后者求右轨道的空间导数，右轨道中心导数带负号。场本身的导数通过 `vlocal(grid, dfield)` 投影。`gamma_local_derivatives` 将这项与两侧轨道中心导数组合成完整的局域离子势 AO 导数。 |
+| `fvl(grid, field, dm)`、`density(grid, dm)` | `fvl` 直接返回各原子的 AO 基组力，单位为 Ry/Bohr（场以 Ry 计）。对有向密度矩阵，它返回两倍的右端收缩。两者都可复用 `pack_density` 得到的原生实空间块，传 `packed=True` 即可。 |
+| `project_field(bra, field, ket, weight)` | 有限 $q$ 时，传入含完整 Bloch 相位的 bra、格点场和 ket，计算 $\langle\chi_{\mu,K}\vert v_q\vert\chi_{\nu,k}\rangle$，其中 $K=[k+q]$。把 ket 换成其空间梯度即可求对应的单侧导数。`bloch_tiles` 可按当前 rank 的网格分块提供轨道值和梯度。 |
+
+在 `DistributedGridIntegrator` 上，`vlocal` 返回本 rank 的二维 AO 块，`density` 和 `fvl` 接受同一分布的密度矩阵，`fvl` 在积分器内部归约原子力。显式 `dvlocal` 矩阵目前使用 `GridIntegrator` 的 CPU 接口，对给定网格切片只累加该切片。[积分测试](test/verify_integrals.py)用 H 和 Si 的真实轨道检查右导数、非局域离子势、有限位移、有向力收缩和多 $k$ 密度的 Fourier 相位。
+
+## 位置与速度矩阵
+
+[位置积分](position.py)沿用 pyabacus 的双中心重叠表。把以 bra 为原点的 $r_\alpha\phi_{lm}$ 分到 $l\pm1$ 两组径向通道，方向余弦系数按角动量缓存，最后加上 $\tau_{i\alpha}S_{ij}(R)$。若 bra 也平移到 $L$ 胞，需在相对平移 $R-L$ 的结果上再加 $L_\alpha S_{ij}(R-L)$，其中 $L_\alpha$ 取笛卡尔分量。普通 `TwoCenter` 可直接使用。对照 `out_mat_r` 时，用独立的一份径向轨道建立 `TwoCenter.for_position(basis, upf, lcao_ecut=...)`，复现原生位置表的加密动量网格。[H₂O 与碳的逐块对照](test/verify_position.py)
+
+[速度矩阵](velocity.py)提供两条路径。`semilocal_velocity` 计算动量及非局域赝势对易子。`full_velocity` 在非正交基中组合 $H,S,\partial_k H,\partial_k S,r$，可包含精确交换。由基态选择方法、投影到 KS 轨道和写出 LibRPA 文件见 [LR 速度矩阵](../lr/README.md#velocity-matrices)。
+
+## 双中心和非局域赝势
+
+[`two_center.py`](../two_center.py) 从 H 的 `.orb` 和标量模守恒 UPF 2 文件建立 AO–AO 动能与 AO–β 重叠表。位移参数是 ket 中心减 bra 中心，以 Bohr 为单位。对投影子中心 $I$，令 $X_{\mu a}=\langle\phi_\mu|\beta_{Ia}\rangle$，则 $V^I_{\mathrm{NL}}=Xh^I X^\mathsf{T}$。`info.coupling` 给出与 `snap` 列顺序一致的 $h^I$。脚本移动第二个氢原子，对相关 AO 中心和投影子中心分别求导，然后逐元素对照 ABACUS 的 $10\times10$ 导数矩阵，单位为 Ry/Bohr。
+
+## 格点积分
+
+[`grid_integrals.py`](../grid_integrals.py) 用金刚石 Si 的双原子原胞读取 `Si_dojo_6au_sz.orb`。格矢为行向量，格矢与原子笛卡尔坐标均以 Bohr 计。网格为原胞内均匀无偏移网格，数组形状为 `(nx, ny, nz)`，最后一维变化最快。
+
+- `local_blocks(V)` 投影实周期势，返回 `(i, j, R)` 到实 AO 矩阵块的映射。$\mathbf R$ 是 ket 相对于 bra 的晶格平移。取 $V=1$ 后可逐块与 ABACUS 的 $S(\mathbf R)$ 文件对照。
+- `density_from_blocks(dm_blocks)` 从相同有向索引的实密度矩阵块得到原胞网格密度。密度矩阵应已包含占据数和适用的权重。缺省块贡献零。
+- `local_matrix(V)` 和 `density(dm)` 接受 Γ 点表示。脚本用参考重叠矩阵归一化四个双占据测试态，积分电子数应趋近 8。脚本还对一个空间变化的势检验密度收缩与势投影的伴随关系。
+- `tiles(gradients=True)` 从同一原生 Gint 上下文取得周期像与 AO 插值表，按连续格点段返回各像的 AO 值和三个空间梯度分量。`block_size` 控制 Python 采样段的长度。平移标签 $\mathbf T$ 对应的物理中心是 $\boldsymbol\tau_i+\mathbf T A$，其中 $A$ 是格矢矩阵。
+
+自洽循环推荐复用一个 `GridIntegrator`。每轮只传入实数格点势或一维密度矩阵数据。令 `v = grid.cal_gint_vl(V)`、`rho = grid.cal_gint_rho(p)`，同一个布局下应有 `p @ v == grid.grid_weight * (rho * V).sum()`，允许浮点舍入误差。`grid.block_layout` 的每一项是 `(i, j, R, offset, rows, cols)`。该块在 `p`、`v` 中占同一段连续空间。只要几何和网格固定，晶格平移、块大小和偏移都可复用。`symmetric=True` 适用于满足 $P_{ij}(\mathbf R)=P_{ji}(-\mathbf R)^\mathsf{T}$ 的实密度矩阵。
+
+## 数值对照
+
+从仓库根目录运行。双中心和格点脚本分别核对 H₂ 导数矩阵和金刚石 Si 的 $S(R)$。位置积分测试逐块比较 H₂O 和碳的三个笛卡尔分量，并检查投影子随原点移动的变换。速度测试覆盖非正交基对易子和边界镜像。
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv/bin/python two_center.py
+.venv/bin/python grid_integrals.py
+.venv/bin/python grid_integrals.py --mesh 24
+.venv/bin/python -m ao.test.verify_integrals
+.venv/bin/python -m ao.test.verify_position
+.venv/bin/python -m unittest ao.test.test_velocity
+```
+
+### 与原生 C++ 的单次积分耗时
+
+[计时脚本](../benchmark_gint.py)默认从 `pyabacus-int/vendor/abacus/source` 和 `pyabacus-int/src/ModuleGint` 读取头文件。若 wheel 来自另一份检出，应在脚本名后传入对应路径，例如 `"$HOME/pyabacus-int"`。
+
+```bash
+.venv/bin/python benchmark_gint.py --mesh 48 --loops 40
+.venv/bin/python benchmark_gint.py --mesh 64 --repeat-cell 2 --loops 40
+.venv/bin/python benchmark_gint.py --mesh 64 --repeat-cell 2 --loops 40 --derivatives
+```
+
+`benchmark_gint.py` 把同目录的 [C++ 驱动](../benchmark_gint.cpp)编译为临时动态库，链接已安装 wheel 的 `libgintpack` 和 `libnaopack`。在同一进程中，两侧分别持有相同几何的上下文，使用同一势场和有向密度矩阵。C++ 直接把预分配的 `HContainer` 和网格数组传给两个 ABACUS 积分入口。Python 的耗时包含参数检查、结果数组分配和边界复制。两侧各预热两次，随后逐轮交换调用顺序，每次测量排除几何初始化。最后对所有势矩阵元及所有密度网格点作逐元素比较，容差为 `rtol=1e-11, atol=1e-13`。
+
+历史基准使用 Intel Core Ultra 9 285H、oneMKL、连续 float64 数组，40 对计时。前两个时间列是各自的墙钟时间中位数。配对比值是逐轮计算 Python/C++ 后取中位数和四分位区间。
+
+| 算例 | OpenMP 线程 | 接口 | C++ (ms) | Python (ms) | 配对比值 [Q1, Q3] |
+|---|---:|---|---:|---:|---|
+| Si₂，48³ | 1 | vl | 6.820 | 7.543 | 1.062 [0.981, 1.207] |
+| Si₂，48³ | 1 | rho | 8.243 | 8.355 | 0.993 [0.892, 1.140] |
+| Si₁₆，64³ | 1 | vl | 18.182 | 19.046 | 1.007 [0.953, 1.111] |
+| Si₁₆，64³ | 1 | rho | 23.308 | 22.889 | 0.988 [0.926, 1.108] |
+| Si₁₆，64³ | 4 | vl | 6.929 | 7.222 | 1.049 [0.944, 1.159] |
+| Si₁₆，64³ | 4 | rho | 8.335 | 8.539 | 1.022 [0.918, 1.130] |
+
+测量时用 `taskset -c 5` 或 `taskset -c 4-7` 限制 CPU 范围，设 `OMP_PROC_BIND=false`，BLAS 固定单线程。编译需要与 wheel 匹配的源码和 FFTW 头文件，oneMKL 环境下使用 `MKLROOT`。CUDA wheel 在有可用 GPU 时可加 `--device cuda` 做相同的对照，通过 `CUDAToolkit_ROOT` 指定工具链位置。
+
+提交 `d3d4cbd95` 的回归使用同一 Si₁₆、64³ 算例、一个线程及默认 CPU 亲和性。40 对测量的 Python/C++ 耗时比中位数为 `vl` 1.016、`rho` 1.017、`dvlocal` 1.001、`fvl` 1.014，四项均通过逐元素检查。前两项测量的是 packed 接口。Γ 点稠密接口另有回归，覆盖输入原子顺序交错及有向密度矩阵，稠密势矩阵与密度现在直接复用积分器的 `HContainer`。
+
+## 早期版本的验证记录
+
+以下提交号和测试计数对应独立打包前的积分实现，供比对历史结果。
+
+单进程 wheel 回归对应提交 `35beb0fbe`。oneMKL 和 GNU/OpenBLAS 两种 CPU wheel 的全套测试均为 83 项通过、7 项按配置跳过。Fisherd 作业 2348 在 RTX 3090 上运行启用 CUDA Gint 和 CPU RI 的同一个 wheel，两个模块的 14 项专项测试全部通过，全套为 85 项通过、5 项因 driver 或 ATen 配置跳过。独立 pylri 的三项回归通过。
+
+### AO 梯度、局域势力与 LR-TDDFT（`cb4e02b75`）
+
+Fisherd 的 Slurm 作业 2313 使用 CUDA 12.4 为 RTX 3090 构建的 wheel。格点专项 10/10 通过，全包为 79 项通过、5 项因可选 driver/ATen 条件跳过。`grid_integrals.py --mesh 48 --device cuda` 的 GPU 力与 CPU 梯度积逐原子收缩最大差为 $3.053\times10^{-15}$ Ry/Bohr。Fisherd 使用系统 libstdc++ 和构建时的 oneMKL 2025.2 运行库，以避免 Anaconda 加载同名的其他版本。
+
+Si₁₆、$64^3$ 网格、一个 OpenMP 线程。下表使用 `--derivatives`，每项 40 对。C++ 的 `dvlocal` 保留三个原生输出矩阵，Python 包含了将三个矩阵复制到返回数组的耗时。两侧均逐元素核对。
+
+| 平台与实际执行设备 | 接口 | 直接 C++ (ms) | Python (ms) | 配对比值中位数 [Q1, Q3] |
+|---|---|---:|---:|---|
+| 本机 CPU | dvlocal | 47.453 | 47.972 | 0.990 [0.945, 1.058] |
+| 本机 CPU | fvl | 38.370 | 39.275 | 0.981 [0.939, 1.068] |
+| Fisherd 作业 2314，CPU | dvlocal | 115.635 | 115.815 | 1.002 [0.999, 1.006] |
+| Fisherd 作业 2314，RTX 3090 | fvl | 21.075 | 21.125 | 1.017 [0.984, 1.041] |
+
+本地三种 wheel 全套各 77 项通过、7 项按条件跳过。原生 ABACUS 的 Γ 点闭壳层、开壳层 LDA 激发态力 Autotest 共通过 10 项能量和力对照。
+
+### 势投影与密度收缩（`7ea79edbc`）
+
+- oneMKL、GNU/OpenBLAS、CUDA 三种 wheel 的 `python -m pytest -q` 均为 75 项通过、6 项按条件跳过。OpenMP 四线程的 `test_gint.py` 为 6 项通过、1 项 CUDA 跳过。本机驱动无法运行 CUDA 设备计算。
+- `two_center.py` 对 H 双原子 $10\times10$ 导数矩阵的最大绝对误差分别为动能 $3.452\times10^{-9}$、非局域赝势 $2.501\times10^{-10}$ Ry/Bohr。
+- `grid_integrals.py --mesh 48` 对 Si 原胞 13 个平移的重叠矩阵最大误差为 $8.866\times10^{-7}$，积分电子数为 7.999994519，势与密度的伴随残差为 $3.553\times10^{-15}$。
+- 原生 ABACUS v3.11.0-beta14 的四项 Gint CTest 和一项邻居表 CTest 均通过。标准 Autotest 运行 `scf_out_dh`、`scf_force_stress` 和 `scf_out_hsr` 使用 2 个 MPI 进程，`01_LJ_Anderson` 按仓库配置使用 4 个 MPI 进程，各进程 1 个 OpenMP 线程，均匹配仓库参考。额外配置中，关闭 FFT 双中心积分后的 LCAO 数值以及 2 进程的 Anderson 轨迹与相应标准参考有差别。

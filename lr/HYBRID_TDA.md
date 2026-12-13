@@ -4,25 +4,23 @@
 
 ## 复跑
 
-本例取自 ABACUS 的 `tests/08_RI/lr_tddft_lda_s1_gamma`，保留 28 bohr 立方盒与 H、O 赝势和轨道。三个原子对应 5、5、13 个 AO，活性空间为 4 个占据和 2 个空轨道。两个赝势的 `core_correction` 均关闭。电荷网格为 $60^3$，密度截断为 40 Ry。为了快速核对实现，两条路线都固定 `exx_ccp_rmesh_times 1`。该算例只用于相同离散参数的数值对照。
+本例使用[水分子输入](../tests/08_RI/lr_tddft_lda_s1_gamma/)，保留 28 bohr 立方盒与 H、O 赝势和轨道。三个原子对应 5、5、13 个 AO，活性空间为 4 个占据和 2 个空轨道。两个赝势的 `core_correction` 均关闭。电荷网格为 $60^3$，密度截断为 40 Ry。为了快速核对实现，两条路线都固定 `exx_ccp_rmesh_times 1`。该算例只用于相同离散参数的数值对照。
 
-下列命令在本机运行。ABACUS 需启用 LCAO、LibRI/EXX 和 Libxc。Python 环境需安装此工作区的 pyabacus、pylri、NumPy 和 SciPy。所用原生二进制为 `v3.11.0-beta14`，对应工作树提交 `426a5ac0497880399ecda15dc12609fc76b2a43d`，LibRI 提交为 `da2758c`，HSE 在两端均调用 Libxc 5.2.3。下列两个输出目录由脚本新建。
+下列命令从 naolab 根目录运行。ABACUS 需启用 LCAO、LibRI/EXX 和 Libxc。Python 环境需安装 [启用 RI 的 pyabacus-int](../ao/README.md#安装)、pylri、NumPy 和 SciPy。所用原生二进制为 `v3.11.0-beta14`，对应工作树提交 `426a5ac0497880399ecda15dc12609fc76b2a43d`，LibRI 提交为 `da2758c`，HSE 在两端均调用 Libxc 5.2.3。下列两个输出目录由脚本新建。
 
 ```bash
-cd ~/work/codelab/pyabacus-call
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-abacus_repo=~/abacus/abacus-develop
-abacus_bin=/tmp/abacus-pr8368-follow8439-build/abacus_std_para
-xc_lib=~/soft/libxc-5.2.3-kxc/lib/libxc.so.9
+abacus_bin=/path/to/abacus
+xc_lib=/path/to/libxc.so
 run_dir=$(mktemp -d)
 
 (
 set -e
 for kernel in hf hse; do
-    .venv/bin/python -m lr.test.prepare_hybrid_water "$abacus_repo" "$run_dir/$kernel" "$kernel"
+    .venv/bin/python -m lr.test.prepare_hybrid_water . "$run_dir/$kernel" "$kernel"
     (cd "$run_dir/$kernel" && "$abacus_bin" > case.log 2>&1)
-    .venv/bin/python -m lr.hybrid_tda "$abacus_repo" "$run_dir/$kernel" --libxc "$xc_lib" --integrals files
-    .venv/bin/python -m lr.hybrid_tda "$abacus_repo" "$run_dir/$kernel" --libxc "$xc_lib" --integrals memory
+    .venv/bin/python -m lr.hybrid_tda . "$run_dir/$kernel" --libxc "$xc_lib" --integrals files
+    .venv/bin/python -m lr.hybrid_tda . "$run_dir/$kernel" --libxc "$xc_lib" --integrals memory
 done
 )
 ```
@@ -38,27 +36,27 @@ done
 set -e
 for kernel in hf hse; do
     gs="$run_dir/${kernel}_ks"
-    .venv/bin/python -m lr.test.prepare_hybrid_water "$abacus_repo" "$gs" "$kernel" --ground-state-only
+    .venv/bin/python -m lr.test.prepare_hybrid_water . "$gs" "$kernel" --ground-state-only
     (cd "$gs" && "$abacus_bin" > case.log 2>&1)
-    .venv/bin/python -m lr.hybrid_tda "$abacus_repo" "$gs" --solve-only --nroots 2 --libxc "$xc_lib"
+    .venv/bin/python -m lr.hybrid_tda . "$gs" --solve-only --nroots 2 --libxc "$xc_lib"
 done
 )
 ```
 
-Python 调用可直接取到各根的能量、振幅与残差范数。部分谱用带逆能隙预条件的 LOBPCG，初猜由占据–空带对给出。全谱及相对于根数很小的跃迁空间用 `eigh`。[初猜及求解器选择](../README.md#响应方程的求解器与初猜)
+Python 调用可直接取到各根的能量、振幅与残差范数。将 `/path/to/hf_ks` 替换为上一步的 `$run_dir/hf_ks`。部分谱用带逆能隙预条件的 LOBPCG，初猜由占据–空带对给出。全谱及相对于根数很小的跃迁空间用 `eigh`。[初猜及求解器选择](../linalg/README.md)
 
 ```python
 from pathlib import Path
 from lr.hybrid_tda import WaterTDA
 
-system = WaterTDA(Path.home() / "abacus/abacus-develop", Path("/tmp/pyabacus-native-hybrid-1201/hf_ks"))
+system = WaterTDA(Path("."), Path("/path/to/hf_ks"))
 energy_ry, amplitudes, residual_ry = system.solve(nroots=2)
 # amplitudes[root, i_occ, a_virt], normalized in the transition basis
 ```
 
-实际运行的两套 `ksdft` 输出目录均无 `Cs`、`Vs` 或 `Excitation*`。对照另一目录中独立运行的原生 `ks-lr`，HF 最低两根为 $0.747290085734$ 和 $0.917584156784$ Ry，最大差 $2.93\times10^{-10}$ Ry。HSE06 为 $0.630899326010$ 和 $0.782733246598$ Ry，最大差 $6.28\times10^{-10}$ Ry。分别请求 1、2、8 根均已验证，全部八根最大误差与下表的内存路线一致。本机基态保存在 `/tmp/pyabacus-native-hybrid-1201/{hf_ks,hse_ks}`。
+实际运行的两套 `ksdft` 输出目录均无 `Cs`、`Vs` 或 `Excitation*`。对照另一目录中独立运行的原生 `ks-lr`，HF 最低两根为 $0.747290085734$ 和 $0.917584156784$ Ry，最大差 $2.93\times10^{-10}$ Ry。HSE06 为 $0.630899326010$ 和 $0.782733246598$ Ry，最大差 $6.28\times10^{-10}$ Ry。分别请求 1、2、8 根均已验证，全部八根最大误差与下表的内存路线一致。
 
-若 STRU 给出 `ABFS_ORBITAL`，两个校验脚本都会把各物种的外部辅助轨道交给原生拟合器，与同原子 PCA 基合并。ABACUS 从**算例工作目录**解析该段的相对路径，绝对路径原样使用。实测在 HF 水算例追加 H 的 `H_gga_6au_60Ry_1s.orb`（相对路径）与 O 的 `O_gga_6au_60Ry_1s1p.orb`（绝对路径），H 的辅助维数从 15 增至 16。内存计算对原生 8 根最大误差 $2.203\times10^{-9}$ Ry，对 64 个矩阵元最大误差 $2.432\times10^{-9}$ Ry。独立的积分和方向导数检查可用 `python -m lr.test.check_ri_integrals "$run_dir/hf"` 复跑，17 位导出加 `--digits 17`。 该检查用同一个 `pyabacus.ModuleRI.RIIntegrator` 拟合中心构型和正负位移，只在中心构型请求解析导数。固定晶胞的多个离子步可按同一方式复用径向表。
+若 STRU 给出 `ABFS_ORBITAL`，两个校验脚本都会把各物种的外部辅助轨道交给原生拟合器，与同原子 PCA 基合并。ABACUS 从**算例工作目录**解析该段的相对路径，绝对路径原样使用。实测在 HF 水算例追加 H 的 `H_gga_6au_60Ry_1s.orb`（相对路径）与 O 的 `O_gga_6au_60Ry_1s1p.orb`（绝对路径），H 的辅助维数从 15 增至 16。内存计算对原生 8 根最大误差 $2.203\times10^{-9}$ Ry，对 64 个矩阵元最大误差 $2.432\times10^{-9}$ Ry。独立的积分和方向导数检查可用 `python -m lr.test.check_ri_integrals "$run_dir/hf"` 复跑，17 位导出加 `--digits 17`。该检查用同一个 `pyabacus.ModuleRI.RIIntegrator` 拟合中心构型和正负位移，只在中心构型请求解析导数。固定晶胞的多个离子步可按同一方式复用径向表。
 
 HSE 的半局域核当前由价电子密度构造。脚本在读取 UPF 头时检查每种元素的 `core_correction`，遇到 NLCC 或无法确认该标志时终止，并给出相关赝势路径。仅比较 $C,V$ 及其导数的 `test/check_ri_integrals.py` 可用于带 NLCC 的算例，这些拟合积分只依赖轨道与几何。
 
@@ -68,13 +66,13 @@ MPI 需要与 pylri 使用相同 MPI 实现的 `mpi4py` 与启动器。下例在
 
 ```bash
 export OMP_NUM_THREADS=2 OMP_DYNAMIC=FALSE OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-mpiexec -n 2 .venv/bin/python -m lr.hybrid_tda "$abacus_repo" "$run_dir/hse_ks" \
+mpiexec -n 2 .venv/bin/python -m lr.hybrid_tda . "$run_dir/hse_ks" \
   --solve-only --nvirt 2 --nroots 2 --libxc "$xc_lib"
 ```
 
 默认任务并行模式下，`WaterTDA(..., comm=...)` 接受 `mpi4py` 通信器，MPI 启动时默认使用 `COMM_WORLD`。通信器内所有 rank 使用相同输入调用 `solve()`，每个 rank 都得到按能量排序的根、振幅与残差，CLI 在 rank 0 打印结果。rank 0 只拟合或读取一次 $C,V$，再广播给各 rank。各 rank 保留完整格点、FFT 和自己的 `COMM_SELF` 交换上下文，可同时处理不同试探振幅。当跃迁数 $N<5n_\mathrm{roots}$ 时，各 rank 分担矩阵列，再由 rank 0 稠密对角化。更大的窗口由 rank 0 驱动预条件 LOBPCG，各 rank 分担试探列，返回前逐根检查真实残差。算子调用分摊到多个 rank，每个 rank 的内存仍须容纳完整 RI 积分和格点。[MPI 调度](src/parallel.py) · [交换接口](../pylri/README.md)
 
-使用 `--distributed` 时，同一通信器的 rank 合作计算一个试探振幅。Gint 和 LibRI 收发同一布局的局部 AO 子矩阵，内存路径按第一原子分区生成 RI 几何。[两种 MPI 模式](../README.md#分布式网格ri-和-ao-矩阵)
+使用 `--distributed` 时，同一通信器的 rank 合作计算一个试探振幅。Gint 和 LibRI 收发同一布局的局部 AO 子矩阵，内存路径按第一原子分区生成 RI 几何。[两种 MPI 模式](README.md#分布式网格ri-和-ao-矩阵)
 
 在上述两套纯 KS 基态上，以单 rank、单线程为参考，两个 rank 各用 2 和 4 个 OpenMP 线程分别求前两根。两次运行中，HF 根的最大绝对差为 $2.11\times10^{-12}$ Ry，HSE06 为 $7.26\times10^{-13}$ Ry。将各态归一化振幅展平为向量 $x_s$，使用投影 $x_s x_s^T$ 消去整体符号差异，两种泛函的最大元素差为 $2.56\times10^{-11}$。在两个 rank 的原生 Gint 和 LibRI OpenMP 并行区内都实测到 2 或 4 个线程，每个 rank 处理 4 个矩阵列。在 23 带 HSE 基态上用 4 个空轨道求最低一根时，默认模式分配试探列，`--distributed` 模式将单列的格点和交换计算分给所有 rank。双 rank 单线程还复验了 HF 与 HSE 的 `files`、`memory` 两种积分来源，64 个矩阵元相对原生结果的最大误差均与下表相符。[串并行对照脚本](test/verify_mpi.py)
 
@@ -97,7 +95,7 @@ v_{\rm xc}^{\rm sl}[t]=4\left[e_{\rho\rho}t+2 e_{\rho\sigma}s-
 (2 e_{\rho\sigma}t+4e_{\sigma\sigma}s)g\right)\right].
 $$
 
-格点积分把这个势投影为 AO 矩阵 $V_{\rm xc}^{\rm sl}$。梯度与散度使用相同的 FFT 截断。本次复算复现上述原生提交的 HSE 线性响应规则，在 Libxc 调用点以 $\max(\sigma,10^{-6})$ 计算系数，显式梯度仍取原值。这个数值约定随对照版本一起固定。[原生核系数计算](/tmp/abacus-pr8368-follow8439/source/source_lcao/module_lr/potentials/xc_kernel.cpp:405) · [原生单重态格点势](/tmp/abacus-pr8368-follow8439/source/source_lcao/module_lr/potentials/pot_hxc_lrtd.cpp:275)
+格点积分把这个势投影为 AO 矩阵 $V_{\rm xc}^{\rm sl}$。梯度与散度使用相同的 FFT 截断。本次复算复现上述原生提交的 HSE 线性响应规则，在 Libxc 调用点以 $\max(\sigma,10^{-6})$ 计算系数，显式梯度仍取原值。这个数值约定随对照版本一起固定。[原生核系数计算](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_lr/potentials/xc_kernel.cpp#L405) · [原生单重态格点势](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_lr/potentials/pot_hxc_lrtd.cpp#L275)
 
 ## 数值结果
 
@@ -114,4 +112,4 @@ $$
 
 内存路线的两个迭代本征向量残差在 HF、HSE 分别小于 $1.7\times10^{-15}$、$8\times10^{-16}$ Ry。ABACUS 常规 `write_Cs_ao`、`write_Vs_abf` 以 C++ 流默认的 6 位有效数字写出。为单独验证舍入误差，在同一二进制的独立进程中把默认浮点输出临时切为 17 位。保持同一输入和全部物理参数后，两种泛函的原生激发能文件均与常规运行逐字节相同。用这组高精度文本复算即可重现内存路线的误差水平。脚本逐根打印差值，内存路线的验收阈值为 $2\times10^{-8}$ Ry。原生常规文本分别使用 $2\times10^{-5}$ 和 $2\times10^{-6}$ Ry。
 
-本机普通、17 位和完全关闭 RI 文本输出的原生运行分别保存在 `/tmp/pyabacus-native-hybrid-1201/{hf,hse}`、`{hf17,hse17}` 和 `{hf_memory,hse_memory}`。原生波函数、能量、完整激发振幅和输入快照在各自的 `OUT.autotest` 内。
+原生波函数、能量、完整激发振幅和输入快照在各自的 `OUT.autotest` 内。

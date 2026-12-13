@@ -6,7 +6,7 @@
 
 基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。LDA、PBE 和 HSE 的局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
 
-下面以岩盐 LiF 的 $4\times4\times4$ 网格为例。轨道和赝势目录采用 SG15 和 Orb-v2 的布局，可以把前两条路径改为本机的位置。只运行谱时，Python 环境需要本项目所用的 pyabacus、NumPy、SciPy，以及对应核使用的 Libxc 或 pylri。计算特征标时再安装带有限 $q$ 支持的 stateid，本次验证使用提交 `f04ff36`。[LiF 输入](examples/lif/INPUT) · [原胞和轨道文件名](examples/lif/STRU) · [k 网格](examples/lif/KPT)
+下面以岩盐 LiF 的 $4\times4\times4$ 网格为例。轨道和赝势目录采用 SG15 和 Orb-v2 的布局，可以把前两条路径改为本机的位置。只运行谱时，Python 环境需要 [pyabacus-int](../ao/README.md#安装)、NumPy、SciPy，以及对应核使用的 Libxc 或 pylri。计算特征标时再安装带有限 $q$ 支持的 stateid，本次验证使用提交 `f04ff36`。[LiF 输入](examples/lif/INPUT) · [原胞和轨道文件名](examples/lif/STRU) · [k 网格](examples/lif/KPT)
 
 ```bash
 pp="$HOME/work/pp_orbs/SG15_ONCV_v1.0_upf"
@@ -65,7 +65,7 @@ $$
 
 最后一项用于 HF/HSE。pyabacus 和 pylri 的实数 Γ 点交换入口作用在电子网格对应的 Born–von Kármán 超胞。把两端轨道以 $e^{2\pi i k\cdot R}/\sqrt{N_k}$ 折到超胞，构造有向的 $P=\sum_k C_{ok}^*X_k C_{vK}^T$，分别收缩实部和虚部，把同一复交换矩阵投影回 $(k,K)$。LibRI 返回的作用已含交换负号和 Ry 换算，外层乘一次杂化比例。该实现要求均匀、含 Γ 的完整直积电子网格。超胞有 $N_k N_{\rm atom}$ 个原子，AO 矩阵的每条边是 $N_k N_{\rm AO}$，这是密集 k 网格上杂化计算的主要成本。RPA/LDA/PBE 的格点作用始终在原胞中进行。[超胞交换](src/periodic_exchange.py)
 
-MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何按第一原子分片，超胞 AO 矩阵按二维块循环分布。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题分批施加势，并用矩阵乘法投影得到稠密 TDA 矩阵。更大的问题按需计算矩阵向量乘。两种途径都只在本地保存格点轨道，其规模为 $N_k N_{\rm grid,local}N_{\rm bands}$。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../README.md#响应方程的求解器与初猜)
+MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何按第一原子分片，超胞 AO 矩阵按二维块循环分布。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题分批施加势，并用矩阵乘法投影得到稠密 TDA 矩阵。更大的问题按需计算矩阵向量乘。两种途径都只在本地保存格点轨道，其规模为 $N_k N_{\rm grid,local}N_{\rm bands}$。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
 
 ## LiF 的小群和激子特征标
 
@@ -96,7 +96,7 @@ MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分�
 
 ```bash
 .venv/bin/python -m lr.test.verify_finite_q --work build/h2-lr-fold \
-    --abacus /path/to/abacus --pp-orb /path/to/abacus-develop/tests/PP_ORB
+    --abacus /path/to/abacus --pp-orb tests/PP_ORB
 OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m lr.test.verify_finite_q --work build/h2-lr-fold --reuse
 ```
 

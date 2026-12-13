@@ -41,7 +41,8 @@ def check(case, spin=1):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tests", type=Path, help="ABACUS tests directory")
+    parser.add_argument("tests", type=Path, nargs="?", default=Path(__file__).resolve().parents[2]/"tests",
+                        help="directory containing 03_NAO_multik and PP_ORB (default: tests)")
     root = parser.parse_args().tests/"03_NAO_multik"
     check(root/"nscf_out_hsr_tr_rr")
     check(root/"scf_out_hsr_spin4", spin=2)

@@ -87,7 +87,7 @@ def run(repo, work, libxc_path, *, comm=None, distributed=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", type=Path, help="ABACUS source tree containing tests/PP_ORB")
+    parser.add_argument("repo", type=Path, help="root containing tests/PP_ORB (use . from naolab)")
     parser.add_argument("work", type=Path, help="water calculation directory containing INPUT, STRU and OUT.<suffix>")
     parser.add_argument("--libxc", type=Path, help="libxc.so used by ABACUS, for xc_kernel lda")
     parser.add_argument("--distributed", action="store_true")

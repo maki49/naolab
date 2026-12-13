@@ -1,0 +1,3 @@
+[submodule "pyabacus-int"]
+	path = pyabacus-int
+	url = https://github.com/maki49/pyabacus-int.git

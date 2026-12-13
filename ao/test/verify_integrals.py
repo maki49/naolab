@@ -105,5 +105,6 @@ def check(pp_orb):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pp_orb", type=Path, help="ABACUS tests/PP_ORB")
+    parser.add_argument("pp_orb", type=Path, nargs="?", default=Path(__file__).resolve().parents[2]/"tests/PP_ORB",
+                        help="orbital and pseudopotential directory (default: tests/PP_ORB)")
     check(parser.parse_args().pp_orb)

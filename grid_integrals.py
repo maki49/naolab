@@ -68,7 +68,8 @@ def check(repo, n, device="cpu"):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("repo", type=Path, help="path to the ABACUS source checkout")
+    cli.add_argument("repo", type=Path, nargs="?", default=Path(__file__).resolve().parent,
+                     help="root containing tests/PP_ORB and the Si overlap reference (default: naolab)")
     cli.add_argument("--mesh", type=int, default=48, help="grid points per primitive lattice vector")
     cli.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = cli.parse_args()

@@ -59,7 +59,8 @@ def derivative_blocks(kinetic, overlap_beta, orbitals, info, separation):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", type=Path, help="ABACUS source checkout containing tests/PP_ORB")
+    parser.add_argument("repo", type=Path, nargs="?", default=Path(__file__).resolve().parent,
+                        help="root containing tests/PP_ORB and the H2 reference matrices (default: naolab)")
     args = parser.parse_args()
     inputs = args.repo / "tests/PP_ORB"
     dt, dvnl = derivative_blocks(

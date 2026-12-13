@@ -2,7 +2,7 @@
 
 `RIExchange` 计算闭壳层 singlet TDA 的实数 Γ 点交换项。每个固定几何和 Coulomb 核建立一个原生 `RI::Exx<int,int,3,double>`。计算不同向量时复用已经传入 LibRI 的 $C,V$，每次只更新 AO 跃迁密度并计算一次交换收缩。Python 不储存四指标双电子积分。
 
-从 pyabacus 传入 $C,V,dC,dV$ 时，pylri 可复用整个只读、C 连续的双精度块。两个扩展通过带版本和 ABI 标识的 NumPy base capsule 共享 LibRI 的底层存储；设置完成后可以释放 Python 字典和数组。普通 NumPy 数据、局部切片和旧版 pyabacus 的结果会复制到 LibRI 自有存储。MPI 重分布和设备上传仍由 LibRI 管理。
+从 pyabacus 传入 $C,V,dC,dV$ 时，pylri 可复用整个只读、C 连续的双精度块。两个扩展通过带版本和 ABI 标识的 NumPy base capsule 共享 LibRI 的底层存储。设置完成后可以释放 Python 字典和数组。普通 NumPy 数据、局部切片和旧版 pyabacus 的结果会复制到 LibRI 自有存储。MPI 重分布和设备上传仍由 LibRI 管理。
 
 ## 周期基态交换
 
@@ -19,7 +19,7 @@ exchange_blocks = ri.apply_exchange(density_blocks)
 
 ## 编译和验证
 
-需要 LibRI、LibComm、cereal 头文件、带头文件的 MPI、BLAS、LAPACK、OpenMP 和 C++17 编译器。mpi4py 与扩展应链接同一个 MPI 实现。本地测试用 LibRI `da2758c`、LibComm `965bf90`、Intel MPI 与 OpenBLAS。从 `pyabacus-call` 目录执行
+需要 LibRI、LibComm、cereal 头文件、带头文件的 MPI、BLAS、LAPACK、OpenMP 和 C++17 编译器。mpi4py 与扩展应链接同一个 MPI 实现。本地测试用 LibRI `da2758c`、LibComm `965bf90`、Intel MPI 与 OpenBLAS。从 naolab 根目录执行
 
 ```sh
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" \
@@ -95,7 +95,7 @@ PYLRI_TEST_DEVICE=cuda OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 若 LibDDLA 安装在非标准目录，运行时需通过系统动态库搜索路径加载同一版本的 `libddla.so`。从 Python 调用时，`RIExchange(..., device="cuda")` 和 `RIExchange.from_files(..., device="cuda")` 将该上下文的 `cal_loop3` 设为 LibRI GPU 模式。交换矩阵与解析力共用这一选择。RI 拟合积分和导数生成、NumPy 数据复制、原子分块与最终 AO 点乘/力的归并在 CPU 完成。默认 `device="cpu"`，普通 CPU wheel 不需要 LibDDLA。`pylri.cuda_compiled` 表示安装的扩展是否编入这个后端，运行 CUDA 测试还需要可见的 NVIDIA 设备。
 
-独立 LR 流程每个 rank 建立自己的 GPU 交换上下文，Fisherd 的两进程可以共用一张卡。直接以多 rank 通信器构造单个 CUDA `RIExchange` 时，LibRI 会检查该通信器在节点上的进程数是否超过进程可见的 GPU 数。这两种调用使用不同的 GPU 资源配置。[LibRI 设备检查](/home/fortneu/LibRI/include/RI/global/gpu/GPU_Backend.h:90) · [HSE 混合并行验收](../lr/HSE_FORCE.md)
+独立 LR 流程每个 rank 建立自己的 GPU 交换上下文，Fisherd 的两进程可以共用一张卡。直接以多 rank 通信器构造单个 CUDA `RIExchange` 时，LibRI 会检查该通信器在节点上的进程数是否超过进程可见的 GPU 数。这两种调用使用不同的 GPU 资源配置。[LibRI 设备检查](https://github.com/abacusmodeling/LibRI/blob/da2758cdb61fff9a6eb462d089fdfb9776038567/include/RI/global/gpu/GPU_Backend.h#L90) · [HSE 混合并行验收](../lr/HSE_FORCE.md)
 
 Fisherd 的 RTX 3090 上，使用 CUDA 12.4、LibDDLA 0.0.7 和 Intel MPI 构建了可切换的 wheel。Slurm 作业 `2381` 构建并通过 GPU 设备上的五项测试。作业 `2382` 以同一 HSE 水分子的 23 个 AO、相同的 $C,V,\partial C,\partial V$ 直接对照 CPU 和 GPU。矩阵元最大差为 $3.11\times10^{-15}$ Ry，独立双密度的交换力最大差为 $2.40\times10^{-14}$ Ry/Bohr，相同密度的结果差为 $4.62\times10^{-14}$ Ry/Bohr。几何位移差分在 GPU 上的绝对偏差分别为 $2.35\times10^{-6}$ 和 $1.40\times10^{-5}$ Ry/Bohr。可用 `python -m lr.test.check_ri_integrals /path/to/hse --digits 17 --device cuda` 重复。
 
@@ -174,7 +174,7 @@ $$
 
 ## 水分子积分验收
 
-用含 `ModuleRI` 的 pyabacus 安装环境，在 `pyabacus-call` 中执行
+按 [pyabacus-int 安装说明](../ao/README.md#安装) 启用 `ModuleRI` 后，在 naolab 根目录执行
 
 ```sh
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \

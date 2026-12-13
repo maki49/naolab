@@ -14,9 +14,9 @@
 
 三组测试逐 rank 的缺失项、多余项均为零，包含结构中的零元素。全体系共有 246 个 $(I,J,R)$ 块，涉及 93 个不同的 $R$。四进程测试中，原生 $h(R)$ 虚部的最大绝对值为 $0.03582$ Ry。
 
-**AO 元素按二维块循环分配。** 若全局 AO 下标从零开始，元素 $(\mu,\nu)$ 的进程坐标为 $(\lfloor\mu/b\rfloor\bmod P_r,\lfloor\nu/b\rfloor\bmod P_c)$，$b$ 是块宽。rank 按行优先编号，同一 AO 对在各个 $R$ 的元素归同一个 rank。外部 LR 的 `GridDomain.integrator` 现在按原生未交换行列的规则选最近的因子对，$P_r\le P_c$。与某个原生描述符互操作时，还须传相同的 `block_size`。直接使用 `DistributedGridIntegrator` 可显式指定 `process_grid` 和块宽。[外部调用端](src/domain.py) · [原生进程网格选择](/home/fortneu/abacus/pyabacus-integrals/source/source_base/parallel_blkcyc.cpp:114)
+**AO 元素按二维块循环分配。** 若全局 AO 下标从零开始，元素 $(\mu,\nu)$ 的进程坐标为 $(\lfloor\mu/b\rfloor\bmod P_r,\lfloor\nu/b\rfloor\bmod P_c)$，$b$ 是块宽。rank 按行优先编号，同一 AO 对在各个 $R$ 的元素归同一个 rank。外部 LR 的 `GridDomain.integrator` 现在按原生未交换行列的规则选最近的因子对，$P_r\le P_c$。与某个原生描述符互操作时，还须传相同的 `block_size`。直接使用 `DistributedGridIntegrator` 可显式指定 `process_grid` 和块宽。[外部调用端](src/domain.py) · [原生进程网格选择](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_base/parallel_blkcyc.cpp#L114)
 
-**格点分布可独立选择。** 本测试中 Python FFT 的实空间沿 $x$ 分片，原生参考沿 $z$ 分片，两者给出相同的 AO 所有权和矩阵值。传入 `density_from_blocks` 与取回 `local_blocks` 的都是当前 rank 的 AO 片段，AO 与格点之间的通信封装在积分器内。调用者仍需按本 rank 的格点范围提供势或使用返回的密度。[分布式积分接口](/home/fortneu/abacus/pyabacus-integrals/python/pyabacus/src/pyabacus/ModuleGint/_distributed.py)
+**格点分布可独立选择。** 本测试中 Python FFT 的实空间沿 $x$ 分片，原生参考沿 $z$ 分片，两者给出相同的 AO 所有权和矩阵值。传入 `density_from_blocks` 与取回 `local_blocks` 的都是当前 rank 的 AO 片段，AO 与格点之间的通信封装在积分器内。调用者仍需按本 rank 的格点范围提供势或使用返回的密度。[分布式积分接口](https://github.com/maki49/pyabacus-int/blob/66d9d6ba3354dfd75dc7b6bca3f59ae1bfbeea95/src/pyabacus/ModuleGint/_distributed.py)
 
 ## 从 KS 轨道独立复算
 
@@ -31,14 +31,12 @@ Python 读取原生基态的轨道系数和能量，自行构造 24 个试探列
 
 ## 复现
 
-使用构建时开启 MPI、LCAO、LR、ScaLAPACK 且具有 `compile_commands.json` 的 Ninja 构建目录，以及匹配的 MPI 启动器和安装了 pyabacus 的 Python 环境。本次原生可执行文件版本为 `v3.11.0-beta14`，报告的构建提交为 `d3d4cbd95`，pyabacus 的分布接口对应 `feat/pyabacus-integrals` 的 `0e4cec644`。以下命令重新使用构建目录中已有的目标与编译链接参数，将两处原生输出加到临时可执行文件中。[参考程序生成脚本](test/si_multik_reference.py)
+只有生成插桩参考时才需读取原生代码。以下命令从 naolab 根目录执行，使用构建时开启 MPI、LCAO、LR、ScaLAPACK 且具有 `compile_commands.json` 的 Ninja 构建目录，以及匹配的 MPI 启动器和安装了 [pyabacus-int](../ao/README.md#安装) 和 mpi4py 的 Python 环境。本次原生可执行文件版本为 `v3.11.0-beta14`，报告的构建提交为 `d3d4cbd95`，当时的 pyabacus 分布接口对应提交 `0e4cec644`。以下命令重新使用构建目录中已有的目标与编译链接参数，将两处原生输出加到临时可执行文件中。[参考程序生成脚本](test/si_multik_reference.py)
 
 ```bash
-cd ~/work/codelab/pyabacus-call
-repo=~/abacus/pyabacus-integrals
-build=/tmp/pyabacus-eph-integrals/main-native
+build=/path/to/abacus-build
 work=$(mktemp -d)
-.venv/bin/python -m lr.test.si_multik_reference "$repo" "$build" "$work"
+.venv/bin/python -m lr.test.si_multik_reference . "$build" "$work"
 export MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 for n in 1 2 4; do
     case_dir="$work/mpi$n"
@@ -46,6 +44,6 @@ for n in 1 2 4; do
     cp "$work/case/"{INPUT,KPT,STRU} "$case_dir/"
     if [ "$n" -eq 1 ]; then export OMP_NUM_THREADS=1; else export OMP_NUM_THREADS=2; fi
     (cd "$case_dir" && mpiexec -n "$n" "$work/probe/abacus-si-probe" > native.log) || exit 1
-    mpiexec -n "$n" .venv/bin/python -m mpi4py -m lr.test.si_multik_tda "$repo" "$case_dir" > "$work/result-$n.json" || exit 1
+    mpiexec -n "$n" .venv/bin/python -m mpi4py -m lr.test.si_multik_tda . "$case_dir" > "$work/result-$n.json" || exit 1
 done
 ```

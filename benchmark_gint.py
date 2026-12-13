@@ -17,6 +17,7 @@ from pyabacus.ModuleNAO import RadialCollection
 
 
 def compile_cpp(repo, library):
+    source = repo / "vendor/abacus/source"
     installed = Path(pyabacus.__file__).parent
     libs = [installed / "ModuleGint", installed / "ModuleNAO"]
     flags = shlex.split(os.environ.get("CXXFLAGS", ""))
@@ -30,9 +31,9 @@ def compile_cpp(repo, library):
         flags.extend(["-D__CUDA", "-I" + str(cuda / "include")])
     subprocess.run([
         os.environ.get("CXX", "c++"), "-O3", "-std=c++11", "-fPIC", "-shared", *flags,
-        "-I" + str(repo / "source"), "-I" + str(repo / "source/source_base"),
-        "-I" + str(repo / "source/source_base/module_container"),
-        "-I" + str(repo / "python/pyabacus/src/ModuleGint"),
+        "-I" + str(source), "-I" + str(source / "source_base"),
+        "-I" + str(source / "source_base/module_container"),
+        "-I" + str(repo / "src/ModuleGint"),
         str(Path(__file__).with_suffix(".cpp")),
         *("-L" + str(lib) for lib in libs),
         *("-Wl,-rpath," + str(lib) for lib in libs),
@@ -140,7 +141,8 @@ def benchmark(args):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("repo", type=Path)
+    cli.add_argument("repo", type=Path, nargs="?", default=Path(__file__).resolve().parent / "pyabacus-int",
+                     help="pyabacus-int checkout matching the installed wheel (default: the submodule)")
     cli.add_argument("--mesh", type=int, default=48)
     cli.add_argument("--loops", type=int, default=15)
     cli.add_argument("--derivatives", action="store_true", help="compare dvlocal and fvl in place of vl and rho")

@@ -16,7 +16,7 @@ def to_stateid(roots):
     rows = np.array([(k, 0, i, 0, a) for k in range(len(g.k)) for i in occ for a in virt])
     ev = physical_constants["Rydberg constant times hc in eV"][0]
     ang = physical_constants["Bohr radius"][0]*1e10
-    data = LRData(roots.x, None, roots.energies_ry*ev, rows, "TDA", source="pyabacus-call",
+    data = LRData(roots.x, None, roots.energies_ry*ev, rows, "TDA", source="naolab",
                   converged=np.ones(len(roots.energies_ry), dtype=bool))
     return TDAData(data=data, channel="singlet", kpoints_fractional=g.k, weights=g.weights,
                    orbital_coefficients=(tuple(g.c),), overlaps=g.s, occupied_counts=(g.no,),
