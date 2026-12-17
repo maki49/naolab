@@ -99,7 +99,10 @@ class PeriodicOrbitals(ScalarOrbitals):
     def _from_memory(self, bands, comm):
         self.comm = get_comm(comm)
         self.domain = GridDomain(bands.mesh, self.comm if self.comm.size > 1 else None)
-        self.input = {"esolver_type": "ks", "pseudo_rcut": bands.rcut}
+        # In-memory SCFs have no INPUT.info. Use the default wavefunction
+        # cutoff (ecutrho/4) and radial spacings for the velocity quadrature.
+        self.input = {"esolver_type": "ks", "pseudo_rcut": bands.rcut,
+                      "lcao_ecut": bands.cutoff/4, "lcao_dk": .01, "lcao_dr": .01}
         self.functional, self.nspin = bands.functional, bands.nspin
         self.mesh, self.cutoff = bands.mesh, bands.cutoff
         self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
