@@ -1,4 +1,4 @@
-"""Native LibRI exchange compared with an explicit dense RI calculation."""
+"""Native exchange compared with an explicit dense RI calculation."""
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,10 +7,12 @@ from unittest.mock import patch
 
 import numpy as np
 from mpi4py import MPI
-from pylri import PeriodicRIExchange, RIExchange, read_ri_blocks
+from pylri import PeriodicRIExchange, RIExchange, gdla_compiled, read_ri_blocks
 
 
 class TestGammaExchange(unittest.TestCase):
+    backend = "libri"
+
     def setUp(self):
         self.device = os.environ.get("PYLRI_TEST_DEVICE", "cpu")
         self.rng = np.random.default_rng(47)
@@ -50,7 +52,7 @@ class TestGammaExchange(unittest.TestCase):
 
     def test_dense_exchange_with_images(self):
         b, v = self.dense_tensors(self.cs, self.vs)
-        exchange = RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+        exchange = RIExchange(*self.geometry, self.cs, self.vs, device=self.device, backend=self.backend)
         p = self.rng.normal(size=(3, 3))
         ref = -2*np.einsum('umn,uv,vij,nj->mi', b, v, b, p)
         self.assertGreater(np.max(abs(ref-ref.T)), 1.)
@@ -85,7 +87,7 @@ class TestGammaExchange(unittest.TestCase):
         def local(blocks):
             return {key: block for key, block in blocks.items() if key[0] in rows}
         exchange = PeriodicRIExchange(*self.geometry, local(self.cs), local(self.vs), (3, 1, 1),
-                                      comm=comm, partitioned=True, device=self.device)
+                                      comm=comm, partitioned=True, device=self.device, backend=self.backend)
         blocks = {(i, j, (r, 0, 0)): p[r, slices[i], slices[j]]
                   for i in rows for j in range(2) for r in range(3)}
         h = exchange.apply_exchange(blocks)
@@ -107,7 +109,7 @@ class TestGammaExchange(unittest.TestCase):
 
         b, v = self.dense_tensors(self.cs, self.vs)
         exchange = RIExchange(*self.geometry, readonly_views(self.cs), readonly_views(self.vs),
-                              device=self.device)
+                              device=self.device, backend=self.backend)
         for array in (*self.cs.values(), *self.vs.values()):
             array.fill(0)
         p = self.rng.normal(size=(3, 3))
@@ -115,7 +117,7 @@ class TestGammaExchange(unittest.TestCase):
         np.testing.assert_allclose(exchange.apply_exchange(p), expected, atol=1e-11)
 
     def test_derivative_different_directed_densities_and_images(self):
-        exchange = RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+        exchange = RIExchange(*self.geometry, self.cs, self.vs, device=self.device, backend=self.backend)
         left, right = self.rng.normal(size=(2, 3, 3))
         with self.assertRaisesRegex(RuntimeError, "set_derivatives"):
             exchange.exchange_force(left, right)
@@ -156,10 +158,10 @@ class TestGammaExchange(unittest.TestCase):
         group = world.Split(0, world.size - 1 - world.rank)
         try:
             root = group.rank == 0
-            ref = RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+            ref = RIExchange(*self.geometry, self.cs, self.vs)
             exx = RIExchange(*(self.geometry if root else (None, None, None)),
                              self.cs if root else None, self.vs if root else None,
-                             device=self.device, comm=group)
+                             device=self.device, backend=self.backend, comm=group)
             left, right = self.rng.normal(size=(2, 3, 3))
             href = ref.apply_exchange(right)
             np.testing.assert_allclose(exx.apply_exchange(right if root else None), href,
@@ -175,7 +177,8 @@ class TestGammaExchange(unittest.TestCase):
                 actual = exx.exchange_force(outer if root else None, right if root else None)
                 np.testing.assert_allclose(actual, expected, atol=2e-11, rtol=1e-12)
             # Raw replicated matrices/geometry can also be supplied by every rank.
-            replicated = RIExchange(*self.geometry, self.cs, self.vs, device=self.device, comm=group)
+            replicated = RIExchange(*self.geometry, self.cs, self.vs, device=self.device,
+                                    backend=self.backend, comm=group)
             np.testing.assert_allclose(replicated.apply_exchange(right), href, atol=1e-12, rtol=1e-12)
             # The default, process-local object can work on different input per rank.
             np.testing.assert_allclose(ref.apply_exchange((world.rank+1)*right),
@@ -190,7 +193,7 @@ class TestGammaExchange(unittest.TestCase):
         def shard(data):
             return {key: value for key, value in data.items() if key[0] in owned}
         model = RIExchange(*self.geometry, shard(self.cs), shard(self.vs),
-                           comm=comm, partitioned=True)
+                           comm=comm, partitioned=True, backend=self.backend, device=self.device)
         reference = RIExchange(*self.geometry, self.cs, self.vs)
         dm = self.rng.normal(size=(3, 3))
         np.testing.assert_allclose(model.apply_exchange(dm), reference.apply_exchange(dm), atol=1e-12)
@@ -212,9 +215,13 @@ class TestGammaExchange(unittest.TestCase):
             h = reference.apply_exchange(right)
             f = reference.exchange_force(left, right)
             same = reference.exchange_force(right, right)
+            reference.set_stress_derivatives(dc, dv)
+            gs = right + right.T
+            stress = reference.exchange_stress(gs)
             for dims, width in [(MPI.Compute_dims(comm.size, 2), 1), ((1, comm.size), 2)]:
                 exchange = RIExchange(*self.geometry, self.cs, self.vs, comm=comm,
-                                      process_grid=dims, block_size=width)
+                                      process_grid=dims, block_size=width,
+                                      backend=self.backend, device=self.device)
                 ir, ic = divmod(comm.rank, dims[1])
                 ao = np.arange(3)
                 rows = ao[ao//width % dims[0] == ir]
@@ -229,6 +236,8 @@ class TestGammaExchange(unittest.TestCase):
                 # Ranks may disagree locally about object identity.
                 alias = p if comm.rank % 2 == 0 else p.copy()
                 np.testing.assert_allclose(exchange.exchange_force(alias, p), same, atol=2e-11)
+                exchange.set_stress_derivatives(dc, dv)
+                np.testing.assert_allclose(exchange.exchange_stress(gs[slab]), stress, atol=1e-12)
                 bad = np.empty((1, 0)) if comm.rank == 0 else p
                 with self.assertRaisesRegex(ValueError, "local AO"):
                     exchange.apply_exchange(bad)
@@ -251,15 +260,15 @@ class TestGammaExchange(unittest.TestCase):
                         print(i+1, j+1, *image, file=stream)
                         print(*data.shape, file=stream)
                         print(*data.ravel(), file=stream)
-            disk = RIExchange.from_files(out, *self.geometry, device=self.device)
-            memory = RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+            disk = RIExchange.from_files(out, *self.geometry, device=self.device, backend=self.backend)
+            memory = RIExchange(*self.geometry, self.cs, self.vs, device=self.device, backend=self.backend)
             p = self.rng.normal(size=(3, 3))
             expected = memory.apply_exchange(p)
             np.testing.assert_allclose(disk.apply_exchange(p), expected, atol=1e-12)
             comm = MPI.COMM_WORLD
             if comm.size > 1:
                 collective = RIExchange.from_files(out if comm.rank == 0 else None,
-                                                   *self.geometry, device=self.device, comm=comm)
+                                                   *self.geometry, device=self.device, backend=self.backend, comm=comm)
                 np.testing.assert_allclose(collective.apply_exchange(p), expected, atol=1e-12)
             (out / 'Cs').write_text('2 1\n1 1 0 0 0\n1 1 2\n')
             with self.assertRaisesRegex(ValueError, 'truncated'):
@@ -268,8 +277,58 @@ class TestGammaExchange(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'truncated'):
                     RIExchange.from_files(out if comm.rank == 0 else None, *self.geometry, comm=comm)
 
+    def test_stress_finite_difference_with_images(self):
+        comm = MPI.COMM_WORLD
+        options = dict(backend=self.backend, comm=comm, device=self.device)
+        lattice, sites, _ = self.geometry
+        sites = np.asarray(sites)
+        volume = abs(np.linalg.det(lattice))
+        p = self.rng.normal(size=(3, 3))
+        p += p.T
+        dc = tuple({k: self.rng.normal(size=v.shape) for k, v in self.cs.items()} for _ in range(3))
+        dv = tuple({k: self.rng.normal(size=v.shape) for k, v in self.vs.items()} for _ in range(3))
+        for axis in range(3):
+            for i, j, image in self.vs:
+                if i < j:
+                    dv[axis][j, i, tuple(-x for x in image)] = -dv[axis][i, j, image].T
+
+        exchange = RIExchange(*self.geometry, self.cs, self.vs, **options)
+        with self.assertRaisesRegex(RuntimeError, "set_stress_derivatives"):
+            exchange.exchange_stress(p)
+        exchange.set_stress_derivatives(dc, dv)
+        stress = exchange.exchange_stress(p if not comm.rank else None)
+
+        def energy(a, b, step):
+            def strained(blocks, grad):
+                result = {}
+                for key, value in blocks.items():
+                    i, j, cell = key
+                    dr = sites[j] - sites[i] + cell @ lattice
+                    result[key] = value + step * dr[b] * grad[a][key]
+                return result
+            coeff, metric = self.dense_tensors(strained(self.cs, dc), strained(self.vs, dv))
+            return -np.einsum('mi,umn,uv,vij,nj->', p, coeff, metric, coeff, p)
+
+        step = 1e-5
+        for a, b in np.ndindex(3, 3):
+            fd = (energy(a, b, -step) - energy(a, b, step)) / (2 * step * volume)
+            np.testing.assert_allclose(stress[a, b], fd, atol=2e-9, rtol=1e-8)
+
+        # A constant P(R) selects Gamma, including non-centred input images.
+        periodic = PeriodicRIExchange(*self.geometry, self.cs, self.vs, (3, 1, 1), **options)
+        periodic.set_stress_derivatives(dc, dv)
+        slices = (slice(0, 1), slice(1, 3))
+        dm = {(i, j, (r, 0, 0)): p[slices[i], slices[j]]
+              for i, j, r in np.ndindex(2, 2, 3)}
+        np.testing.assert_allclose(periodic.exchange_stress(dm), stress, atol=1e-12, rtol=1e-12)
+
     def test_explicit_device_selection(self):
         import pylri
+        with self.assertRaisesRegex(ValueError, "backend"):
+            RIExchange(*self.geometry, self.cs, self.vs, backend="unknown")
+        if not gdla_compiled:
+            with self.assertRaisesRegex(ValueError, "PYLRI_GDLA"):
+                RIExchange(*self.geometry, self.cs, self.vs, backend="gdla")
         with self.assertRaisesRegex(ValueError, "device"):
             RIExchange(*self.geometry, self.cs, self.vs, device="unknown")
         if not pylri.cuda_compiled:
@@ -285,11 +344,16 @@ class TestGammaExchange(unittest.TestCase):
                 RIExchange(*self.geometry, self.cs, self.vs, comm=comm)
 
     def test_rejects_complex_and_wrong_shapes(self):
-        e = RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+        e = RIExchange(*self.geometry, self.cs, self.vs, device=self.device, backend=self.backend)
         with self.assertRaises(ValueError):
             e.apply_exchange(np.ones((3, 3), dtype=complex))
         with self.assertRaises(ValueError):
             e.apply_exchange(np.ones((3, 2)))
         self.cs[0, 1, self.home] = np.ones((2, 2, 1))
         with self.assertRaisesRegex(ValueError, "AO counts"):
-            RIExchange(*self.geometry, self.cs, self.vs, device=self.device)
+            RIExchange(*self.geometry, self.cs, self.vs, device=self.device, backend=self.backend)
+
+
+@unittest.skipUnless(gdla_compiled, "requires PYLRI_GDLA=ON")
+class TestGdlaExchange(TestGammaExchange):
+    backend = "gdla"

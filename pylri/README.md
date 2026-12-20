@@ -1,12 +1,14 @@
-# 用 LibRI 计算 Γ 点和周期 AO 交换矩阵
+# Γ 点和周期 AO 交换矩阵
 
-`RIExchange` 计算闭壳层 singlet TDA 的实数 Γ 点交换项。每个固定几何和 Coulomb 核建立一个原生 `RI::Exx<int,int,3,double>`。计算不同向量时复用已经传入 LibRI 的 $C,V$，每次只更新 AO 跃迁密度并计算一次交换收缩。Python 不储存四指标双电子积分。
+`RIExchange`、`RIExchange.from_files` 和 `PeriodicRIExchange` 均支持 `backend="libri"`（默认）和 `backend="gdla"`。设备另用 `device="cpu"` 或 `"cuda"` 选择。两个后端都可计算基态交换应力，Γ 点接口还可计算两个独立密度的交换力。[LibGDLA 编译、双密度力、应力约定和 CPU/GPU 实测](LIBGDLA.md)
 
-从 pyabacus 传入 $C,V,dC,dV$ 时，pylri 可复用整个只读、C 连续的双精度块。两个扩展通过带版本和 ABI 标识的 NumPy base capsule 共享 LibRI 的底层存储。设置完成后可以释放 Python 字典和数组。普通 NumPy 数据、局部切片和旧版 pyabacus 的结果会复制到 LibRI 自有存储。MPI 重分布和设备上传仍由 LibRI 管理。
+`RIExchange` 计算闭壳层 singlet TDA 的实数 Γ 点交换项。默认后端对每个固定几何和 Coulomb 核建立一个原生 `RI::Exx<int,int,3,double>`。计算不同向量时复用已经传入后端的 $C,V$，每次只更新 AO 跃迁密度并计算一次交换收缩。Python 不储存四指标双电子积分。
+
+从 pyabacus 传入 $C,V,dC,dV$ 时，pylri 可复用整个只读、C 连续的双精度块。两个扩展通过带版本和 ABI 标识的 NumPy base capsule 共享 LibRI 的底层存储。设置完成后可以释放 Python 字典和数组。普通 NumPy 数据、局部切片和旧版 pyabacus 的结果会复制到 LibRI 自有存储。MPI 重分布和设备上传由所选后端管理。
 
 ## 周期基态交换
 
-`PeriodicRIExchange` 将三个方向的 BvK 周期交给 LibRI 的 `set_parallel`。输入的 $C,V$ 和单自旋密度、返回的交换矩阵都使用 `(i, j, (Rx, Ry, Rz))` 键。密度在每个周期剩余类中只传一个实数 AO 块。收缩调用 `cal_Hs`，结果使用与 ABACUS 相同的 `Cell_Nearest`，保留原子对和晶格平移，单位为 Ry，已含交换负号和单位换算。调用方再乘一次泛函中的交换比例。
+`PeriodicRIExchange` 将三个方向的 BvK 周期交给后端的 `set_parallel`。输入的 $C,V$ 和单自旋密度、返回的交换矩阵都使用 `(i, j, (Rx, Ry, Rz))` 键。密度在每个周期剩余类中只传一个实数 AO 块。收缩调用 `cal_Hs`，结果使用与 ABACUS 相同的 `Cell_Nearest`，保留原子对和晶格平移，单位为 Ry，已含交换负号和单位换算。调用方再乘一次泛函中的交换比例。
 
 ```python
 from pylri import PeriodicRIExchange

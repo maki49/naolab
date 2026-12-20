@@ -1,3 +1,5 @@
+#include "contraction.h"
+
 #include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
 #include <RI/physics/Exx.h>
 #include <RI/ri/Cell_Nearest.h>
@@ -20,11 +22,18 @@
 #include <vector>
 
 namespace py = pybind11;
-using Cell = std::array<int, 3>;
-using Position = std::array<double, 3>;
-using Exx = RI::Exx<int, int, 3, double>;
-using Tensor = RI::Tensor<double>;
-using Blocks = std::map<int, std::map<std::pair<int, Cell>, Tensor>>;
+
+struct LibriContraction final : NativeContraction<RI::Exx<int, int, 3, double>>
+{
+    const Forces& force(const Blocks& outer, const Blocks& inner) override
+    {
+        solver.set_Ds(inner, 0.);
+        solver.post_2D.saves["Ds_"] = solver.post_2D.set_tensors_map2(outer);
+        solver.cal_force();
+        return solver.force;
+    }
+};
+
 using Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
 // Optional interchange with pyabacus.ModuleRI. An ordinary ndarray has no valarray owner.
@@ -63,21 +72,15 @@ public:
     Exchange(const std::array<Position, 3>& lattice, const std::vector<Position>& positions,
              const std::vector<int>& counts, const py::object& cs, const py::object& vs,
              double c_threshold, double v_threshold, const std::string& device, MPI_Fint handle,
-             bool partitioned, const std::array<int, 2>& grid, const Cell& period)
-        : partitioned_(partitioned), counts_(counts)
+             bool partitioned, const std::array<int, 2>& grid, const Cell& period, const std::string& backend)
+        : partitioned_(partitioned), lattice_(lattice), period_(period), counts_(counts)
     {
+        if (device != "cpu" && device != "cuda")
+            throw std::invalid_argument("device must be cpu or cuda");
+#ifndef __GPU_RI
         if (device == "cuda")
-        {
-#ifdef __GPU_RI
-            exx_.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#else
             throw std::invalid_argument("CUDA exchange requires a wheel built with PYLRI_CUDA=ON");
 #endif
-        }
-        else if (device != "cpu")
-        {
-            throw std::invalid_argument("device must be cpu or cuda");
-        }
         int initialized = 0;
         MPI_Initialized(&initialized);
         if (!initialized)
@@ -87,16 +90,15 @@ public:
         size_ = RI::MPI_Wrapper::mpi_get_size(comm_);
         if (counts.empty() || counts.size() != positions.size())
             throw std::invalid_argument("Expected one AO count and Cartesian position per atom");
-        std::map<int, Position> atoms;
         for (std::size_t i = 0; i < counts.size(); ++i)
         {
             if (counts[i] <= 0 || counts[i] > std::numeric_limits<int>::max() - offsets_.back())
                 throw std::invalid_argument("Invalid or excessive AO count");
             offsets_.push_back(offsets_.back() + counts[i]);
-            atoms.emplace(i, positions[i]);
+            atoms_.emplace(i, positions[i]);
         }
         blocked_ = grid[0] > 0;
-        // LibRI consumes complete atom pairs. Each pair has one input owner.
+        // Both solvers consume complete atom pairs. Each pair has one input owner.
         for (int i = 0; i < static_cast<int>(counts.size()); ++i)
         {
             if (!blocked_ || i % grid[0] == rank_ / grid[1])
@@ -119,9 +121,9 @@ public:
             c = geometry_blocks(cs.cast<py::dict>(), true, auxiliary_);
             v = geometry_blocks(vs.cast<py::dict>(), false, auxiliary_);
         });
-        if (partitioned_ && size_ > 1)
+        if (size_ > 1 && (partitioned_ || backend == "gdla"))
         {
-            std::vector<long long> dims(auxiliary_.begin(), auxiliary_.end());
+            auto dims = auxiliary_;
             MPI_Allreduce(MPI_IN_PLACE, dims.data(), counts_.size(), MPI_LONG_LONG_INT, MPI_MAX, comm_);
             read_inputs(true, [&] {
                 for (std::size_t i = 0; i < dims.size(); ++i)
@@ -135,22 +137,37 @@ public:
         for (int n : period)
             if (n <= 0)
                 throw std::invalid_argument("BvK periods must be positive");
-        exx_.set_parallel(comm_, atoms, lattice, period);
-        exx_.set_Cs(c, c_threshold);
-        exx_.set_Vs(v, v_threshold);
+        if (backend == "libri")
+        {
+            auto libri = std::make_unique<LibriContraction>();
+#ifdef __GPU_RI
+            if (device == "cuda")
+                libri->solver.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
+#endif
+            contraction_ = std::move(libri);
+        }
+        else if (backend == "gdla")
+        {
+#ifdef PYLRI_GDLA
+            contraction_ = make_gdla(counts_, auxiliary_, device == "cuda");
+#else
+            throw std::invalid_argument("LibGDLA exchange requires a wheel built with PYLRI_GDLA=ON");
+#endif
+        }
+        else
+            throw std::invalid_argument("backend must be libri or gdla");
+        contraction_->setup(comm_, atoms_, lattice_, period_, c, v, c_threshold, v_threshold);
     }
 
     Array apply(const py::object& density)
     {
         Blocks dm;
         read_inputs(blocked_, [&] { dm = density_blocks(density); });
-        // A trial-dependent threshold breaks linearity of the LR operator.
-        exx_.set_Ds(dm, 0.);
-        exx_.cal_Hs();
+        const auto& hs = contraction_->apply(dm);
         Blocks owned;
         if (blocked_)
-            owned = RI::Communicate_Tensors_Map_Judge::comm_map2(comm_, exx_.Hs, row_atoms_, col_atoms_);
-        const auto& contributions = blocked_ ? owned : exx_.Hs;
+            owned = RI::Communicate_Tensors_Map_Judge::comm_map2(comm_, hs, row_atoms_, col_atoms_);
+        const auto& contributions = blocked_ ? owned : hs;
         Array result({nrow_, ncol_});
         std::fill_n(result.mutable_data(), result.size(), 0.);
         auto h = result.mutable_unchecked<2>();
@@ -173,8 +190,9 @@ public:
         return result;
     }
 
-    py::dict apply_periodic(const py::object& density)
+    Blocks periodic_density(const py::object& density) const
     {
+        using namespace RI::Array_Operator;
         Blocks dm;
         read_inputs(partitioned_, [&] {
             for (const auto& entry : density.cast<py::dict>())
@@ -187,16 +205,21 @@ public:
                 const Array p = Array::ensure(raw);
                 if (p.ndim() != 2 || p.shape(0) != counts_[i] || p.shape(1) != counts_[j])
                     throw std::invalid_argument("Density block shape differs from AO counts");
-                dm[i].emplace(std::make_pair(j, r), geometry_tensor(p));
+                // LibRI's final stress dot product uses the raw density keys.
+                if (!dm[i].emplace(std::make_pair(j, r % period_), geometry_tensor(p)).second)
+                    throw std::invalid_argument("Duplicate periodic density residue");
             }
         });
-        exx_.set_Ds(dm, 0.);
-        exx_.cal_Hs();
+        return dm;
+    }
 
-        // LibRI contributions from all ranks belong to the owner of i.
-        // Its second index uses centred residues modulo the BvK period.
+    py::dict apply_periodic(const py::object& density)
+    {
+        const auto& hs = contraction_->apply(periodic_density(density));
+
+        // Route centred BvK residues from all ranks to the owner of i.
         using namespace RI::Array_Operator;
-        const auto& p = exx_.period;
+        const auto& p = period_;
         std::set<int> rows;
         std::set<std::pair<int,Cell>> cols;
         for (int i : row_atoms_)
@@ -207,9 +230,9 @@ public:
                     for (int z = 0; z < p[2]; ++z)
                         cols.emplace(i, Cell{x,y,z} % p);
         }
-        const Blocks owned = RI::Communicate_Tensors_Map_Judge::comm_map2(comm_, exx_.Hs, rows, cols);
+        const Blocks owned = RI::Communicate_Tensors_Map_Judge::comm_map2(comm_, hs, rows, cols);
         RI::Cell_Nearest<int,int,3,double,3> nearest;
-        nearest.init(exx_.atoms_pos, exx_.latvec, p);
+        nearest.init(atoms_, lattice_, p);
         py::dict result;
         for (const auto& [i, pairs] : owned)
             for (const auto& [key, block] : pairs)
@@ -225,10 +248,10 @@ public:
     }
 
     void set_derivatives(const py::object& dcs, const py::object& dvs,
-                         double c_threshold, double v_threshold)
+                         double c_threshold, double v_threshold, bool strain)
     {
-        std::array<Blocks, 3> dc;
-        std::array<Blocks, 3> dv;
+        Gradient dc, dv;
+        Strain dc_r, dv_r;
         read_inputs(partitioned_, [&] {
             auto dimensions = auxiliary_;
             const auto c_arrays = dcs.cast<std::array<py::dict, 3>>();
@@ -238,26 +261,51 @@ public:
                 dc[axis] = geometry_blocks(c_arrays[axis], true, dimensions);
                 dv[axis] = geometry_blocks(v_arrays[axis], false, dimensions);
             }
+            if (strain)
+            {
+                dc_r = strain_derivatives(dc);
+                dv_r = strain_derivatives(dv);
+            }
         });
-        exx_.set_dCs(dc, c_threshold);
-        exx_.set_dVs(dv, v_threshold);
+        if (strain)
+        {
+            strain_ = false;
+            contraction_->set_strain(dc_r, dv_r, c_threshold, v_threshold);
+            strain_ = true;
+            return;
+        }
+        derivatives_ = false;
+        contraction_->set_derivatives(dc, dv, c_threshold, v_threshold);
+        derivatives_ = true;
+    }
+
+    Array exchange_stress(const py::object& density, bool periodic)
+    {
+        if (!strain_)
+            throw std::runtime_error("Call set_stress_derivatives before requesting exchange stress");
+        Blocks dm;
+        if (periodic)
+            dm = periodic_density(density);
+        else
+            read_inputs(blocked_, [&] { dm = density_blocks(density); });
+        const auto stress = contraction_->stress(dm);
+        Array result({3, 3});
+        std::copy_n(stress.ptr(), 9, result.mutable_data());
+        return result;
     }
 
     Array exchange_force(const py::object& left, const py::object& right)
     {
-        if (!exx_.flag_finish.dCs || !exx_.flag_finish.dVs)
+        if (!derivatives_)
             throw std::runtime_error("Call set_derivatives before requesting exchange forces");
         const int nat = static_cast<int>(counts_.size());
         Array result({nat, 3});
         std::fill_n(result.mutable_data(), result.size(), 0.);
         auto f = result.mutable_unchecked<2>();
         const auto add_force = [&](const Blocks& outer, const Blocks& inner, double scale) {
-            // The loop-3 and final AO dot product take independent directed densities.
-            exx_.set_Ds(inner, 0.);
-            exx_.post_2D.saves["Ds_"] = exx_.post_2D.set_tensors_map2(outer);
-            exx_.cal_force();
+            const auto& force = contraction_->force(outer, inner);
             for (int axis = 0; axis < 3; ++axis)
-                for (const auto& atom : exx_.force[axis])
+                for (const auto& atom : force[axis])
                     f(atom.first, axis) += scale * atom.second;
         };
 
@@ -288,7 +336,7 @@ public:
     }
 
 private:
-    // LibRI sums blocks supplied by different ranks. Feed each input once and
+    // Both solvers sum blocks supplied by different ranks. Feed each input once and
     // let set_* redistribute it. Propagate parsing errors before its collectives.
     template <class Read>
     void read_inputs(bool distributed, Read read) const
@@ -354,6 +402,23 @@ private:
         return dm;
     }
 
+    Strain strain_derivatives(const Gradient& gradient) const
+    {
+        // Form dM/d(epsilon_ab) = dM/d(r_a) * r_b before BvK folding.
+        Strain result;
+        for (int a = 0; a < 3; ++a)
+            for (const auto& [i, pairs] : gradient[a])
+                for (const auto& [key, value] : pairs)
+                    for (int b = 0; b < 3; ++b)
+                    {
+                        double dr = atoms_.at(key.first)[b] - atoms_.at(i)[b];
+                        for (int k = 0; k < 3; ++k)
+                            dr += key.second[k] * lattice_[k][b];
+                        result[a][b][i].emplace(key, value * dr);
+                    }
+        return result;
+    }
+
     bool owns_row(int i) const
     {
         if (!partitioned_) return true;
@@ -371,7 +436,7 @@ private:
     }
 
     Blocks geometry_blocks(const py::dict& source, bool coefficients,
-                           std::vector<py::ssize_t>& auxiliary) const
+                           std::vector<long long>& auxiliary) const
     {
         if (source.empty() && !partitioned_)
             throw std::invalid_argument("Empty RI geometry blocks");
@@ -420,9 +485,14 @@ private:
     std::map<int,int> col_offsets_;
     std::set<int> row_atoms_;
     std::set<std::pair<int,Cell>> col_atoms_;
-    Exx exx_;
+    Sites atoms_;
+    Lattice lattice_;
+    Cell period_;
+    std::unique_ptr<Contraction> contraction_;
+    bool derivatives_ = false;
+    bool strain_ = false;
     std::vector<int> counts_;
-    std::vector<py::ssize_t> auxiliary_;
+    std::vector<long long> auxiliary_;
     std::vector<int> offsets_{0};
 };
 
@@ -433,12 +503,19 @@ PYBIND11_MODULE(_exchange, m)
 #else
     m.attr("cuda_compiled") = false;
 #endif
+#ifdef PYLRI_GDLA
+    m.attr("gdla_compiled") = true;
+#else
+    m.attr("gdla_compiled") = false;
+#endif
     py::class_<Exchange>(m, "_Exchange")
         .def(py::init<const std::array<Position, 3>&, const std::vector<Position>&,
                       const std::vector<int>&, const py::object&, const py::object&, double, double,
-                      const std::string&, MPI_Fint, bool, const std::array<int, 2>&, const Cell&>())
+                      const std::string&, MPI_Fint, bool, const std::array<int, 2>&, const Cell&,
+                      const std::string&>())
         .def("apply", &Exchange::apply)
         .def("apply_periodic", &Exchange::apply_periodic)
         .def("set_derivatives", &Exchange::set_derivatives)
+        .def("exchange_stress", &Exchange::exchange_stress)
         .def("exchange_force", &Exchange::exchange_force);
 }

@@ -21,6 +21,8 @@ run_dir=$(mktemp -d)
 
 返回的 `excitation_force` 是 $-\partial\Omega_s/\partial R$，`total_force` 是 $-\partial(E_0+\Omega_s)/\partial R$，两者单位 eV/Å。`--device cuda` 传给 pyabacus 的格点积分器和 pylri 的交换上下文，要求二者均已启用 GPU。FFT 当前使用 NumPy，TDA 对角化与 Z 线性方程使用 SciPy，半局域泛函调用启用 KXC 的 Libxc。显式构建两粒子矩阵的内存随 $(n_on_v)^2$ 增长。当前实现限实 $\Gamma$、闭壳层单重态、完整占据窗口及固定晶胞。
 
+默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pylri/LIBGDLA.md)
+
 ### MPI 与 OpenMP
 
 `force_components(..., comm=...)` 接受 `mpi4py` 通信器，默认使用 `COMM_WORLD`。同一通信器内所有 rank 都从相同的基态目录调用该函数，均得到完整的 `ForceResult`。使用与 pylri 一致的 MPI 启动器，每个 rank 分配与 `OMP_NUM_THREADS` 相同数量的 CPU 核。

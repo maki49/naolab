@@ -130,6 +130,9 @@ if __name__ == '__main__':
     cli.add_argument('--fd-atol', type=float, default=1e-4, help='central-difference tolerance in eV/Angstrom')
     cli.add_argument('--libxc', type=Path)
     cli.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
+    cli.add_argument('--exchange-backend', choices=('libri', 'gdla'), default='libri')
+    cli.add_argument('--ground-state', type=Path, help='separate KS input with all 23 water orbitals')
+    cli.add_argument('--distributed', action='store_true')
     cli.add_argument('--reuse', action='store_true')
     cli.add_argument('--references-only', action='store_true')
     args = cli.parse_args()
@@ -143,5 +146,7 @@ if __name__ == '__main__':
                                          args.step, args.jobs, args.native_device))
     if not args.references_only:
         from lr.hse_force import force_components
-        result = force_components(args.repo.resolve(), args.work, args.libxc, device=args.device)
+        result = force_components(args.repo.resolve(), args.ground_state or args.work, args.libxc,
+                                  device=args.device, exchange_backend=args.exchange_backend,
+                                  distributed=args.distributed, nvirt=2 if args.ground_state else None)
         root_call(comm, lambda: check(args.work, result, args.step, args.fd_atol))

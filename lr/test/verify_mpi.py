@@ -13,14 +13,16 @@ def calculate(args, comm):
     if args.task == 'tda':
         from lr.hybrid_tda import WaterTDA
         model = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt,
-                         device=args.device, comm=comm, distributed=args.distributed, exchange_device=args.exchange_device)
+                         device=args.device, comm=comm, distributed=args.distributed,
+                         exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
         roots, amplitudes, residuals = model.solve(args.nroots)
         # For these isolated water roots the overall sign of each eigenvector is arbitrary.
         return dict(energies=roots, amplitudes=amplitudes, residual=residuals)
     if args.task == 'hse-force':
         from lr.hse_force import force_components
         result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
-                                  device=args.device, comm=comm, distributed=args.distributed, exchange_device=args.exchange_device)
+                                  device=args.device, comm=comm, distributed=args.distributed,
+                                  exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
     else:
         if args.device != 'cpu':
             raise ValueError('The LDA force workflow uses the CPU Gint context')
@@ -65,7 +67,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--write-reference', type=Path, help='create a serial, single-thread reference file')
     mode.add_argument('--reference', type=Path, help='compare every rank with this .npz reference')
-    parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="LibRI backend (defaults to --device)")
+    parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
+    parser.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--distributed", action="store_true")
     args = parser.parse_args()
     if args.task == 'lda-force':

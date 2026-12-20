@@ -1,4 +1,4 @@
-"""Closed-shell real Gamma TDA with LibRI exchange and a Libxc HSE06 response."""
+"""Closed-shell real Gamma TDA with RI exchange and a Libxc HSE06 response."""
 
 import argparse
 from pathlib import Path
@@ -19,7 +19,8 @@ from xc import gga_response, hse_coefficients, hse_derivatives, pbe_derivatives
 class WaterTDA:
     """One fixed-geometry, closed-shell singlet HF/HSE Gamma response operator."""
 
-    def __init__(self, repo, work, libxc=None, *, nvirt=None, device="cpu", comm=None, distributed=False, exchange_device=None):
+    def __init__(self, repo, work, libxc=None, *, nvirt=None, device="cpu", comm=None, distributed=False,
+                 exchange_device=None, exchange_backend="libri"):
         self.comm = get_comm(comm)
         configure_device(self.comm, device)
         suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
@@ -27,6 +28,7 @@ class WaterTDA:
         inp = read_input(self.out / "INPUT.info")
         self.input = inp
         self.device = device
+        self.exchange_backend = exchange_backend
         self.exchange_device = device if exchange_device is None else exchange_device
         self.kernel = inp["dft_functional"].lower()
         ground_state_only = inp["esolver_type"].lower() == "ksdft"
@@ -100,7 +102,8 @@ class WaterTDA:
         if derivatives and source == "files":
             raise ValueError("Use in-memory RI integrals to compute exchange forces")
         geometry = self.lattice, self.positions, self.nao_per_atom
-        thresholds = dict(c_threshold=self.c_threshold, v_threshold=self.v_threshold, device=self.exchange_device)
+        thresholds = dict(c_threshold=self.c_threshold, v_threshold=self.v_threshold,
+                          device=self.exchange_device, backend=self.exchange_backend)
         inp = self.input
 
         def load_geometry():
@@ -210,14 +213,16 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--nvirt", type=int, help="override virtual window (ksdft defaults to all empty bands)")
     parser.add_argument("--atol", type=float, help="absolute matrix and root tolerance in Ry")
-    parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="LibRI backend (defaults to --device)")
+    parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
+    parser.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--distributed", action="store_true")
     args = parser.parse_args()
     if args.nroots is not None and not args.solve_only:
         parser.error("--nroots requires --solve-only")
     if args.atol is not None and args.solve_only:
         parser.error("--atol controls comparison with a native reference")
-    system = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt, device=args.device, distributed=args.distributed, exchange_device=args.exchange_device)
+    system = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt, device=args.device, distributed=args.distributed,
+                      exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
     source = args.integrals or ("memory" if args.solve_only else "files")
     if args.solve_only:
         roots, _, residual = system.solve(args.nroots, integrals=source)

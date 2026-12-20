@@ -49,11 +49,13 @@ class SemilocalForce:
                                     self.jacobian, self.system.divergence)
 
 
-def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cpu', comm=None, distributed=False, exchange_device=None):
+def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cpu', comm=None, distributed=False,
+                     exchange_device=None, exchange_backend="libri"):
     """Return ground, excitation-energy and total forces in eV/Å; ground-state force is unshifted."""
     from pyabacus.ModuleGint import LocalIonicPotential
 
-    system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed, exchange_device=exchange_device)
+    system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed,
+                      exchange_device=exchange_device, exchange_backend=exchange_backend)
     comm = system.comm
     if system.kernel != 'hse':
         raise ValueError('An HSE06 closed-shell Gamma ground state is required')
@@ -212,12 +214,14 @@ if __name__ == '__main__':
     cli.add_argument('--nvirt', type=int)
     cli.add_argument('--nroots', type=int, default=2)
     cli.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
-    cli.add_argument("--exchange-device", choices=("cpu", "cuda"), help="LibRI backend (defaults to --device)")
+    cli.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
+    cli.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     cli.add_argument("--distributed", action="store_true")
     args = cli.parse_args()
     comm = get_comm()
     result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
-                              device=args.device, comm=comm, distributed=args.distributed, exchange_device=args.exchange_device)
+                              device=args.device, comm=comm, distributed=args.distributed,
+                              exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
     if comm.rank == 0:
         for i, (omega, zerr) in enumerate(zip(result.energies, result.z_residuals)):
             print(f'State {i+1}    {omega:.10f} Ry    Z residual {zerr:.2e} Ry')

@@ -6,7 +6,7 @@ import numpy as np
 from mpi4py import MPI
 
 from ._layout import collective_layout as _collective_layout
-from ._exchange import _Exchange, cuda_compiled
+from ._exchange import _Exchange, cuda_compiled, gdla_compiled
 
 
 def _real(array, name):
@@ -60,7 +60,7 @@ def _on_root(comm, read, *, broadcast):
     return shared if broadcast else value
 
 
-def _geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device):
+def _geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device, backend):
     lattice = _real(lattice, "lattice")
     positions = _real(positions, "positions")
     counts = np.asarray(nao_per_atom)
@@ -71,7 +71,7 @@ def _geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device
     if positions.shape != (counts.size, 3):
         raise ValueError("positions must contain one Cartesian row per atom")
     _check_thresholds(c_threshold, v_threshold)
-    return lattice, positions, counts.tolist(), c_threshold, v_threshold, device
+    return lattice, positions, counts.tolist(), c_threshold, v_threshold, device, backend
 
 
 def _read_blocks(path, coefficients, nat):
@@ -113,28 +113,57 @@ def read_ri_blocks(output, nat):
     return _read_blocks(output / "Cs", True, nat), _read_blocks(output / "Vs", False, nat)
 
 
-class PeriodicRIExchange:
+class _ExchangeDerivatives:
+    def _set_derivatives(self, dCs, dVs, c_threshold, v_threshold, strain):
+        def thresholds():
+            _check_thresholds(c_threshold, v_threshold)
+            return c_threshold, v_threshold
+
+        ct, vt = _on_root(self._comm, thresholds, broadcast=True)
+        self._native.set_derivatives(dCs, dVs, ct, vt, strain)
+
+    def set_stress_derivatives(self, dCs, dVs, *, c_threshold=0., v_threshold=0.):
+        """Form strain derivatives from relative Cartesian gradients before image folding."""
+        self._set_derivatives(dCs, dVs, c_threshold, v_threshold, True)
+
+    def exchange_stress(self, density):
+        """One-spin ground-state exchange stress in Ry/Bohr³ at unit weight.
+
+        Pass a symmetric (periodic Hermitian) single-spin AO density in the
+        apply_exchange layout. Returns -d(P:K[P]/2)/d(strain)/volume on
+        every rank. Sum over spins and multiply by the hybrid fraction.
+        """
+        if self._layout:
+            density = self._layout.to_atoms(density)
+        return (2. / self._volume) * self._native.exchange_stress(density, self._periodic)
+
+
+class PeriodicRIExchange(_ExchangeDerivatives):
     """Real BvK exchange with the same (i,j,R) block convention as pyabacus.
 
+    backend selects "libri" (default) or "gdla" for the contractions.
     With partitioned=True each rank supplies Cs, Vs and P for its contiguous
     first-atom partition and receives K for that partition. Otherwise rank
     zero supplies all inputs and the returned K is replicated.
     """
 
     def __init__(self, lattice, positions, nao_per_atom, Cs, Vs, period, *,
-                 c_threshold=0., v_threshold=0., device="cpu", comm=None, partitioned=False):
+                 c_threshold=0., v_threshold=0., device="cpu", backend="libri", comm=None, partitioned=False):
         self._comm = _communicator(comm)
 
         def settings():
             repeat = np.asarray(period)
             if repeat.shape != (3,) or repeat.dtype.kind not in "iu" or np.any(repeat < 1):
                 raise ValueError("Expected three positive integer BvK periods")
-            return (*_geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device),
+            return (*_geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device, backend),
                     repeat.tolist(), partitioned)
 
-        lat, sites, counts, ct, vt, device, repeat, split = _on_root(self._comm, settings, broadcast=True)
+        lat, sites, counts, ct, vt, device, backend, repeat, split = _on_root(self._comm, settings, broadcast=True)
+        self._layout = None
+        self._periodic = True
+        self._volume = abs(np.linalg.det(lat))
         self._native = _Exchange(lat, sites, counts, Cs, Vs, ct, vt, device, self._comm.py2f(),
-                                 split, (0, 0), repeat)
+                                 split, (0, 0), repeat, backend)
 
     def apply_exchange(self, density):
         """Contract real single-spin P(i,j,R) into signed K(i,j,R) in Ry.
@@ -145,7 +174,7 @@ class PeriodicRIExchange:
         return self._native.apply_periodic(density)
 
 
-class RIExchange:
+class RIExchange(_ExchangeDerivatives):
     """Real-Gamma, closed-shell singlet TDA exchange.
 
     lattice rows and Cartesian atom positions have the same units (Bohr).
@@ -154,6 +183,7 @@ class RIExchange:
     zero-based atoms and the source lattice image. Each C array has shape
     (naux_i,nao_i,nao_j), each V array (naux_i,naux_j).
 
+    backend selects "libri" (default) or "gdla" for the contractions.
     With comm=None each rank operates independently on MPI.COMM_SELF.
     With a multi-rank intracommunicator every method is collective in the
     same order. By default rank zero supplies the density and every rank receives
@@ -166,18 +196,20 @@ class RIExchange:
     """
 
     def __init__(self, lattice, positions, nao_per_atom, Cs, Vs, *,
-                 c_threshold=0., v_threshold=0., device="cpu", comm=None, partitioned=False,
+                 c_threshold=0., v_threshold=0., device="cpu", backend="libri", comm=None, partitioned=False,
                  process_grid=None, block_size=None):
         self._comm = _communicator(comm)
-        lattice, positions, counts, ct, vt, device = _on_root(
-            self._comm, lambda: _geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device),
+        lattice, positions, counts, ct, vt, device, backend = _on_root(
+            self._comm, lambda: _geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device, backend),
             broadcast=True)
         if self._comm.size > 1:
             partitioned = self._comm.bcast(partitioned, root=0)
         self._layout = _collective_layout(self._comm, counts, process_grid, block_size)
         grid = self._layout.grid if self._layout else (0, 0)
+        self._periodic = False
+        self._volume = abs(np.linalg.det(lattice))
         self._native = _Exchange(lattice, positions, counts, Cs, Vs, ct, vt,
-                                 device, self._comm.py2f(), partitioned, grid, (1, 1, 1))
+                                 device, self._comm.py2f(), partitioned, grid, (1, 1, 1), backend)
 
     @property
     def rows(self):
@@ -191,13 +223,14 @@ class RIExchange:
 
     @classmethod
     def from_files(cls, output, lattice, positions, nao_per_atom, *,
-                   c_threshold=0., v_threshold=0., device="cpu", comm=None, process_grid=None, block_size=None):
+                   c_threshold=0., v_threshold=0., device="cpu", backend="libri", comm=None,
+                   process_grid=None, block_size=None):
         """Read real OUT.*/Cs and Vs from a single-rank ABACUS producer on rank zero."""
         comm = _communicator(comm)
         blocks = _on_root(comm, lambda: read_ri_blocks(output, len(nao_per_atom)), broadcast=False)
         Cs, Vs = blocks if comm.rank == 0 else (None, None)
         return cls(lattice, positions, nao_per_atom, Cs, Vs,
-                   c_threshold=c_threshold, v_threshold=v_threshold, device=device, comm=comm,
+                   c_threshold=c_threshold, v_threshold=v_threshold, device=device, backend=backend, comm=comm,
                    process_grid=process_grid, block_size=block_size)
 
     def apply_exchange(self, density):
@@ -216,12 +249,7 @@ class RIExchange:
 
     def set_derivatives(self, dCs, dVs, *, c_threshold=0., v_threshold=0.):
         """Load relative second-center Cartesian derivatives (three block dictionaries)."""
-        def thresholds():
-            _check_thresholds(c_threshold, v_threshold)
-            return c_threshold, v_threshold
-
-        ct, vt = _on_root(self._comm, thresholds, broadcast=True)
-        self._native.set_derivatives(dCs, dVs, ct, vt)
+        self._set_derivatives(dCs, dVs, c_threshold, v_threshold, False)
 
     def exchange_force(self, left, right):
         """Return -d/dR sum(left * apply_exchange(right)) at fixed real AO densities.
@@ -229,7 +257,7 @@ class RIExchange:
         The (natoms, 3) result is in Ry/Bohr at unit exchange weight. Supply the
         spin and energy prefactors for the desired closed-shell force term.
         """
-        # LibRI cal_force already reduces the atom forces across its communicator.
+        # Both solvers already reduce the atom forces across the communicator.
         if self._layout:
             identical = self._comm.allreduce(left is right, op=MPI.LAND)
             left = self._layout.to_atoms(left)
