@@ -187,6 +187,46 @@ def nonlocal_matrices(tables, lattice, sites, species, kpoints):
     return matrix
 
 
+def two_center_force(tables, lattice, sites, species, kpoints, p, w):
+    """Contract Tr[W dS - P d(T+Vnl)] in Ry/Bohr for Hermitian, k-weighted matrices.
+
+    P and W have shape (nk, nao, nao). Accumulate equal and opposite
+    centre forces without constructing a stack of atomic derivatives.
+    """
+    channels = [tables.orbitals[it] for it in species]
+    offsets = np.cumsum([0, *map(len, channels)])
+    slices = _atom_slices(offsets)
+    shape = (len(kpoints), offsets[-1], offsets[-1])
+    if p.shape != shape or w.shape != shape:
+        raise ValueError(f"Expected density and energy-density matrices of shape {shape}")
+    force = np.zeros((len(sites), 3))
+    for i, bra in enumerate(channels):
+        for j in range(i+1, len(sites)):
+            reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
+            r, phase = image_phases(lattice, sites[j]-sites[i], reach, kpoints)
+            if not len(r):
+                continue
+            # The reversed AO pair contributes the complex conjugate.
+            for table, dm, sign in ((tables.s, w, 1), (tables.t, p, -1)):
+                _, grad = bloch_block(table, bra, channels[j], r, phase)
+                pair = 2*sign*np.einsum("kaij,kji->a", grad, dm[:, slices[j], slices[i]]).real
+                force[j] += pair
+                force[i] -= pair
+
+    selected = list(zip(slices, channels))
+    blocks = _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1])
+    for j, (b, db, coupling) in enumerate(blocks):
+        # dB is with respect to the beta centre. Moving the AO instead
+        # changes its sign. The adjoint term doubles the real part.
+        rows = 2*np.einsum("kaip,kip->ia", db, (p @ b @ coupling).conj()).real
+        for i, u in enumerate(slices):
+            if i != j:
+                pair = rows[u].sum(axis=0)
+                force[i] += pair
+                force[j] -= pair
+    return force
+
+
 class BlochIntegrals:
     """Cache S, T and AO–projector factors at each k for arbitrary pairs (K,k).
 
