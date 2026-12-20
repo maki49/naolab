@@ -46,8 +46,13 @@ g = PeriodicOrbitals.from_scf(state)
 ground = GroundState.from_scf(state)
 gw = GWScreening(state)
 qp = gw.g0w0()["qp"]
-roots = [ExcitonSector.from_bse(g, gw.solve(qp, Q, tda=True), 3) for Q in g.k]
+roots = [ExcitonSector.from_bse(g, states, 3)
+         for states in gw.solve_many(qp, g.k, tda=True)]
 ```
+
+含 SOC 时，`GWScreening` 自动选择 `spinor` 通道。`ExcitonSector.from_bse` 使用一套旋量带和一组 `X[root,k,v,c]` 振幅。`PeriodicOrbitals.from_scf` 返回的 `psi` 为 `(k, 2, grid, band)`，载流子密度在每个旋量分量内先相干叠加各 $Q$ 的贡献，再对两个分量的概率求和。只做耦合投影时可将 `gw.g` 传给 `from_bse`，省去实空间采样。
+
+**本仓库 DFPT 尚未生成 SOC 电声耦合。** 旋量计算应跳过上面的 `GroundState.from_scf`，给 `from_dfpt(roots, responses)` 提供外部同规范的旋量电声矩阵元及声子数据。每个 $q$ 的字典沿用 [`calculate`](../dfpt/src/run.py) 的字段，设 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。其中每个带间矩阵元已经包含两个旋量分量，不能再添加自旋通道轴或简并因子。
 
 ## 直接输入模型
 

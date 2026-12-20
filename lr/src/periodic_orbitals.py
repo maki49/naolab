@@ -1,4 +1,4 @@
-"""Scalar and collinear LCAO orbitals for neutral excitations on an unreduced k mesh."""
+"""LCAO orbitals for neutral excitations on an unreduced k mesh."""
 from functools import cached_property
 from pathlib import Path
 import re
@@ -69,14 +69,14 @@ class ScalarOrbitals:
                               grid_slice=self.domain.real_slice)
 
     def density_matrices(self, rows=slice(None)):
-        """Unweighted P(k), with a leading spin axis for collinear SCF results."""
+        """Unweighted P(k). Spinors use the full (spin, AO) product basis."""
         if getattr(self, "nspin", 1) == 2:
             return (self.c[:, :, rows]*self.occupations[:, :, None]) @ self.c.conj().swapaxes(-1, -2)
         occupied = np.flatnonzero(np.any(self.occupations != 0., axis=0))
         if not occupied.size:
             raise ValueError("SCF orbitals contain no occupied bands")
         n = occupied[-1]+1
-        c = self.c[:, :, :n]
+        c = self.c.reshape(len(self.k), -1, self.c.shape[-1])[:, :, :n]
         return (c[:, rows]*self.occupations[:, None, :n]) @ c.conj().transpose(0, 2, 1)
 
 
@@ -113,9 +113,15 @@ class PeriodicOrbitals(ScalarOrbitals):
         self.channels = [self.basis.orbital_indices(it) for it in self.species]
         self.k, self.weights = bands.k, bands.weights
         self.c, self.e, self.occupations = bands.c, bands.e, bands.occ
-        self.no = bands.counts[0] if self.nspin == 1 else bands.counts
-        self.spin_density = bands.channels(bands.rho)[(slice(None),)+self.domain.real_slice]
-        self.density = self.spin_density.sum(axis=0).ravel()
+        self.no = bands.no
+        local = self.domain.real_slice
+        if self.nspin == 4:
+            self.density = bands.rho[local].ravel()
+            if hasattr(bands, "magnetization_density"):
+                self.magnetization_density = bands.magnetization_density[(slice(None),)+local]
+        else:
+            self.spin_density = bands.channels(bands.rho)[(slice(None),)+local]
+            self.density = self.spin_density.sum(axis=0).ravel()
         self.nlcc = bands.nlcc
 
     def _check_occupations(self):
@@ -133,10 +139,16 @@ class PeriodicOrbitals(ScalarOrbitals):
         nr = (domain.real_slice[0].stop - domain.real_slice[0].start)*self.mesh[1]*self.mesh[2]
         self.psi = np.empty((*self.c.shape[:-2], nr, self.c.shape[-1]), complex)
         for points, chi, _ in bloch_tiles(grid, self.k):
+            if self.nspin == 4:
+                chi = chi[:, None]
             self.psi[..., points, :] = chi @ self.c
         # Keep self.basis on its original mesh for later Gint calls.
         self.s = overlap_matrices(load_orbitals(self.orbital_files), self.lattice, self.sites, self.species, self.k)
-        err = np.max(abs(self.c.conj().swapaxes(-1, -2) @ self.s @ self.c - np.eye(self.e.shape[-1])))
+        s = self.s[:, None] if self.nspin == 4 else self.s
+        overlap = self.c.conj().swapaxes(-1, -2) @ s @ self.c
+        if self.nspin == 4:
+            overlap = overlap.sum(axis=1)
+        err = np.max(abs(overlap - np.eye(self.e.shape[-1])))
         if not np.isfinite(err) or err > 3e-6:
             raise ValueError(f"Ground-state C†SC error {err:.3g}. Check the AO basis and k mesh")
 

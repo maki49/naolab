@@ -2,7 +2,7 @@
 
 [工作流](src/bse.py) · [GW 绑定](../pybind11/librpa/gw.cpp) · [静态屏蔽绑定](../pybind11/librpa/screening.cpp) · [LibBSE 绑定](../pybind11/libbse/bse.cpp) · [H₂ 输入](examples/bse_h2) · [回归测试](../pybind11/test/test_gw_bse.py)
 
-从闭壳层绝缘体的 LDA 或 PBE 基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求单重态或三重态的完整 BSE 或 TDA。输入和中间矩阵都在内存中传递。支持单进程和 MPI + OpenMP 并行。当前需要完整等权的 Γ 中心网格、整数占据和空带，体系规模受稠密 BSE 求解器的内存限制。
+从闭壳层标量或含 SOC 的双分量旋量基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求完整静态 BSE 或 TDA。输入和中间矩阵都在内存中传递。支持单进程和 MPI + OpenMP 并行。当前使用时间反演对称的绝缘体、完整等权的 Γ 中心网格、整数占据和空带。体系规模受稠密 BSE 求解器的内存限制。
 
 [LibBSE 有限动量分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都原生计算四个核。Python 负责叠加准粒子对角项、自旋系数和对角化。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。上游 `dac8e48` 只提供垂直跃迁，使用该版本时有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。可通过 `pylri.mbpt.finite_q` 查询新绑定的能力。独立程序的有限 $Q$ 目前只支持静态 TDA，完整 BSE 和光谱的扩展设计见[算法说明](https://github.com/maki49/LibBSE/blob/feat/finite-q/devdoc/bse/finiteQ.md)。
 
@@ -14,7 +14,7 @@
 git clone https://github.com/AESM-Group/LibRPA.git "$HOME/LibRPA"
 git clone -b feat/finite-q https://github.com/maki49/LibBSE.git "$HOME/LibBSE"
 git -C "$HOME/LibRPA" checkout 217c3053488a6ade0e51ccc3d97e9e6df042b1ce
-git -C "$HOME/LibBSE" checkout 9066facec9440c92869ab01af8de9da782e27e47
+git -C "$HOME/LibBSE" checkout 05a623251032be5e74dc9625408bfc88004b2234
 
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6 \
   .venv/bin/python -m pip install -Ccmake.define.PYLRI_BSE=ON \
@@ -32,6 +32,7 @@ LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 .venv/bin/python -m lr.bse lr/examples/bse_h2 --q 0 0 0 --q 1/3 0 0 --q 2/3 0 0
 .venv/bin/python -m lr.bse lr/examples/bse_h2 --spin triplet --tda
+.venv/bin/python -m lr.bse dft/examples/si-soc --spin spinor --tda
 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_bse.py -v
 ```
 
@@ -46,11 +47,30 @@ model = GWScreening(state, lcao_ecut=60., nfreq=16)
 gw = model.g0w0()
 wq = model.wq  # 完整的 W(q,0)，首次使用时计算并缓存
 momenta = [[0, 0, 0], [1/3, 0, 0], [-1/3, 0, 0]]
-for states in model.solve_many(gw["qp"], momenta, spin="singlet", tda=False):
+for states in model.solve_many(gw["qp"], momenta, tda=False):
     print(states.q, states.backend, states.energies, states.residuals)
 ```
 
 `project_vxc=True` 用最后一轮 SCF 的 XC 势求出含空带的 `vxc_Ry`。工作流将其和 KS 能量由 Ry 转为 Ha。`gw` 的 `exx`、`sigc_re`、`sigc_im`、`qp` 均按 `(k, band)` 排列。`states.x` 和 `states.y` 的每一列对应一个激发态，行按 `(k, v, c)` 依次展开，$c$ 变化最快。完整 BSE 中 $X$ 对应 $Q$，$Y$ 对应 $-Q$，归一化为 $X^\dagger X-Y^\dagger Y=I$。
+
+## 旋量与 SOC
+
+[Si 算例](../dft/examples/si-soc)使用全相对论赝势、`nspin 4`、`lspinorb 1` 和 `noncolin 1`。该算例仅有 Γ 点。计算有限 $Q$ 时，需要在 `KPT` 中提供对 $Q$ 平移封闭的完整网格。`--spin` 选择 BSE 通道，SOC 由基态输入控制。省略 `--spin` 或传入 `spin=None` 时按下表自动选择。`states.spin` 记录求解通道。
+
+| 基态 | `coefficients` 的轴 | 每个占据态的电子数 | BSE 通道 | 交换系数 $\alpha$ |
+|---|---|---:|---|---:|
+| `nspin=1` | `(k, AO, band)` | 2 | `singlet`（默认）、`triplet` | 2、0 |
+| `nspin=4` | `(k, 2, AO, band)` | 1 | `spinor` | 1 |
+
+旋量的能量、占据和投影 XC 势各有一套。`model.data["wfc"]` 按 `(k, 2, band, AO)` 传给 LibRPA，带数最多为 $2N_{\rm AO}$。应保留完整的简并子空间。每个 RI 密度顶点对匹配的自旋分量求和，再用 $V$ 或 $W$ 收缩两个顶点。省略中心和晶胞相位后，顶点为
+
+$$
+B_{mn}^{P}(k,l)=\sum_{\mu\nu s}C_{ks\mu m}^* R_{\mu\nu}^{P} C_{ls\nu n}.
+$$
+
+屏蔽和 BSE 核均使用旋量波函数，保留不同分量在两个顶点间的交叉项。参见 [Barker 等，式 (24)、(25)](https://arxiv.org/pdf/2206.00808#page=14)。这里的 GW 自能取 KS 带对角元，BSE 解保留全部带对的耦合。
+
+更新 [LibBSE](https://github.com/maki49/LibBSE/commit/05a623251032be5e74dc9625408bfc88004b2234) 后应重编译 `pylri`。`pylri.mbpt.spinor_gw` 和 `pylri.mbpt.spinor_bse` 分别标识旋量 GW 和原生旋量 BSE 能力。旧绑定缺少相应属性时按不支持处理。已有准粒子能量时，`solve_many` 可以用 Python 稠密收缩补足缺失的旋量核。显式调用 `libbse_kernels` 和粗网格屏蔽插值都需要原生旋量支持。
 
 ## MPI 与 OpenMP
 
@@ -76,10 +96,10 @@ mpiexec -n 4 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_b
 首次调用时，`model.dataset` 建立一个 `pylri.mbpt.Dataset(model.data, model.cs, model.vq)`。同一模型的 `dataset.g0w0(vxc, nfreq)`、`dataset.static_wq(nfreq)` 和 `dataset.bse_kernels(vs, ws, q=Q)` 共用一次 KS、RI 系数和库仑块的装载。输入按构造时的值保存。变更基态、基组或积分时请新建模型。GW 返回数组后释放动态响应和自能，静态计算可复用原子对分配和相同参数的求积网格。下列模块级函数仍可独立调用，每次创建临时 Dataset。
 
 1. `GWScreening` 默认调用 `pyabacus.ModuleRI.RIIntegrator`。Spencer 球形截断半径由整个 Born–von Kármán 超胞体积决定。也可用 `integrals=(Cs, Vs)` 传入相同约定的完整原胞块。键为 `(i,j,R)`，两种张量的轴分别为 `(aux_i,ao_i,ao_j)` 和 `(aux_i,aux_j)`。传入多点数据时应保留原子对及其平移标签。
-2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，让 LibRPA 在构造动态相关自能时准备交换项，随后求解准粒子方程。占据数传入 2 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
+2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，让 LibRPA 在构造动态相关自能时准备交换项，随后求解准粒子方程。标量占据数为 2 或 0，旋量为 1 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
 3. 静态屏蔽的独立接口是 `pylri.mbpt.static_wq(model.data, model.cs, model.vq, nfreq=16, minimax_emax=-1.)`。输入只需要 KS 数据、三中心 RI 系数和截断裸库仑矩阵，独立于 `g0w0` 和 `vxc`。输出是完整的 $W(q,0)$，以 Ha 计，形状为 `(nq, naux, naux)`，类型为 `complex128`，按输入网格顺序排列。静态屏蔽与动态 GW 分别计算，整个过程在内存中进行。
 
-LibRPA 的 `TFGrids::generate_static_export` 使用 minimax 虚时间求积计算零频响应 $\chi^0(q,0)=2\int_0^\infty \chi^0(q,\tau)\,d\tau$。该路径适用于这里的时间反演对称闭壳层体系。绑定在构造响应后只保留零频分量，调用 `compute_Wc_freq_q`，再补回 $V(q)$。这里的频率严格为零，数值误差来自有限求积。构造模型时的 `nfreq` 和 `minimax_emax` 控制动态 GW 和静态求积，单次传给 `g0w0` 的参数只覆盖该次 GW。默认静态路径避免构造 Python 轨道乘积大张量。LibRPA 在构造响应期间仍会分配与求积节点有关的工作空间。
+LibRPA 的 `TFGrids::generate_static_export` 使用 minimax 虚时间求积计算零频响应 $\chi^0(q,0)=2\int_0^\infty \chi^0(q,\tau)\,d\tau$。这里的 2 来自正负虚时间贡献，旋量体系也保留它。该路径已在时间反演对称的标量和旋量体系上验证。绑定在构造响应后只保留零频分量，调用 `compute_Wc_freq_q`，再补回 $V(q)$。这里的频率严格为零，数值误差来自有限求积。构造模型时的 `nfreq` 和 `minimax_emax` 控制动态 GW 和静态求积，单次传给 `g0w0` 的参数只覆盖该次 GW。默认静态路径避免构造 Python 轨道乘积大张量。LibRPA 在构造响应期间仍会分配与求积节点有关的工作空间。
 
 `model.dense_wq` 用 Python 实现的 Adler–Wiser 求和做独立对照。未安装 `pylri.mbpt` 或旧绑定缺少 `static_wq` 时，`model.wq` 使用该实现。记 $B_{mn}(k,k+q)$ 为 $\psi_{mk}^*\psi_{n,k+q}$ 的辅助基系数，$f$ 已含自旋简并，$V(q)=\sum_R e^{2\pi i q\cdot R}V(R)$。只求和占据不同的态对。
 
@@ -92,11 +112,11 @@ $$
 
 ## BSE 核与求解
 
-`pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。单重态取 $A_Q=\Delta E_Q^{\rm QP}+2X_A-D_A$，$B_Q=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
+`pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。按上表取 $\alpha$，构造 $A_Q=\Delta E_Q^{\rm QP}+\alpha X_A-D_A$ 和 $B_Q=\alpha X_B-D_B$。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
 
 ### 跨 $Q$ 复用
 
-`model.solve_many(qp, momenta, spin="singlet", tda=False)` 按输入顺序返回结果，等价动量共享同一份结果。完整 BSE 同时请求 $Q$ 和 $-Q$ 时只对角化一次。$Q$ 扇区中能量为 $-\omega$ 的本征矢 $(X,Y)$ 对应于 $-Q$ 扇区中能量为 $\omega$ 的 $(Y^*,X^*)$。此关系只需要 $B_Q=B_{-Q}^T$ 和两个 $A$ 矩阵的厄米性，允许两侧正能谱不同。TDA 逐个求解不同的 $Q$。
+`model.solve_many(qp, momenta, spin=None, tda=False)` 按输入顺序返回结果，等价动量共享同一份结果。完整 BSE 同时请求 $Q$ 和 $-Q$ 时只对角化一次。$Q$ 扇区中能量为 $-\omega$ 的本征矢 $(X,Y)$ 对应于 $-Q$ 扇区中能量为 $\omega$ 的 $(Y^*,X^*)$。此关系只需要 $B_Q=B_{-Q}^T$ 和两个 $A$ 矩阵的厄米性，允许两侧正能谱不同。TDA 逐个求解不同的 $Q$。
 
 - 新版绑定提供 `plan = model.dataset.prepare_bse(model.vs, model.real_space(model.wq))` 和 `plan.kernels(q, components=(True, True, True, True))`。四个开关按 $(X_A,D_A,X_B,D_B)$ 排列，跳过的项返回 `None`。只需一个直接项时可用 `(False, True, False, False)`。
 - `solve` 和 `solve_many` 在首次使用同一份屏蔽时把 $W(q)$ 变换到 $W(R)$，建立原生对象并完成一次 AO 到 MO 变换。扫描只缓存最近一对 $\pm Q$ 的只读核，按需补算缺少的项。TDA 跳过 $B$，三重态跳过交换项。传入新的准粒子能量只改变对角项。返回的多组激发态仍需各自的存储空间。
@@ -138,4 +158,6 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 
 多线程下 20 个节点的 Padé 延拓在重复运行中曾出现约 $10^{-5}$ Ha 的差异。复用测试采用 14、16 节点比较 GW，另用 20 节点检查静态屏蔽。
 
-这些数值用于接口回归。实际材料需要另外检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正、SOC 或金属部分占据。返回的静态屏蔽和 BSE 矩阵采用稠密存储，分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。
+旋量回归对 H₂ 的每个 $(k,n)$ 双重态独立作复酉旋转。使用同一套准粒子能量时，三个动量的 TDA 和完整 BSE 都恢复了一套单重态和三套三重态。全相对论 Si 的 Γ 点测试独立检查交换自能、相关自能、静态屏蔽和四个核，并把 TDA 振幅传给 [STE 载流子密度](../ste/README.md)。另在 $2\times2\times2$ Si 网格上以四进程求解 $Q=0$ 和 $(1/2,1/2,0)$ 的完整 BSE，最大本征残差小于 $8\times10^{-15}$ Ha。
+
+**这些数值用于接口回归。** 对 16 带 Si 使用 $3\times1\times1$ 粗网格时，静态屏蔽与稠密参考一致，但 16 节点 Padé 延拓在部分能带的实频相关自能与显式极点求和相差约 $0.15$ Ha，最低 TDA 激发能为负。应独立检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正或金属部分占据。破坏时间反演的磁性体系尚未验证。返回的静态屏蔽和 BSE 矩阵采用稠密存储，分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。

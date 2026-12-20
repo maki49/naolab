@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from lr.excitons import ExcitonBasis, ExcitonSector
-from ste import carrier_densities
+from ste import carrier_densities, from_dfpt
 
 
 class ProjectionTest(unittest.TestCase):
@@ -69,3 +69,59 @@ class ProjectionTest(unittest.TestCase):
         states = SimpleNamespace(energies=np.ones(1), y=np.full((2, 1), .1))
         with self.assertRaisesRegex(ValueError, "tda=True"):
             ExcitonSector.from_bse(g, states, 1)
+
+    def test_spinor_bse(self):
+        """Entangled spinors, with one amplitude per band pair and no spin degeneracy."""
+        rng = np.random.default_rng(17)
+
+        def random(shape):
+            return rng.normal(size=shape) + 1j*rng.normal(size=shape)
+
+        psi = np.linalg.qr(random((3, 8, 4)))[0].reshape(3, 2, 4, 4)
+        g = SimpleNamespace(nspin=4, k=self.k, weights=np.ones(3)/3, psi=psi, no=2,
+                            e=np.tile([-2., -1., 1., 2.], (3, 1)), lattice=np.eye(3),
+                            sites=np.zeros((1, 3)))
+        roots = []
+        cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
+        phase = np.exp(2j*np.pi*self.k @ cells.T)/np.sqrt(3)
+        phi = (phase[:, :, None, None, None]*psi[:, None]).reshape(3, 24, 4)
+        wave = np.zeros((24, 24), complex)
+        for i, q in enumerate(g.k):
+            x = np.linalg.qr(random((12, 2)))[0]
+            states = SimpleNamespace(q=q, spin="spinor", energies=np.ones(2), x=x, y=np.zeros_like(x))
+            roots.append(ExcitonSector.from_bse(g, states, 2))
+            for n, k in np.ndindex(2, 3):
+                pair = x[:, n].reshape(3, 2, 2)[k]
+                wave += self.a[i, n]*phi[k, :, :2].conj() @ pair @ phi[(k+i) % 3, :, 2:].T
+        # Trace the full two-particle wavefunction independently over position and spin.
+        self.assertAlmostEqual(np.linalg.norm(wave), 1.)
+        for rho, axis in zip(carrier_densities(roots, self.a, cells), (0, 1)):
+            ref = (abs(wave)**2).sum(axis=axis).reshape(3, 2, 4).sum(axis=1)
+            np.testing.assert_allclose(rho, ref, atol=1e-13)
+
+        # Use three Hermitian band-space perturbations, each with its own mode index.
+        p = random((3, 3, 4, 4))
+        p += p.conj().swapaxes(-1, -2)
+        responses = [dict(nspin=4, q=r.q, k=g.k, k_plus_q=r.partner, k_weights=g.weights,
+                          positions_bohr=g.sites, lattice_bohr=g.lattice, masses_u=[1.],
+                          band_energy_Ry=g.e, g_Ry=p if i == 0 else np.zeros_like(p),
+                          eigenvectors=np.eye(3), valid_mode=np.ones(3, bool), omega2_au=np.ones(3))
+                     for i, r in enumerate(roots)]
+        model = from_dfpt(roots, responses)
+        basis = ExcitonBasis(roots)
+        for nu, op in enumerate(p):
+            projected = basis.one_body(g.k[0], op, ncells=3)
+            v = op[:, 2:, :2].transpose(0, 2, 1).ravel()
+            X = roots[0].channels[0][-1].reshape(2, -1)
+            np.testing.assert_allclose(projected[1:3, 0], X.conj() @ v, atol=1e-13)
+            np.testing.assert_allclose(projected, projected.conj().T, atol=1e-13)
+            for i, r in enumerate(roots):
+                x = r.channels[0][-1]
+                ref = np.zeros((2, 2), complex)
+                for k, l in enumerate(r.partner):
+                    change = np.kron(np.eye(2), op[l, 2:, 2:]) - np.kron(op[k, :2, :2].T, np.eye(2))
+                    pairs = x[:, k].reshape(2, 4)
+                    ref += pairs.conj() @ change @ pairs.T
+                np.testing.assert_allclose(model.coupling_ry[0, nu, i], ref, atol=1e-13)
+        with self.assertRaisesRegex(ValueError, "nspin"):
+            from_dfpt(roots, [dict(responses[0], nspin=1)])

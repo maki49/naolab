@@ -1,4 +1,4 @@
-"""Dense, scalar G0W0 and static BSE on a full Gamma-centred mesh.
+"""Scalar or two-component G0W0 and static BSE on a full Gamma-centred mesh.
 
 All energies and Coulomb matrices here are in Hartree. A pair index is
 (hole k, occupied band, empty band), with the electron at k + Q.
@@ -68,6 +68,7 @@ class Excitations:
     x: np.ndarray
     y: np.ndarray
     residuals: np.ndarray
+    spin: str = "singlet"
 
 
 class _BSECache:
@@ -111,11 +112,12 @@ class GWScreening:
         self.nfreq = nfreq
         self.minimax_emax = minimax_emax
         g = self.g = SCFBands(state)
-        if g.nspin != 1 or not g.counts[0]:
-            raise ValueError("GW/BSE requires a closed-shell insulator")
+        if g.nspin not in (1, 4) or not g.no:
+            raise ValueError("GW/BSE requires a closed-shell or spinor insulator")
+        self.spinor = g.nspin == 4
         self.mesh = bvk_mesh(g.k, g.weights)
         self.nk, self.nb = g.e.shape
-        self.no = g.counts[0]
+        self.no = g.no
         self.nv = self.nb - self.no
         self.e = g.e/2
         self.vxc = np.asarray(state["vxc_Ry"])/2 if "vxc_Ry" in state else None
@@ -143,7 +145,7 @@ class GWScreening:
             dims = {i: shape for part in comm.allgather(dims) for i, shape in part.items()}
         ao = [dims[i][1] for i in range(nat)]
         aux = [dims[i][0] for i in range(nat)]
-        if sum(ao) != g.c.shape[1]:
+        if sum(ao) != g.c.shape[-2]:
             raise ValueError("RI and SCF orbital counts differ")
         self.ao, self.aux = _slices(ao), _slices(aux)
         self.naux = sum(aux)
@@ -151,7 +153,7 @@ class GWScreening:
         self.data = dict(ao=ao, aux=aux, mesh=self.mesh, energies=self.e, nocc=self.no,
                          partitioned=comm.size > 1,
                          lattice=g.lattice, reciprocal=reciprocal, kcart=g.k @ reciprocal,
-                         sites=g.sites, species=g.species, wfc=g.c.swapaxes(1, 2))
+                         sites=g.sites, species=g.species, wfc=g.c.swapaxes(-2, -1))
         v = np.zeros((self.nk, self.naux, self.naux), complex)
         with _local_inputs(comm):
             for (i, j, _), block in self.cs.items():
@@ -176,6 +178,8 @@ class GWScreening:
     def dataset(self):
         """One native snapshot per model, or None for legacy bindings."""
         mbpt = _optional_mbpt()
+        if self.spinor and not getattr(mbpt, "spinor_gw", False):
+            return None
         if self.comm.size > 1 and not getattr(mbpt, "mpi", False):
             raise RuntimeError("Rebuild pylri with MPI-capable GW/BSE bindings")
         if hasattr(mbpt, "Dataset"):
@@ -186,6 +190,8 @@ class GWScreening:
         """Return diagonal GW results. Grid overrides apply only to this GW call."""
         from pylri import mbpt
 
+        if self.spinor and not getattr(mbpt, "spinor_gw", False):
+            raise RuntimeError("Rebuild pylri with two-component LibRPA bindings for spinor GW")
         if self.vxc is None or self.vxc.shape != self.e.shape or not np.isfinite(self.vxc).all():
             raise ValueError("GW needs vxc_Ry from run_scf(..., project_vxc=True)")
         nfreq = self.nfreq if nfreq is None else nfreq
@@ -204,10 +210,12 @@ class GWScreening:
         b = np.zeros((self.nk, self.nk, self.nb, self.nb, self.naux), complex)
         # Transform the translated ket first, then add the second RI centre
         # by swapping the two Bloch states and conjugating.
+        # Trace spin within each density vertex before contracting two vertices.
+        coeff = self.g.c if self.spinor else self.g.c[:, None]
         for (i, j, r), c in self.cs.items():
-            left = self.g.c[:, self.ao[i]].conj()
-            right = self._phase(r)[:, None, None]*self.g.c[:, self.ao[j]]
-            b[..., self.aux[i]] += np.einsum("kim,ljn,Pij->klmnP", left, right, c, optimize=True)
+            left = coeff[:, :, self.ao[i]].conj()
+            right = self._phase(r)[:, None, None, None]*coeff[:, :, self.ao[j]]
+            b[..., self.aux[i]] += np.einsum("ksim,lsjn,Pij->klmnP", left, right, c, optimize=True)
         _sum_rows(self.comm, b)
         return b + b.transpose(1, 0, 3, 2, 4).conj()
 
@@ -234,7 +242,7 @@ class GWScreening:
     def wq(self):
         """Full W(q,0) in Ha. Use the dense reference with older or absent bindings."""
         mbpt = _optional_mbpt()
-        if not hasattr(mbpt, "static_wq"):
+        if not hasattr(mbpt, "static_wq") or (self.spinor and not getattr(mbpt, "spinor_gw", False)):
             return self.dense_wq
         if self.dataset is not None:
             w = self.dataset.static_wq(self.nfreq, self.minimax_emax)
@@ -280,6 +288,8 @@ class GWScreening:
 
         if not hasattr(mbpt, "bse_kernels"):
             raise RuntimeError("Rebuild pylri with PYLRI_BSE=ON for the LibBSE kernels")
+        if self.spinor and not getattr(mbpt, "spinor_bse", False):
+            raise RuntimeError("Rebuild pylri with a LibBSE checkout supporting spinor kernels")
         if hasattr(self.dataset, "prepare_bse"):
             mesh, source = (None, self.wq) if screened is None else (tuple(screened[0]), screened[1])
             cache = self._bse
@@ -342,24 +352,30 @@ class GWScreening:
                                            w, b[k, minus[l], v, c].conj(), optimize=True)
         return tuple(a.reshape(xa.shape)/self.nk for a in (xa, da, xb, db))
 
-    def solve(self, qp, q=(0, 0, 0), *, spin="singlet", tda=False, screened=None):
+    def solve(self, qp, q=(0, 0, 0), *, spin=None, tda=False, screened=None):
         """Solve the static BSE in Hartree, optionally with coarse (mesh, W(R)) blocks."""
         return self.solve_many(qp, [q], spin=spin, tda=tda, screened=screened)[0]
 
-    def solve_many(self, qp, momenta, *, spin="singlet", tda=False, screened=None):
-        """Solve distinct Q sectors once and return results in input order."""
+    def solve_many(self, qp, momenta, *, spin=None, tda=False, screened=None):
+        """Solve distinct Q sectors once. Default to singlet for scalar bands and spinor for SOC."""
         qp = np.asarray(qp, float)
         if (qp.shape != self.e.shape or not np.isfinite(qp).all()
                 or qp[:, self.no:].min() <= qp[:, :self.no].max()):
             raise ValueError("Expected finite, gapped quasiparticle bands in KS order")
-        if spin not in ("singlet", "triplet"):
-            raise ValueError("Choose singlet or triplet")
-        factor = 2 if spin == "singlet" else 0
+        if spin is None:
+            spin = "spinor" if self.spinor else "singlet"
+        if self.spinor and spin != "spinor":
+            raise ValueError("Two-component bands require spin='spinor'")
+        if not self.spinor and spin not in ("singlet", "triplet"):
+            raise ValueError("Choose singlet or triplet for scalar bands")
+        factor = {"singlet": 2, "triplet": 0, "spinor": 1}[spin]
         requested = [self._momentum(q) for q in momenta]
         pending = set(requested)
         results = {}
         components = (bool(factor), True, bool(factor) and not tda, not tda)
-        finite = getattr(_optional_mbpt(), "finite_q", False)
+        mbpt = _optional_mbpt()
+        native_spin = not self.spinor or getattr(mbpt, "spinor_bse", False)
+        finite = getattr(mbpt, "finite_q", False)
 
         def kernels(idx, native):
             if native:
@@ -378,7 +394,7 @@ class GWScreening:
         for iq in requested:
             if iq not in pending:
                 continue
-            native = iq == self.gamma or screened is not None or finite
+            native = screened is not None or (native_spin and (iq == self.gamma or finite))
             imq = self.transfer[iq, self.gamma]
             blocks = kernels(iq, native)
             opposite = kernels(imq, native) if not tda and imq != iq else None
@@ -398,7 +414,7 @@ class GWScreening:
             states = root_call(self.comm, diagonalize, buffers=True)
             for idx, state in zip(indices, states, strict=True):
                 backend = "LibBSE" if native else "dense RI"
-                results[idx] = Excitations(self.g.k[idx].copy(), backend, *state)
+                results[idx] = Excitations(self.g.k[idx].copy(), backend, *state, spin=spin)
                 pending.remove(idx)
         return [results[iq] for iq in requested]
 
@@ -449,7 +465,8 @@ def main():
     parser.add_argument("--lcao-ecut", type=float, default=60., help="RI tabulation cutoff in Ry")
     parser.add_argument("--nfreq", type=int, default=16)
     parser.add_argument("--minimax-emax", type=float, default=-1., help="upper fit bound in Hartree")
-    parser.add_argument("--spin", choices=("singlet", "triplet"), default="singlet")
+    parser.add_argument("--spin", choices=("singlet", "triplet", "spinor"),
+                        help="default: singlet for scalar bands, spinor for two-component bands")
     parser.add_argument("--tda", action="store_true")
     parser.add_argument("--q", type=reduced_coordinate, nargs=3, action="append", help="repeat for more Q")
     args = parser.parse_args()
@@ -464,7 +481,7 @@ def main():
     for result in model.solve_many(gw["qp"], momenta, spin=args.spin, tda=args.tda):
         if model.comm.rank:
             continue
-        print(f"Q={result.q}  {result.backend}  {args.spin}  {'TDA' if args.tda else 'full BSE'}")
+        print(f"Q={result.q}  {result.backend}  {result.spin}  {'TDA' if args.tda else 'full BSE'}")
         print("Excitations (eV)", result.energies*ev)
         print(f"Maximum residual {max(result.residuals):.3g} Ha")
 

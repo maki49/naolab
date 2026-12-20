@@ -34,10 +34,12 @@ class ExcitonSector:
 
     @classmethod
     def from_bse(cls, g, states, nroots):
-        """Select resonant roots from lr.bse in the full scalar KS window."""
+        """Select TDA roots from the full scalar or spinor KS band window."""
         n = index(nroots)
-        if g.nspin != 1 or not 1 <= n <= len(states.energies) or np.any(states.y[:, :n]):
-            raise ValueError("Select available scalar BSE roots computed with tda=True")
+        if not 1 <= n <= len(states.energies) or np.any(states.y[:, :n]):
+            raise ValueError("Select available BSE roots computed with tda=True")
+        if g.nspin not in (1, 4) or (getattr(states, "spin", "singlet") == "spinor") != (g.nspin == 4):
+            raise ValueError("BSE spin channel and KS orbitals disagree")
         nk, nb = g.e.shape
         x = states.x[:, :n].T.copy().reshape(n, nk, g.no, nb-g.no)
         channels = [(0, slice(0, g.no), slice(g.no, nb), x)]
@@ -77,8 +79,9 @@ class ExcitonBasis:
     def scattering(self, q, p):
         """Yield (final sector, initial sector, block[...,final root,initial root]).
 
-        p[..., (spin), k, bra, ket] transfers +q, from k to k+q. Leading
-        dimensions can batch phonon branches. Only retained Q+q are emitted.
+        p[..., (spin), k, bra, ket] transfers +q, from k to k+q. Only collinear
+        bands have a spin axis. Spinor matrix elements already include both
+        components. Leading dimensions can batch phonon branches.
         """
         g = self.g
         q = np.asarray(q)
@@ -88,7 +91,7 @@ class ExcitonBasis:
         shape = (*g.e.shape, g.e.shape[-1])
         if p.shape[-len(shape):] != shape or not np.isfinite(p).all():
             raise ValueError("Expected finite p[..., (spin), k, bra, ket] for all KS bands")
-        if getattr(g, "nspin", 1) == 1:
+        if getattr(g, "nspin", 1) != 2:
             p = np.expand_dims(p, -4)
         minus = k_partners(g.k, g.weights, -q)
         for i, r in enumerate(self.roots):
@@ -100,9 +103,10 @@ class ExcitonBasis:
                 yield j, i, block
 
     def one_body(self, q, p, *, ncells):
-        """Normal-ordered scalar operator with transfer +q, ground state first."""
-        if getattr(self.g, "nspin", 1) != 1:
-            raise ValueError("Ground-state transitions require scalar closed-shell singlets")
+        """Normal-ordered band operator with transfer +q, ground state first."""
+        nspin = getattr(self.g, "nspin", 1)
+        if nspin not in (1, 4):
+            raise ValueError("Ground-state transitions require singlet or spinor excitons")
         if index(ncells) <= 0:
             raise ValueError("ncells must be positive")
         p = np.asarray(p)
@@ -112,7 +116,7 @@ class ExcitonBasis:
         excited = M[1:, 1:]
         for j, i, block in self.scattering(q, p):
             excited[self.slices[j], self.slices[i]] = block
-        w = np.sqrt(2*ncells*self.g.weights)
+        w = np.sqrt((2 if nspin == 1 else 1)*ncells*self.g.weights)
         for r, sl in zip(self.roots, self.slices):
             _, v, c, X = r.channels[0]
             if same_q(r.q, -np.asarray(q)):

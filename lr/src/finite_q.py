@@ -59,6 +59,8 @@ class FiniteQTDA:
 
     def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None):
         self.g = g = ground
+        if getattr(g, "nspin", 1) == 4:
+            raise ValueError("LR-TDDFT does not yet support spinor response kernels")
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.isfinite(q).all():
             raise ValueError("q needs three finite reciprocal fractional coordinates")

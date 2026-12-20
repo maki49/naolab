@@ -64,6 +64,13 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
     // This is the same Dataset and SCF-as-band layout used by LibRPA's
     // file_reader.hpp. The C API alone does not expose it to MolecularLri.
     auto ds = librpa_int::api::get_dataset_instance(in.handler.get());
+    if (ds->mf.get_n_spinor() == 2) {
+#ifdef LIBBSE_HAS_SPINOR_KERNELS
+        opts.bse_spin_types = {"spinor"};
+#else
+        throw py::value_error("Rebuild pylri with a LibBSE checkout supporting spinor kernels");
+#endif
+    }
     if (ds->kfrac_band_list.empty()) {
         ds->mf_band = ds->mf;
         ds->kfrac_band_list = ds->pbc.kfrac_list;
@@ -168,6 +175,11 @@ py::tuple BSE::assemble(Components enabled, bool root_only) {
 }
 
 void bind_bse(py::module_& m, DatasetClass& dataset) {
+#ifdef LIBBSE_HAS_SPINOR_KERNELS
+    m.attr("spinor_bse") = true;
+#else
+    m.attr("spinor_bse") = false;
+#endif
 #if __has_include(<bse/exciton_momentum.h>)
     m.attr("finite_q") = true;
 #else

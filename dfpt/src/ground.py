@@ -29,6 +29,8 @@ class GroundState:
         return cls(SCFBands(state), libxc)
 
     def _from_memory(self, bands):
+        if bands.nspin == 4:
+            raise ValueError("DFPT does not yet support spinor perturbations")
         if bands.functional not in ("lda", "pbe"):
             raise ValueError("DFPT currently requires a semilocal ground state")
         self.nspin, self.nlcc, self.functional = bands.nspin, bands.nlcc, bands.functional

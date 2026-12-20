@@ -43,10 +43,12 @@ def pole_self_energy(model, qp):
     """Independent real-frequency RPA poles and W residues for this TR-symmetric cell."""
     sigma = np.zeros_like(qp)
     sign = np.where(np.arange(model.nb) < model.no, 1., -1.)
+    # Both transition directions contribute. Spinors count each state once.
+    filling = 1 if model.spinor else 2
     for q, partners in enumerate(model.partners):
         de = model.e[partners, None, model.no:] - model.e[:, :model.no, None]
         b = model.products[np.arange(model.nk), partners, :model.no, model.no:]
-        f = b.reshape(-1, model.naux).T*np.sqrt(4*de.ravel()/model.nk)
+        f = b.reshape(-1, model.naux).T*np.sqrt(2*filling*de.ravel()/model.nk)
         v = model.vq[q]
         values, u = np.linalg.eigh(np.diag(de.ravel()**2) + f.conj().T @ v @ f)
         omega = np.sqrt(values)
@@ -236,6 +238,91 @@ class TestGW(unittest.TestCase):
             mbpt.static_wq(m.data, m.cs, m.vq, 7)
         with self.assertRaisesRegex(ValueError, "V"):
             mbpt.static_wq(m.data, m.cs, m.vq[:1])
+        with self.assertRaisesRegex(ValueError, "scalar"):
+            m.solve(m.e, spin="spinor")
+
+    @unittest.skipUnless(getattr(mbpt, "spinor_bse", False), "needs spinor LibBSE")
+    def test_spinor_scalar_limit(self):
+        """Rotate each doublet independently, including states at opposite momenta."""
+        from lr.bse import GWScreening
+
+        m = self.model
+        rng = np.random.default_rng(70)
+        shape = (*m.e.shape, 2, 2)
+        u = np.linalg.qr(rng.normal(size=shape) + 1j*rng.normal(size=shape))[0]
+        c = np.einsum("kim,kmsj->ksimj", m.g.c, u).reshape(m.nk, 2, m.g.c.shape[1], 2*m.nb)
+        state = dict(self.state, nspin=4, coefficients=c, occupations=m.g.occ.repeat(2, axis=1)/2,
+                     eigenvalues_Ry=m.g.e.repeat(2, axis=1), vxc_Ry=self.state["vxc_Ry"].repeat(2, axis=1))
+        s = GWScreening(state, integrals=(m.cs, m.vs))
+        self.assertEqual(s.no, 2*m.no)
+        self.assertEqual(s.data["wfc"].shape, (m.nk, 2, 2*m.nb, m.g.c.shape[1]))
+        gw = s.g0w0()
+        np.testing.assert_allclose(s.wq, m.wq, atol=1e-10, rtol=0.)
+        np.testing.assert_allclose(gw["exx"], self.gw["exx"].repeat(2, axis=1), atol=1e-11, rtol=0.)
+        # Eliminate the small independent Padé errors when checking degeneracies.
+        qp = self.gw["qp"].repeat(2, axis=1)
+        np.testing.assert_allclose(gw["qp"], qp, atol=2e-5, rtol=0.)
+        for q in s.g.k:
+            np.testing.assert_allclose(s.libbse_kernels(q), s.dense_kernels(q), atol=1e-11, rtol=0.)
+        for tda in (True, False):
+            states = s.solve_many(qp, s.g.k, tda=tda)
+            for q, result in zip(s.g.k, states):
+                singlet, triplet = [m.solve(self.gw["qp"], q, spin=ch, tda=tda).energies
+                                    for ch in ("singlet", "triplet")]
+                ref = np.sort(np.r_[singlet, triplet.repeat(3)])
+                self.assertEqual((result.backend, result.spin), ("LibBSE", "spinor"))
+                np.testing.assert_allclose(result.energies, ref, atol=1e-11, rtol=0.)
+                self.assertLess(result.residuals.max(), 1e-11)
+
+        with self.assertRaisesRegex(ValueError, "spinor"):
+            s.solve(qp, spin="singlet")
+        with self.assertRaisesRegex(ValueError, "wfc"):
+            mbpt.Dataset(dict(s.data, wfc=s.data["wfc"][:, :1]), s.cs, s.vq)
+        with self.assertRaisesRegex(ValueError, "integer"):
+            GWScreening(dict(state, occupations=2*state["occupations"]))
+        with self.assertRaisesRegex(ValueError, "SCF"):
+            GWScreening(dict(state, coefficients=c[:, 0]))
+
+        # Legacy extensions must never silently use just the first component.
+        with patch("lr.bse._optional_mbpt", return_value=None):
+            dense = GWScreening(state, integrals=(m.cs, m.vs))
+            for actual, expected in zip(dense.solve_many(qp, s.g.k), states):
+                self.assertEqual(actual.backend, "dense RI")
+                np.testing.assert_allclose(actual.energies, expected.energies, atol=1e-10, rtol=0.)
+
+    @unittest.skipUnless(getattr(mbpt, "spinor_gw", False), "needs spinor LibRPA")
+    def test_soc_si(self):
+        """Fully relativistic Si, including spin-orbit entangled valence bands."""
+        from dft import run_scf
+        from lr.bse import GWScreening
+        from lr.excitons import ExcitonSector
+        from lr.periodic_orbitals import PeriodicOrbitals
+        from ste import carrier_densities
+
+        state = run_scf(CASE.parents[2]/"dft/examples/si-soc", project_vxc=True)
+        m = GWScreening(state)
+        for blocks in (m.cs, m.vs):
+            self.assertTrue(all(i % m.comm.size == m.comm.rank for i, _, _ in blocks))
+        self.assertEqual((m.no, m.nv), (8, 8))
+        self.assertGreater(m.e[0, 4] - m.e[0, 2], .001)
+        gw = m.g0w0()
+        np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-9, rtol=0.)
+        b = m.products[0, 0, :, :m.no]
+        exx = -np.einsum("ijP,PQ,ijQ->i", b.conj(), m.vq[0], b)
+        np.testing.assert_allclose(gw["exx"][0], exx, atol=1e-10, rtol=0.)
+        np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6, rtol=0.)
+        np.testing.assert_allclose(gw["qp"][:, ::2], gw["qp"][:, 1::2], atol=1e-7, rtol=0.)
+        if getattr(mbpt, "spinor_bse", False):
+            np.testing.assert_allclose(m.native_kernels, m.dense_kernels([0, 0, 0]), atol=1e-11, rtol=0.)
+        self.assertLess(m.solve(gw["qp"]).residuals.max(), 1e-11)
+        tda = m.solve(gw["qp"], spin="spinor", tda=True)
+        g = PeriodicOrbitals.from_scf(state)
+        self.assertTrue(np.shares_memory(g.c, state["coefficients"]))
+        self.assertTrue(np.shares_memory(g.magnetization_density, state["magnetization_density"]))
+        roots = ExcitonSector.from_bse(g, tda, 3)
+        np.testing.assert_allclose(roots.energies_ry, 2*tda.energies[:3])
+        for rho in carrier_densities([roots], [[1., 0., 0.]], [[0, 0, 0]]):
+            self.assertAlmostEqual(g.dv*g.domain.sum(rho.sum()), 1., delta=1e-4)
 
     def test_single_transition(self):
         m = variant_model(mesh=1)

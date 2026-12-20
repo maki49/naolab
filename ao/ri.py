@@ -33,7 +33,10 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
     """Fit primitive first-atom rows, using the BvK volume for Spencer truncation."""
     from pyabacus.ModuleRI import RIIntegrator
 
-    if options["singularity_correction"] != "spencer" or np.prod(repeat) == 1:
+    # GW passes explicit first-atom rows and no communicator. Honor that
+    # partition at Gamma too, or each rank contributes the complete V and C.
+    all_rows = rows is None or (comm is None and rows == range(len(sites)))
+    if options["singularity_correction"] != "spencer" or (np.prod(repeat) == 1 and all_rows):
         ri = RIIntegrator(lattice, species, files, **options)
         partition = (comm.rank, comm.size) if comm is not None else (0, 1)
         return ri.compute(sites, derivatives=derivatives, partition=partition)

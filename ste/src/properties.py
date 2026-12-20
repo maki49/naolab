@@ -43,8 +43,14 @@ def carrier_densities(roots, a, cells):
     phase = np.exp(2j*np.pi*(_cells(cells) @ g.k.T))
     electron = np.zeros((len(cells), g.psi.shape[-2]))
     hole = np.zeros_like(electron)
+    nspin = getattr(g, "nspin", 1)
     for channel, (spin, v, c, X) in enumerate(basis.roots[0].channels):
-        psi = g.psi if g.psi.ndim == 3 else g.psi[spin]
+        # Both components of a spinor share one band-pair amplitude. Trace
+        # out the observed particle's spin after the coherent sum over Q.
+        if nspin == 4:
+            components = g.psi.swapaxes(0, 1)
+        else:
+            components = (g.psi if nspin == 1 else g.psi[spin],)
         nv, nc = X.shape[-2:]
         # Lambda[k,v,K,c] with K=k+Q. Distinct Q have disjoint entries.
         pairs = np.zeros((nk, nv, nk, nc), complex)
@@ -53,11 +59,12 @@ def carrier_densities(roots, a, cells):
             pairs[np.arange(nk), :, r.partner, :] = np.einsum("n,nkvc->kvc", a[i], amp)
         pairs = pairs.reshape(nk*nv, nk*nc)
 
-        def orbitals(z, window):
+        def orbitals(psi, z, window):
             values = psi[:, :, window] * z[:, None, None]
             return values.transpose(1, 0, 2).reshape(psi.shape[1], -1)
 
-        for j, z in enumerate(phase):
-            electron[j] += np.sum(abs(orbitals(z, c) @ pairs.T)**2, axis=1)
-            hole[j] += np.sum(abs(orbitals(z, v).conj() @ pairs)**2, axis=1)
+        for psi in components:
+            for j, z in enumerate(phase):
+                electron[j] += np.sum(abs(orbitals(psi, z, c) @ pairs.T)**2, axis=1)
+                hole[j] += np.sum(abs(orbitals(psi, z, v).conj() @ pairs)**2, axis=1)
     return electron/len(basis.q), hole/len(basis.q)

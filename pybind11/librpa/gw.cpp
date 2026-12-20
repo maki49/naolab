@@ -51,21 +51,25 @@ Input::Input(const py::dict& data, const py::dict& cs) {
         || 1LL * nk * nb > INT_MAX)
         throw py::value_error("Too many basis functions or states for LibRPA");
     const int nao = static_cast<int>(total);
-    if (nk < 1 || nb > nao || *std::min_element(mesh.begin(), mesh.end()) < 1
+    const auto coefficients = data["wfc"].cast<py::array>();
+    const bool spinor = coefficients.ndim() == 4;
+    const int components = spinor ? 2 : 1;
+    if (nk < 1 || nb > components * total || *std::min_element(mesh.begin(), mesh.end()) < 1
         || 1LL * mesh[0] * mesh[1] > nk || 1LL * mesh[0] * mesh[1] * mesh[2] != nk)
-        throw py::value_error("Expected a full k mesh and nbands <= nao");
+        throw py::value_error("Expected a full k mesh and nbands <= components * nao");
     const auto lattice = checked<double>(data["lattice"], {3, 3}, "lattice");
     const auto recip = checked<double>(data["reciprocal"], {3, 3}, "reciprocal");
     const auto k = checked<double>(data["kcart"], {nk, 3}, "kcart");
     const auto sites = checked<double>(data["sites"], {nat, 3}, "sites");
     const auto species = checked<int>(data["species"], {nat}, "species");
-    const auto wfc = checked<Complex>(data["wfc"], {nk, nb, nao}, "wfc");
+    const auto wfc = spinor ? checked<Complex>(coefficients, {nk, 2, nb, nao}, "wfc")
+                            : checked<Complex>(coefficients, {nk, nb, nao}, "wfc");
     indices.resize(nk);
     std::iota(indices.begin(), indices.end(), 0);
     std::vector<double> occ(nk * nb, 0.);
     double homo = energies.at(0, no - 1), lumo = energies.at(0, no);
     for (int ik : indices) {
-        std::fill_n(occ.begin() + ik * nb, no, 2.);
+        std::fill_n(occ.begin() + ik * nb, no, spinor ? 1. : 2.);
         homo = std::max(homo, energies.at(ik, no - 1));
         lumo = std::min(lumo, energies.at(ik, no));
     }
@@ -77,7 +81,8 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     std::partial_sum(aux.begin(), aux.end(), aux_offsets.begin() + 1);
     handler.reset(librpa_create_handler(MPI_COMM_WORLD));
     auto* h = handler.get();
-    librpa_set_scf_dimension(h, 1, nk, nb, nao);
+    // Both spinor components share the band energies, occupations and spatial RI basis.
+    librpa_set_scf_dimension(h, 1, nk, nb, nao, components);
     librpa_set_wg_ekb_efermi(h, 1, nk, nb, occ.data(), energies.data(), (homo + lumo) / 2);
     librpa_set_latvec_and_G(h, lattice.data(), recip.data());
     librpa_set_atoms(h, nat, species.data(), sites.data());
@@ -86,8 +91,14 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     const std::vector<size_t> nao_i(ao.begin(), ao.end()), naux_i(aux.begin(), aux.end());
     librpa_set_ao_basis_wfc(h, nat, nao_i.data());
     librpa_set_ao_basis_aux(h, nat, naux_i.data());
-    for (int ik : indices)
-        librpa_set_wfc_packed(h, 0, ik, nb, nao, reinterpret_cast<const double*>(wfc.data(ik)));
+    for (int ik : indices) {
+        if (spinor)
+            librpa_set_wfc_spinor_packed(h, ik, nb, nao,
+                reinterpret_cast<const double*>(wfc.data(ik, 0)),
+                reinterpret_cast<const double*>(wfc.data(ik, 1)));
+        else
+            librpa_set_wfc_packed(h, 0, ik, nb, nao, reinterpret_cast<const double*>(wfc.data(ik)));
+    }
     read_blocks([&] {
         if (cs.empty() && (!partitioned || size == 1))
             throw py::value_error("Missing RI coefficients");
@@ -198,6 +209,7 @@ static py::dict g0w0(Input& in, py::array vxc, int nfreq, double minimax_emax) {
 
 PYBIND11_MODULE(mbpt, m) {
     m.attr("mpi") = true;
+    m.attr("spinor_gw") = true;
     DatasetClass dataset(m, "Dataset", "Fixed KS, RI and Coulomb input shared by GW, screening and BSE.");
     dataset.def(py::init<const py::dict&, const py::dict&, py::array>(), "data"_a, "cs"_a, "vq"_a)
            .def("g0w0", &g0w0, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.);

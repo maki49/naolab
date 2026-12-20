@@ -33,6 +33,8 @@ def from_dfpt(roots, responses, *, skip_imaginary=False):
         if masses is None:
             masses = np.asarray(d["masses_u"])
         seen[i] = True
+        if "nspin" in d and int(d["nspin"]) != g.nspin:
+            raise ValueError("DFPT and LR disagree on nspin")
         for name, ref in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
                           ("masses_u", masses), ("lattice_bohr", g.lattice), ("positions_bohr", g.sites)):
             if np.shape(d[name]) != np.shape(ref) or not np.allclose(d[name], ref, atol=1e-8, rtol=0):
