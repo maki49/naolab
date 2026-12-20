@@ -127,7 +127,7 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
-            exx_backend="libri", symmetry=None):
+            exx_backend="libri", symmetry=None, exx_symmetry_realspace=None):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -142,6 +142,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
     exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
     symmetry overrides INPUT (-1 off, 0 time reversal, 1 space group).
+    Set exx_symmetry_realspace=True with symmetry=1 to select native K(R) sectors.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
     if device not in ("cpu", "cuda"):
@@ -157,6 +158,10 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     g = System(case)
     if symmetry is not None:
         g.symmetry = symmetry
+    if exx_symmetry_realspace is not None:
+        g.exx_symmetry_realspace = exx_symmetry_realspace
+    if g.alpha and g.exx_symmetry_realspace and g.symmetry != 1:
+        raise ValueError("exx_symmetry_realspace requires symmetry 1")
     if forces is not None:
         g.cal_force = forces
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
@@ -166,6 +171,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if sym and verbose and not comm.rank:
         print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")
     exchange = Fock(orbitals, exx_backend, device) if g.alpha else None
+    if exchange and exchange.stars and verbose and not comm.rank:
+        print(f"Exchange: {len(exchange.stars.sectors)}/{exchange.stars.count} real-space blocks")
     fock = dfock = 0.
     dv = orbitals.grid.grid_weight
     ionic = LocalIonicPotential(g.lattice, g.sites, g.species, g.mesh, g.upf, g.cutoff,
@@ -267,6 +274,9 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         result.update(symmetry=g.symmetry, symmetry_operations=len(sym.ops),
                       irreducible_indices=sym.reps, irreducible_weights=sym.star_weights,
                       k_to_irreducible=sym.owner)
+    if exchange and exchange.stars:
+        result.update(exchange_blocks=exchange.stars.count,
+                      irreducible_exchange_blocks=len(exchange.stars.sectors))
     if converged and g.cal_force:
         result["forces_Ry_per_bohr"] = force
     if hasattr(g, "ri"):

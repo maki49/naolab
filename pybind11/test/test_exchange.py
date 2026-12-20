@@ -97,6 +97,18 @@ class TestGammaExchange(unittest.TestCase):
             self.assertIn(x, (-1, 0, 1))
             self.assertEqual((y, z), (0, 0))
             np.testing.assert_allclose(block, ref[ao(0, i), ao(x%3, j)], atol=1e-11, rtol=0)
+        args = (*self.geometry, local(self.cs), local(self.vs), (3, 1, 1))
+        opts = dict(comm=comm, partitioned=True, device=self.device, backend=self.backend)
+        keys = [(0, 1, (2, 0, 0)), (0, 0, self.home), (1, 0, (1, 0, 0))]
+        selected = PeriodicRIExchange(*args, **opts, sectors=keys)
+        for factor in (1., -.3):
+            result = selected.apply_exchange({key: factor*x for key, x in blocks.items()})
+            self.assertEqual({(i, j, (x%3, y, z)) for i, j, (x, y, z) in result},
+                             {key for key in keys if key[0] in rows})
+            for key, x in result.items():
+                np.testing.assert_allclose(x, factor*h[key], atol=1.e-11, rtol=0.)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            PeriodicRIExchange(*args, **opts, sectors=keys+[(0, 1, (-1, 0, 0))])
 
     def test_plain_readonly_geometry_is_snapshotted(self):
         def readonly_views(blocks):
@@ -321,6 +333,11 @@ class TestGammaExchange(unittest.TestCase):
         dm = {(i, j, (r, 0, 0)): p[slices[i], slices[j]]
               for i, j, r in np.ndindex(2, 2, 3)}
         np.testing.assert_allclose(periodic.exchange_stress(dm), stress, atol=1e-12, rtol=1e-12)
+        selected = PeriodicRIExchange(*self.geometry, self.cs, self.vs, (3, 1, 1),
+                                      sectors=[(0, 0, self.home)], **options)
+        selected.set_stress_derivatives(dc, dv)
+        self.assertEqual(len(selected.apply_exchange(dm)), 1)
+        np.testing.assert_allclose(selected.exchange_stress(dm), stress, atol=1e-12, rtol=1e-12)
 
     def test_explicit_device_selection(self):
         import pylri

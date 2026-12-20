@@ -73,6 +73,7 @@ class System:
         off = ("0", "f", "false", ".false.")
         self.cal_force = inp.get("cal_force", "0").lower() not in off
         self.symmetry = int(inp.get("symmetry", -1))
+        self.exx_symmetry_realspace = inp.get("exx_symmetry_realspace", "0").lower() not in off
         for key in ("dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
                     "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
             if inp.get(key, "0").lower() not in off:

@@ -145,25 +145,35 @@ class PeriodicRIExchange(_ExchangeDerivatives):
     With partitioned=True each rank supplies Cs, Vs and P for its contiguous
     first-atom partition and receives K for that partition. Otherwise rank
     zero supplies all inputs and the returned K is replicated.
+    Optional sectors select (i,j,R) targets in the native contraction. Supply
+    full P even when selecting targets. Derivative calls remain unfiltered.
     """
 
     def __init__(self, lattice, positions, nao_per_atom, Cs, Vs, period, *,
-                 c_threshold=0., v_threshold=0., device="cpu", backend="libri", comm=None, partitioned=False):
+                 c_threshold=0., v_threshold=0., device="cpu", backend="libri", comm=None, partitioned=False,
+                 sectors=None):
         self._comm = _communicator(comm)
 
         def settings():
             repeat = np.asarray(period)
             if repeat.shape != (3,) or repeat.dtype.kind not in "iu" or np.any(repeat < 1):
                 raise ValueError("Expected three positive integer BvK periods")
+            selected = [] if sectors is None else list(sectors)
+            if sectors is not None and not selected:
+                raise ValueError("Supply at least one output sector or None")
+            for i, j, r in selected:
+                if np.asarray([i, j, *r]).dtype.kind not in "iu" or len(r) != 3:
+                    raise ValueError("Expected integer (i, j, (Rx, Ry, Rz)) output sectors")
             return (*_geometry(lattice, positions, nao_per_atom, c_threshold, v_threshold, device, backend),
-                    repeat.tolist(), partitioned)
+                    repeat.tolist(), partitioned, selected)
 
-        lat, sites, counts, ct, vt, device, backend, repeat, split = _on_root(self._comm, settings, broadcast=True)
+        args = _on_root(self._comm, settings, broadcast=True)
+        lat, sites, counts, ct, vt, device, backend, repeat, split, selected = args
         self._layout = None
         self._periodic = True
         self._volume = abs(np.linalg.det(lat))
         self._native = _Exchange(lat, sites, counts, Cs, Vs, ct, vt, device, self._comm.py2f(),
-                                 split, (0, 0), repeat, backend)
+                                 split, (0, 0), repeat, backend, selected)
 
     def apply_exchange(self, density):
         """Contract real single-spin P(i,j,R) into signed K(i,j,R) in Ry.
@@ -217,7 +227,7 @@ class RIExchange(_ExchangeDerivatives):
         self._periodic = False
         self._volume = abs(np.linalg.det(lattice))
         self._native = _Exchange(lattice, positions, counts, Cs, Vs, ct, vt,
-                                 device, self._comm.py2f(), partitioned, grid, (1, 1, 1), backend)
+                                 device, self._comm.py2f(), partitioned, grid, (1, 1, 1), backend, [])
 
     @property
     def rows(self):

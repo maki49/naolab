@@ -2,24 +2,24 @@
 import numpy as np
 
 
-def product_mesh(points, weights):
+def product_mesh(points, weights, *, allow_shift=True):
     """Return mesh dimensions and half-step shifts, independent of point order."""
     axes = np.sort(np.mod(points+1e-8, 1.), axis=0)
     repeat = 1+np.count_nonzero(np.diff(axes, axis=0) > 3e-8, axis=0)
     scaled = points*repeat
     shift = np.rint(2*scaled[0]).astype(int) % 2
     index = np.rint(scaled-.5*shift).astype(int)
-    if (np.prod(repeat) != len(points) or len(np.unique(index % repeat, axis=0)) != len(points)
+    if ((not allow_shift and np.any(shift)) or np.prod(repeat) != len(points)
+            or len(np.unique(index % repeat, axis=0)) != len(points)
             or np.max(abs(scaled-.5*shift-index)/repeat) > 1e-8
             or not np.allclose(weights, 1/len(points), atol=1e-10, rtol=0)):
-        raise ValueError("Exchange requires a full uniformly weighted Gamma or half-shifted product k mesh")
+        kind = "Gamma-centered or half-shifted" if allow_shift else "Gamma-centered"
+        raise ValueError(f"Exchange requires a full, uniformly weighted {kind} product k mesh")
     return repeat, shift
 
 
 def bvk_mesh(points, weights):
-    repeat, shift = product_mesh(points, weights)
-    if np.any(shift):
-        raise ValueError("LibRI exchange requires a Gamma-centered product k mesh")
+    repeat, _ = product_mesh(points, weights, allow_shift=False)
     return repeat
 
 

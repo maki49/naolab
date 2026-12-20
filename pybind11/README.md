@@ -10,7 +10,7 @@
 
 ## 周期基态交换
 
-`PeriodicRIExchange` 将三个方向的 BvK 周期交给后端的 `set_parallel`。输入的 $C,V$ 和单自旋密度、返回的交换矩阵都使用 `(i, j, (Rx, Ry, Rz))` 键。密度在每个周期剩余类中只传一个实数 AO 块。收缩调用 `cal_Hs`，结果使用与 ABACUS 相同的 `Cell_Nearest`，保留原子对和晶格平移，单位为 Ry，已含交换负号和单位换算。调用方再乘一次泛函中的交换比例。
+`PeriodicRIExchange` 将三个方向的 BvK 周期交给后端的 `set_parallel`。输入的 $C,V$ 和单自旋密度、返回的交换矩阵都使用 `(i, j, (Rx, Ry, Rz))` 键。密度在每个周期剩余类中只传一个实数 AO 块。全块收缩调用 `cal_Hs`，结果使用与 ABACUS 相同的 `Cell_Nearest`，保留原子对和晶格平移，单位为 Ry，已含交换负号和单位换算。调用方再乘一次泛函中的交换比例。
 
 ```python
 from pylri import PeriodicRIExchange
@@ -20,6 +20,8 @@ exchange_blocks = ri.apply_exchange(density_blocks)
 ```
 
 传入 `comm` 和 `partitioned=True` 时，$C,V$、密度和返回结果都按第一个原子指标连续分区，分区规则与 pyabacus 的 `partition=(rank, size)` 相同。默认由 rank 0 提供输入，各 rank 收到完整结果。此接口只处理实数周期密度。有限 $q$ 的复跃迁密度沿用显式超胞的 `RIExchange` 路径。[调用示例](../lr/src/periodic_exchange.py) · [独立三胞收缩对照](test/test_exchange.py)
+
+构造时可以通过 `sectors=[(i, j, (Rx, Ry, Rz)), ...]` 选择需要原生计算的输出块，原子编号从零开始。由 rank 0 提供非空的全局清单，平移按 BvK 周期取模后应唯一。密度仍需完整输入。返回值只含选中且有贡献的块，平移仍用最近镜像。交换力和应力沿用完整收缩。见 [SCF 代表块选择、恢复和后端计时](../dft/SYMMETRY.md#实空间交换约化)。
 
 ## 编译和验证
 

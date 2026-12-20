@@ -6,6 +6,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -18,11 +19,14 @@ using Blocks = std::map<int, std::map<std::pair<int, Cell>, Tensor>>;
 using Gradient = std::array<Blocks, 3>;
 using Strain = std::array<Gradient, 3>;
 using Forces = std::array<std::map<int, double>, 3>;
+using Sectors = std::map<std::pair<int, int>, std::set<Cell>>;
 
 // Both libraries consume the same atom-pair tensors. Keep the template-heavy
 // solvers in separate translation units and the Python/MPI layout code shared.
 struct Contraction
 {
+    // LibRI's symmetry filter holds a reference for the life of the call.
+    Sectors sectors;
     virtual ~Contraction() = default;
     virtual void setup(MPI_Comm, const Sites&, const Lattice&, const Cell&,
                        const Blocks&, const Blocks&, double, double) = 0;
@@ -57,12 +61,14 @@ struct NativeContraction : Contraction
 
     void set_derivatives(const Gradient& dc, const Gradient& dv, double ct, double vt) override
     {
+        prepare_derivatives();
         solver.set_dCs(dc, ct);
         solver.set_dVs(dv, vt);
     }
 
     void set_strain(const Strain& dc, const Strain& dv, double ct, double vt) override
     {
+        prepare_derivatives();
         solver.set_dCRs(dc, ct);
         solver.set_dVRs(dv, vt);
     }
@@ -74,10 +80,11 @@ struct NativeContraction : Contraction
         return solver.stress;
     }
 
+    virtual void prepare_derivatives() {}
     Solver solver;
 };
 
 #ifdef PYLRI_GDLA
 std::unique_ptr<Contraction> make_gdla(const std::vector<int>& counts,
-                                       const std::vector<long long>& auxiliary, bool cuda);
+                                       const std::vector<long long>& auxiliary, bool cuda, bool reduced);
 #endif

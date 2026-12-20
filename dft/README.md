@@ -1,6 +1,6 @@
 # LCAO 基态自洽计算
 
-[Si](examples/si) · [Si SOC](examples/si-soc) · [共线 H₃](examples/h3) · [输入](src/inputs.py) · [自洽循环](src/scf.py) · [与 ABACUS 的功能差距及优先级](ROADMAP.md)
+[Si](examples/si) · [Si SOC](examples/si-soc) · [共线 H₃](examples/h3) · [输入](src/inputs.py) · [自洽循环](src/scf.py) · [对称性和 EXX 计时](SYMMETRY.md) · [与 ABACUS 的功能差距及优先级](ROADMAP.md)
 
 `run_scf` 从结构、轨道、赝势和 $k$ 点出发求解 Kohn–Sham 方程。运行时只使用输入文件和本地库，无需 ABACUS 可执行文件、已有密度或波函数。支持中性的非磁、共线及非共线磁性体系，可选自旋轨道耦合（SOC）、固定占据或展宽，并可计算解析力。
 
@@ -91,6 +91,8 @@ $$
 
 安装本分支的 [pylri](../pybind11/README.md)，在 `INPUT` 里设置 `dft_functional hf`、`pbe0` 或 `hse`。默认用 LibRI。装有 [LibGDLA](../pybind11/LIBGDLA.md) 时可设 `run_scf(..., exx_backend="gdla")` 或 `--exx-backend gdla`。`device="cuda"` 控制 Gint，pylri 也编入 CUDA 时同时启用 GPU 交换。
 
+启用 `symmetry 1` 时，SCF 只求解不可约 $k$ 点，对格点密度和 AO 密度矩阵做群平均。另设 `exx_symmetry_realspace 1` 或传入 `--exx-symmetry-realspace` 可让原生收缩只计算实空间代表块。见[恢复公式和两种后端的计时](SYMMETRY.md#实空间交换约化)。
+
 [RI 积分](../ao/ri.py)在首次对角化前拟合一次，按第一原子分给各 MPI 进程。HF 使用全交换，PBE0 的 `exx_fock_alpha` 和 HSE 的 `exx_erfc_alpha` 默认均为 0.25，`exx_erfc_omega` 默认 0.11 Bohr$^{-1}$。全程使用同一自洽循环，混合格点密度和交换矩阵。`scf_thr` 同时约束归一化电荷残差和最大交换矩阵元变化（Ry）。目前不采用外循环或增量交换。局域部分不包含已计入精确交换的部分，HF 的局域 XC 为零。
 
 [交换矩阵](src/exchange.py)需要完整的均匀 Gamma 或半步偏移直积网格。半步偏移轴的密度矩阵反周期，实空间周期取两倍。Spencer 截断半径仍由实际 $k$ 点数决定。输入单自旋密度，闭壳层先除以二。用 $K[P]$ 表示含负号及混合比例的交换算符，所有迹包含 $k$ 权重和自旋求和。在前述内能中另加
@@ -156,7 +158,7 @@ $$
 
 [`GridDomain`](../lr/src/domain.py) 按实空间 $x$、倒空间 $y$ 切分，MPI 进程数不超过 $\min(n_x,n_y)$。每个进程只积分自己的格点，归约 AO 势矩阵后按 $k$ 点轮转分配 SciPy 对角化。OpenMP 用于原生积分。`--device cuda` 使用 CUDA Gint 计算势矩阵、密度和局域场的 AO 基组力，FFT、Libxc、双中心积分和对角化仍在 CPU。多进程按节点本地 rank 和可见设备数选卡。
 
-双中心矩阵和离子能由 rank 0 计算并广播。各进程保留全部 $k$ 点的稠密 AO 矩阵与本征矢，收敛或达到迭代上限后还会汇集完整密度。大体系的内存限制见[并行与对称性](ROADMAP.md#减少计算量和内存)。
+双中心矩阵和离子能由 rank 0 计算并广播。各进程保留所有求解点的稠密 AO 矩阵与本征矢，收敛或达到迭代上限后还会恢复完整网格的波函数并汇集密度。大体系的内存限制见[并行与对称性](ROADMAP.md#减少计算量和内存)。
 
 ## 数值对照
 
