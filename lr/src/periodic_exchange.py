@@ -3,18 +3,7 @@ from itertools import product
 
 import numpy as np
 
-
-def bvk_mesh(points, weights):
-    """An unshifted Cartesian product in reciprocal fractional coordinates, in any input order."""
-    axes = [np.sort(np.mod(points[:, i]+1e-8, 1.)) for i in range(3)]
-    repeat = np.array([1+np.count_nonzero(np.diff(a) > 3e-8) for a in axes])
-    scaled = points*repeat
-    indices = np.rint(scaled).astype(int) % repeat
-    if (np.prod(repeat) != len(points) or len(np.unique(indices, axis=0)) != len(points)
-            or np.max(abs(scaled-np.rint(scaled))/repeat) > 1e-8
-            or not np.allclose(weights, 1/len(points), atol=1e-10, rtol=0)):
-        raise ValueError("LibRI exchange requires a full, uniformly weighted Gamma-centered product k mesh")
-    return repeat
+from ao.ri import atom_rows, bvk_mesh, fit_periodic
 
 
 def _ri_options(g, kernel):
@@ -26,34 +15,10 @@ def _ri_options(g, kernel):
                 cs_inv_thr=float(inp["exx_cs_inv_thr"]), auxiliary_files=g.auxiliary)
 
 
-def _ground_integrals(g, kernel, repeat, rows):
-    from pyabacus.ModuleRI import RIIntegrator
-
-    options = _ri_options(g, kernel)
-    if options["singularity_correction"] != "spencer" or len(g.k) == 1:
-        ri = RIIntegrator(g.lattice, g.species, g.orbital_files, **options)
-        return ri.compute(g.sites, derivatives=False, partition=(g.comm.rank, g.comm.size))[:2]
-
-    return spencer_integrals(g, repeat, rows, options)
-
-
 def spencer_integrals(g, repeat, rows, options):
-    """Primitive-cell RI rows with Spencer truncation set by the BvK volume."""
-    from pyabacus.ModuleRI import RIIntegrator
-
-    # The native Spencer radius depends on the BvK volume. Only fit rows
-    # centred in cell zero. Restore the primitive image labels of the ket.
-    cells = np.indices(repeat).reshape(3, -1).T
-    sites = ((cells @ g.lattice)[:, None, :] + g.sites).reshape(-1, 3)
-    ri = RIIntegrator(repeat[:, None]*g.lattice, list(g.species)*len(cells), g.orbital_files, **options)
-    cs, vs = {}, {}
-    for i in rows:
-        parts = ri.compute(sites, derivatives=False, partition=(i, len(sites)))
-        for out, part in zip((cs, vs), parts):
-            for (a, b, r), value in part.items():
-                cell, j = divmod(b, len(g.sites))
-                out[a, j, tuple(cells[cell] + repeat*r)] = value
-    return cs, vs
+    """Primitive RI rows with a Spencer radius set by the BvK volume."""
+    return fit_periodic(g.lattice, g.sites, g.species, g.orbital_files, repeat,
+                        options, None, rows=rows)[:2]
 
 
 def ground_exchange_blocks(g, kernel):
@@ -63,10 +28,8 @@ def ground_exchange_blocks(g, kernel):
     repeat = bvk_mesh(g.k, g.weights)
     counts = list(map(len, g.channels))
     offsets = np.cumsum([0, *counts])
-    n, extra = divmod(len(counts), g.comm.size)
-    begin = g.comm.rank*n + min(g.comm.rank, extra)
-    end = begin + n + (g.comm.rank < extra)
-    rows = range(begin, end)
+    rows = atom_rows(len(counts), g.comm)
+    begin, end = rows.start, rows.stop
     # P(0,R) = sum_k w_k exp(-ikR) C_occ(k) C_occ(k)^H per spin.
     p = np.empty((*repeat, offsets[end]-offsets[begin], offsets[-1]), complex)
     indices = tuple(np.rint(g.k*repeat).astype(int).T % repeat[:, None])
@@ -81,7 +44,8 @@ def ground_exchange_blocks(g, kernel):
         for j in range(len(counts)):
             for r in np.ndindex(*repeat):
                 density[i, j, r] = p[r][u, offsets[j]:offsets[j+1]]
-    cs, vs = _ground_integrals(g, kernel, repeat, rows)
+    cs, vs, _, _ = fit_periodic(g.lattice, g.sites, g.species, g.orbital_files, repeat,
+                                _ri_options(g, kernel), g.comm)
     ri = PeriodicRIExchange(g.lattice, g.sites, counts, cs, vs, repeat, comm=g.comm, partitioned=True,
                             c_threshold=float(g.input["exx_c_threshold"]), v_threshold=float(g.input["exx_v_threshold"]))
     return ri.apply_exchange(density)

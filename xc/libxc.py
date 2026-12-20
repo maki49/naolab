@@ -83,20 +83,23 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
         lib.xc_func_free(func)
 
 
-def collinear_xc(rho, sigma, functional, library=None, *, order=1):
+def collinear_xc(rho, sigma, functional, library=None, *, order=1, alpha=0., omega=.11):
     """Energy per electron and polarized derivatives with components on the last axis."""
     if functional == "lda" and sigma is None:
         ids = (1, 9)
-    elif functional == "pbe" and sigma is not None:
+    elif functional in ("pbe", "pbe0") and sigma is not None:
         ids = (101, 130)
+    elif functional == "hse" and sigma is not None:
+        return _coefficients(rho, sigma, 428, library, order, 1e-10, (alpha, omega, omega),
+                             energy=True, polarized=True)
     else:
         raise ValueError("Expect LDA without sigma or PBE with (uu, ud, dd) gradients")
     x, c = (_coefficients(rho, sigma, fid, library, order, 1e-10, energy=True, polarized=True)
             for fid in ids)
-    return tuple(a+b for a, b in zip(x, c))
+    return tuple((1-alpha)*a+b for a, b in zip(x, c))
 
 
-def ground_state_xc(rho, sigma, functional, libxc=None):
+def ground_state_xc(rho, sigma, functional, libxc=None, *, alpha=0., omega=.11):
     """Energy per electron, v_rho and v_sigma in Hartree units for the scalar SCF.
 
     ABACUS's built-in PBE switches off the gradient correction in the
@@ -106,7 +109,9 @@ def ground_state_xc(rho, sigma, functional, libxc=None):
         if sigma is not None:
             raise ValueError("Pass sigma=None for LDA")
         ids = (1, 9)  # Slater exchange, Perdew-Zunger correlation
-    elif functional == "pbe":
+    elif functional == "hse" and sigma is not None:
+        return _coefficients(rho, sigma, 428, libxc, 1, 1e-10, (alpha, omega, omega), energy=True)
+    elif functional in ("pbe", "pbe0"):
         if sigma is None:
             raise ValueError("PBE needs the squared density gradient")
         if np.shape(sigma) != np.shape(rho):
@@ -117,7 +122,7 @@ def ground_state_xc(rho, sigma, functional, libxc=None):
     else:
         raise ValueError(f"Unsupported ground-state XC functional {functional}")
     x, c = (_coefficients(rho, sigma, fid, libxc, 1, 1e-10, energy=True) for fid in ids)
-    total = [left + right for left, right in zip(x, c)]
+    total = [(1-alpha)*left + right for left, right in zip(x, c)]
     return total[0], total[1], np.where(active, total[2], 0.) if sigma is not None else None
 
 

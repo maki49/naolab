@@ -294,7 +294,7 @@ public:
         return result;
     }
 
-    Array exchange_force(const py::object& left, const py::object& right)
+    Array exchange_force(const py::object& left, const py::object& right, bool periodic)
     {
         if (!derivatives_)
             throw std::runtime_error("Call set_derivatives before requesting exchange forces");
@@ -308,6 +308,14 @@ public:
                 for (const auto& atom : force[axis])
                     f(atom.first, axis) += scale * atom.second;
         };
+
+        if (periodic)
+        {
+            const auto dm = periodic_density(left);
+            // Derivative of 1/2 Tr[P K(P)] for a single spin.
+            add_force(dm, dm, -2.);
+            return result;
+        }
 
         int same_density = 0;
         Blocks l;
@@ -517,5 +525,6 @@ PYBIND11_MODULE(_exchange, m)
         .def("apply_periodic", &Exchange::apply_periodic)
         .def("set_derivatives", &Exchange::set_derivatives)
         .def("exchange_stress", &Exchange::exchange_stress)
-        .def("exchange_force", &Exchange::exchange_force);
+        .def("exchange_force", &Exchange::exchange_force,
+             py::arg("left"), py::arg("right"), py::arg("periodic") = false);
 }

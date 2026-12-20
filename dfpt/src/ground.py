@@ -29,6 +29,8 @@ class GroundState:
         return cls(SCFBands(state), libxc)
 
     def _from_memory(self, bands):
+        if bands.functional not in ("lda", "pbe"):
+            raise ValueError("DFPT currently requires a semilocal ground state")
         self.nspin, self.nlcc, self.functional = bands.nspin, bands.nlcc, bands.functional
         self.k, self.weights, self.mesh = bands.k, bands.weights, bands.mesh
         self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species

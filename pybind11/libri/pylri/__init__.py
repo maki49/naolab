@@ -173,6 +173,14 @@ class PeriodicRIExchange(_ExchangeDerivatives):
         """
         return self._native.apply_periodic(density)
 
+    def set_derivatives(self, dCs, dVs, *, c_threshold=0., v_threshold=0.):
+        """Load Cartesian derivatives of the same periodic C,V geometry."""
+        self._set_derivatives(dCs, dVs, c_threshold, v_threshold, False)
+
+    def exchange_force(self, density):
+        """Return -d(Tr[P K(P)]/2)/dR at fixed real single-spin P, Ry/Bohr."""
+        return self._native.exchange_force(density, None, True)
+
 
 class RIExchange(_ExchangeDerivatives):
     """Real-Gamma, closed-shell singlet TDA exchange.

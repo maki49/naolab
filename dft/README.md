@@ -58,7 +58,7 @@ print(phonons["signed_frequency_THz"])
 
 ## 输入与范围
 
-- `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1`、`2` 或 `4`。支持 `dft_functional lda`（PZ81）和 `pbe`，缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和模守恒 UPF 2。支持含 `PP_NLCC` 的赝势。
+- `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1`、`2` 或 `4`。支持 `dft_functional lda`（PZ81）、`pbe`、`hf`、`pbe0` 和 `hse`（或 `hse06`），缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和模守恒 UPF 2。支持含 `PP_NLCC` 的赝势。
 - `KPT` 支持 Gamma 和 MP 网格（含偏移）或带正权重的 Direct 点列，`gamma_only 1` 直接取 $\Gamma$。自动网格用全部 $k$ 点。手工点列须给出实际采样点，**不能用仅含不可约点和星权重的点列替代完整采样**。目前不按 `symmetry` 做约化或恢复。
 - 电荷截断用 `ecutrho`（Ry），默认 $4\,\mathrm{ecutwfc}$。可显式给出 `nx ny nz`，省略时按倒空间截断选取 FFT 友好的尺寸。与 ABACUS 逐点比较时应指定相同的网格。
 - `nbands` 默认取 AO 数，旋量计算时取其两倍。默认 `smearing_method fixed`，标量每点前 $N_e/2$ 条带双占据，共线时每条自旋带满占据为 1。基组有空带时，收敛后检查间接带隙，即使只请求占据带也会多求一条用于检查。没有空带时无法验证带隙。这个检查只覆盖给定的 $k$ 点。
@@ -86,6 +86,22 @@ $$
 `internal_energy_Ry` 对应以上五项之和，依次为 `band_Ry`、`double_counting_Ry`、`hartree_Ry`、`xc_Ry` 和 `ewald_Ry`。`energy_Ry` 与 `free_energy_Ry` 均为内能加 `smearing_Ry`，对照 ABACUS 的 `E_KohnSham`。FD 下该修正为 $-TS$，另有 `entropy_kB`。固定占据的修正为零，`fermi_Ry` 取最高占据本征值。只比较收敛后的能量。标量 `coefficients` 的轴为 `(k, AO, band)`，`eigenvalues_Ry` 和 `occupations` 的轴为 `(k, band)`。占据数未乘 `weights`。`density` 是最后一次输出密度，单位为电子数/Bohr³，格矢按行、原子位置用笛卡尔坐标，长度以 Bohr 计。
 
 共线时 `coefficients`、`eigenvalues_Ry` 和 `occupations` 在最前面增加自旋轴，上、下依次为 0、1。`spin_density` 形状为 `(2,nx,ny,nz)`，`density` 仍为总价密度。`magnetization` 和 `absolute_magnetization` 分别为磁化密度及其绝对值的积分，单位为每胞 $\mu_B$。总能中的能带和 XC 势扣除按自旋求和。`fermi_Ry` 在固定非零磁矩下是两个值，其余情况为标量。
+
+## HF 和杂化泛函
+
+安装本分支的 [pylri](../pybind11/README.md)，在 `INPUT` 里设置 `dft_functional hf`、`pbe0` 或 `hse`。默认用 LibRI。装有 [LibGDLA](../pybind11/LIBGDLA.md) 时可设 `run_scf(..., exx_backend="gdla")` 或 `--exx-backend gdla`。`device="cuda"` 控制 Gint，pylri 也编入 CUDA 时同时启用 GPU 交换。
+
+[RI 积分](../ao/ri.py)在首次对角化前拟合一次，按第一原子分给各 MPI 进程。HF 使用全交换，PBE0 的 `exx_fock_alpha` 和 HSE 的 `exx_erfc_alpha` 默认均为 0.25，`exx_erfc_omega` 默认 0.11 Bohr$^{-1}$。全程使用同一自洽循环，混合格点密度和交换矩阵。`scf_thr` 同时约束归一化电荷残差和最大交换矩阵元变化（Ry）。目前不采用外循环或增量交换。局域部分不包含已计入精确交换的部分，HF 的局域 XC 为零。
+
+[交换矩阵](src/exchange.py)需要完整的均匀 Gamma 或半步偏移直积网格。半步偏移轴的密度矩阵反周期，实空间周期取两倍。Spencer 截断半径仍由实际 $k$ 点数决定。输入单自旋密度，闭壳层先除以二。用 $K[P]$ 表示含负号及混合比例的交换算符，所有迹包含 $k$ 权重和自旋求和。在前述内能中另加
+
+$$
+-\mathrm{Tr}(P_{\rm out}K_{\rm in})+\tfrac12\mathrm{Tr}(P_{\rm out}K[P_{\rm out}]).
+$$
+
+前一项计入 `double_counting_Ry`，后一项为 `exx_Ry`。`xc_Ry` 只含局域部分，`project_vxc=True` 的投影包含交换算符。旋量的四个 Pauli 分量分别收缩，复数实空间密度拆成实部和虚部。解析力还包含固定密度矩阵下 $C,V$ 的显式导数。HF 和 HSE 的闭壳层 Gamma 中心网格可以传给现有 LR 路径。DFPT 仍只支持 LDA 和 PBE。
+
+`.venv/bin/python -m dft.test.verify_scf --abacus /path/to/abacus --hybrid --forces --work build/dft-hybrid` 增加三种泛函的拉伸 H₂ 回归。三点 HF、HSE 和单点 PBE0 的总能最大误差分别为 $2.76\times10^{-8}$、$2.76\times10^{-8}$ 和 $3.65\times10^{-7}$ Ry。另有 [HSE 力的自由能差分](test/test_exchange.py)。
 
 ## 旋量和自旋轨道耦合
 

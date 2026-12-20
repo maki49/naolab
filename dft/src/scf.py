@@ -16,6 +16,7 @@ from lr.parallel import configure_device, get_comm, map_tasks, root_call
 from xc.fields import LocalXC, SpinorXC
 from xc.core import CoreCharge
 from .density import Density, normalize, total_charge
+from .exchange import Fock, expectation
 from .forces import ground_forces
 from .inputs import System
 from .occupations import check_gap, fill_bands
@@ -36,18 +37,25 @@ class _Pulay:
         self.beta = beta
         self.history = deque(maxlen=6)
 
-    def step(self, rho, drho):
-        self.history.append((rho+self.beta*drho, drho.ravel()))
+    def step(self, rho, drho, fock, dfock):
+        self.history.append((rho+self.beta*drho, drho.ravel(), fock+self.beta*dfock, dfock))
         if len(self.history) == 1:
-            return self.history[-1][0]
+            return self.history[-1][0], self.history[-1][2]
         # Minimize ||sum c_i drho_i||^2 subject to sum c_i = 1. Scale the
         # Gram matrix before regularization so small residuals retain weight.
-        residuals = np.stack([r for _, r in self.history])
+        residuals = np.stack([entry[1] for entry in self.history])
         gram = self.domain.sum(residuals @ residuals.T)
+        if np.ndim(dfock):
+            # K(k) is replicated, so include this residual only once.
+            dk = np.stack([entry[3].ravel() for entry in self.history])
+            gram += (dk @ dk.conj().T).real/dfock.shape[1]
         norms = np.sqrt(np.diag(gram))
+        if np.any(norms == 0.):
+            return self.history[-1][0], self.history[-1][2]
         gram /= norms[:, None]*norms
         coeff = np.linalg.solve(gram+1e-10*np.eye(len(gram)), 1./norms)/norms
-        return sum(w*step for w, (step, _) in zip(coeff/coeff.sum(), self.history))
+        weights = coeff/coeff.sum()
+        return tuple(sum(w*entry[i] for w, entry in zip(weights, self.history)) for i in (0, 2))
 
 
 class _Orbitals:
@@ -111,8 +119,9 @@ class _Orbitals:
         return tuple(map(np.asarray, zip(*pairs)))
 
 
-def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None):
-    """Run a neutral LDA/PBE SCF from INPUT, STRU, KPT and basis files.
+def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
+            exx_backend="libri"):
+    """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
     All ranks receive the final arrays, including normalized density in e/Bohr^3,
@@ -124,6 +133,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     in vxc_Ry, with the same shape and units as eigenvalues_Ry.
     forces overrides INPUT cal_force. A converged calculation then returns
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
+    exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError("Choose device='cpu' or 'cuda' for Gint")
@@ -141,6 +151,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
     orbitals = _Orbitals(g, domain, comm, device)
+    exchange = Fock(orbitals, exx_backend, device) if g.alpha else None
+    fock = dfock = 0.
     dv = orbitals.grid.grid_weight
     ionic = LocalIonicPotential(g.lattice, g.sites, g.species, g.mesh, g.upf, g.cutoff,
                                 pseudo_rcut=g.rcut, fft=domain)
@@ -156,13 +168,14 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         total = total_charge(rho)
         vh = fft.field(fft.kernel*fft.spectrum(total)).real
         if g.spinor:
-            xc = SpinorXC(rho, core, fft, g.functional, libxc, axis=g.spin_axis)
+            xc = SpinorXC(rho, core, fft, g.functional, libxc, axis=g.spin_axis, alpha=g.alpha, omega=g.omega)
             potential = xc.v.copy()
             potential[0] += ionic.field + vh
         else:
-            xc = LocalXC(rho+core/g.nspin, fft, g.functional, libxc)
+            xc = LocalXC(rho+core/g.nspin, fft, g.functional, libxc, alpha=g.alpha, omega=g.omega)
             potential = xc.v + (ionic.field + vh)
-        solutions = (orbitals.solve(v) for v in orbitals.matrices(potential))
+        solutions = (orbitals.solve(v if not np.ndim(fock) else v+fock[s])
+                     for s, v in enumerate(orbitals.matrices(potential)))
         eig, coeff = map(np.stack, zip(*solutions))
         occ, fermi, demet = fill_bands(g, eig)
         density = Density(orbitals, coeff, occ[..., :orbitals.nbands])
@@ -174,16 +187,25 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         # eigenvalues, then add the corresponding energy functionals.
         eh, exc, deband = dv*domain.sum(np.array([.5*np.sum(total*vh), np.sum((total+core)*xc.eps),
                                                 -np.sum(total_charge(out)*vh)-np.sum(out*xc.v)]))
-        internal = band + deband + eh + exc + eion
+        exx = 0.
+        if exchange:
+            updated = exchange.matrix(density.kdm)
+            exx = .5*expectation(updated, density.kdm, g.weights)
+            if np.ndim(fock):
+                deband -= expectation(fock, density.kdm, g.weights)
+            dfock = updated-fock
+            residual = max(residual, np.max(abs(dfock)))
+        internal = band + deband + eh + exc + eion + exx
         energy = internal + demet
         energies.append(energy)
         residuals.append(residual)
         if verbose and not comm.rank:
-            print(f"SCF {iteration:4d}  E {energy:18.11f} Ry   |drho|/N {residual:.3e}", flush=True)
+            print(f"SCF {iteration:4d}  E {energy:18.11f} Ry   residual {residual:.3e}", flush=True)
         if residual < g.tol or iteration == g.maxiter:
             break
         del density  # Release AO and grid matrices before the next solve.
-        rho = normalize(mixer.step(rho, delta), g.ne, dv, domain, spinor=g.spinor)
+        mixed, fock = mixer.step(rho, delta, fock, dfock)
+        rho = normalize(mixed, g.ne, dv, domain, spinor=g.spinor)
 
     converged = bool(residual < g.tol)
     if converged:
@@ -193,11 +215,14 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if converged and g.cal_force:
         force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
+        if exchange:
+            force += exchange.force(density.kdm)
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=1)
     if project_vxc:
-        vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), v, c, optimize=True).real
-                        for c, v in zip(coeff, orbitals.matrices(xc.v))])
+        vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), v+fock[s] if np.ndim(fock) else v,
+                                 c, optimize=True).real
+                        for s, (c, v) in enumerate(zip(coeff, orbitals.matrices(xc.v)))])
     if g.nspin != 2:
         eig, coeff, occ = eig[0], coeff[0], occ[0]
     if g.spinor:
@@ -205,7 +230,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     result = dict(energy_Ry=energy, free_energy_Ry=energy, internal_energy_Ry=internal,
                 smearing_Ry=demet, fermi_Ry=fermi, smearing_method=g.smearing, smearing_sigma_Ry=g.width,
                 nlcc=g.nlcc, band_Ry=band, double_counting_Ry=deband,
-                hartree_Ry=eh, xc_Ry=exc, ewald_Ry=eion, eigenvalues_Ry=eig,
+                hartree_Ry=eh, xc_Ry=exc, exx_Ry=exx, exx_alpha=g.alpha, ewald_Ry=eion, eigenvalues_Ry=eig,
                 coefficients=coeff, occupations=occ, density=total_charge(out), nelec=g.ne,
                 nspin=g.nspin, nupdown=g.nupdown, species=np.array(g.species), symbols=np.array(g.symbols),
                 masses=g.masses, charges=g.charges, pseudo_rcut=g.rcut, ecutrho_Ry=g.cutoff,
@@ -216,6 +241,15 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                 residual=residual, residuals=np.asarray(residuals), energies_Ry=np.asarray(energies))
     if converged and g.cal_force:
         result["forces_Ry_per_bohr"] = force
+    if hasattr(g, "ri"):
+        result.update({key: g.ri[key] for key in ("lcao_ecut", "lcao_dr", "lcao_dk", "lcao_rmax")})
+        result.update(exx_fock_alpha=g.alpha if g.functional != "hse" else 0.,
+                      exx_erfc_alpha=g.alpha if g.functional == "hse" else 0., exx_erfc_omega=g.omega,
+                      exx_singularity_correction=g.ri["singularity_correction"],
+                      exx_pca_threshold=g.ri["pca_threshold"], exx_cs_inv_thr=g.ri["cs_inv_thr"],
+                      exx_ccp_rmesh_times=g.ri["rmesh_times"], exx_c_threshold=g.thresholds["c_threshold"],
+                      exx_v_threshold=g.thresholds["v_threshold"],
+                      auxiliary_files=np.array([str(p.resolve()) for p in g.ri["auxiliary_files"]], dtype=str))
     if g.nspin == 2:
         result.update(spin_density=out, magnetization=dv*(out[0]-out[1]).sum(),
                       absolute_magnetization=dv*np.abs(out[0]-out[1]).sum())

@@ -147,9 +147,31 @@ class System:
             if len(names) != 1:
                 raise ValueError("Choose dft_functional explicitly when the UPFs disagree")
             xc, = names
-        self.functional = "lda" if xc == "pz" else xc
-        if self.functional not in ("lda", "pbe"):
-            raise ValueError("Supported functionals are LDA (PZ) and PBE")
+        self.functional = {"pz": "lda", "hse06": "hse"}.get(xc, xc)
+        if self.functional not in ("lda", "pbe", "pbe0", "hf", "hse"):
+            raise ValueError("Supported functionals are LDA (PZ), PBE, HF, HSE and PBE0")
+        self.alpha, self.omega = 0., .11
+        if self.functional in ("hf", "pbe0", "hse"):
+            screened = self.functional == "hse"
+            self.alpha = float(inp.get("exx_erfc_alpha" if screened else "exx_fock_alpha",
+                                       1. if self.functional == "hf" else .25))
+            self.omega = float(inp.get("exx_erfc_omega", .11))
+            if not 0 <= self.alpha <= 1 or (self.functional == "hf" and self.alpha != 1):
+                raise ValueError("Require a fraction in [0,1] for hybrids and full exchange for HF")
+            if float(inp.get("exx_fock_alpha" if screened else "exx_erfc_alpha", 0)):
+                raise ValueError("Cannot combine full-range and screened exchange")
+            self.ri = dict(kernel="hse" if screened else "hf", omega=self.omega,
+                           singularity_correction=inp.get("exx_singularity_correction",
+                                                          "limits" if screened else "spencer").lower(),
+                           lcao_ecut=float(inp.get("lcao_ecut", inp.get("ecutwfc", 50))),
+                           lcao_dk=float(inp.get("lcao_dk", .01)), lcao_dr=float(inp.get("lcao_dr", .01)),
+                           lcao_rmax=float(inp.get("lcao_rmax", 30)),
+                           pca_threshold=float(inp.get("exx_pca_threshold", 1.e-4)),
+                           cs_inv_thr=float(inp.get("exx_cs_inv_thr", -1.)),
+                           rmesh_times=float(inp.get("exx_ccp_rmesh_times", 1.5 if screened else 5.)),
+                           auxiliary_files=[case/el["abfs_file"] for el in elements if "abfs_file" in el])
+            self.thresholds = dict(c_threshold=float(inp.get("exx_c_threshold", 1.e-4)),
+                                   v_threshold=float(inp.get("exx_v_threshold", .1)))
 
         if inp.get("gamma_only", "0").lower() in ("1", "true", "t", ".true."):
             self.k, self.weights = np.zeros((1, 3)), np.ones(1)
