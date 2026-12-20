@@ -1,0 +1,271 @@
+"""Dense, scalar G0W0 and static BSE on a full Gamma-centred mesh.
+
+All energies and Coulomb matrices here are in Hartree. A pair index is
+(hole k, occupied band, empty band), with the electron at k + Q.
+"""
+from dataclasses import dataclass
+from functools import cached_property
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from abacus_io.scf import SCFBands
+from bloch import k_partners
+from lr.periodic_exchange import bvk_mesh, spencer_integrals
+
+
+def _slices(counts):
+    offsets = np.cumsum([0, *counts])
+    return [slice(i, j) for i, j in zip(offsets[:-1], offsets[1:])]
+
+
+def _hermitian(matrix, name):
+    adjoint = matrix.swapaxes(-1, -2).conj()
+    if not np.allclose(matrix, adjoint, atol=1e-9, rtol=1e-9):
+        raise ValueError(f"{name} is not Hermitian")
+    return (matrix + adjoint)/2
+
+
+@dataclass(frozen=True)
+class Excitations:
+    q: np.ndarray
+    backend: str
+    energies: np.ndarray
+    x: np.ndarray
+    y: np.ndarray
+    residuals: np.ndarray
+
+
+class GWScreening:
+    """One KS starting point, its localized RI integrals and static screening.
+
+    Pass a converged dft.run_scf result and optionally the (Cs, Vs) block
+    dictionaries for the same BvK cell. The default uses pyabacus HF/Spencer.
+    """
+
+    def __init__(self, state, *, integrals=None, lcao_ecut=60., auxiliary_files=()):
+        g = self.g = SCFBands(state)
+        if g.nspin != 1 or not g.counts[0]:
+            raise ValueError("GW/BSE requires a closed-shell insulator")
+        self.mesh = bvk_mesh(g.k, g.weights)
+        self.nk, self.nb = g.e.shape
+        self.no = g.counts[0]
+        self.nv = self.nb - self.no
+        self.e = g.e/2
+        self.vxc = np.asarray(state["vxc_Ry"])/2 if "vxc_Ry" in state else None
+        self.partners = np.array([k_partners(g.k, g.weights, q) for q in g.k])
+        self.gamma = int(np.argmin(np.linalg.norm(g.k-np.rint(g.k), axis=1)))
+        # transfer[k,l] indexes q = k_l - k_k, independent of input ordering.
+        self.transfer = np.argsort(self.partners.T, axis=1)
+
+        nat = len(g.sites)
+        if integrals is None:
+            options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
+                           auxiliary_files=auxiliary_files)
+            integrals = spencer_integrals(g, self.mesh, range(nat), options)
+        self.cs, self.vs = integrals
+        try:
+            onsite = [self.cs[i, i, (0, 0, 0)] for i in range(nat)]
+        except KeyError as exc:
+            raise ValueError("Expected an on-site C block for every atom") from exc
+        ao = [block.shape[1] for block in onsite]
+        aux = [block.shape[0] for block in onsite]
+        if sum(ao) != g.c.shape[1]:
+            raise ValueError("RI and SCF orbital counts differ")
+        for (i, j, _), block in self.cs.items():
+            if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], ao[i], ao[j])
+                    or np.iscomplexobj(block) or not np.isfinite(block).all()):
+                raise ValueError("Expected real C blocks with axes (aux_i, ao_i, ao_j)")
+        self.ao, self.aux = _slices(ao), _slices(aux)
+        self.naux = sum(aux)
+        reciprocal = 2*np.pi*np.linalg.inv(g.lattice).T
+        self.data = dict(ao=ao, aux=aux, mesh=self.mesh, energies=self.e, nocc=self.no,
+                         lattice=g.lattice, reciprocal=reciprocal, kcart=g.k @ reciprocal,
+                         sites=g.sites, species=g.species, wfc=g.c.swapaxes(1, 2))
+        v = np.zeros((self.nk, self.naux, self.naux), complex)
+        for (i, j, r), block in self.vs.items():
+            if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], aux[j])
+                    or np.iscomplexobj(block) or not np.isfinite(block).all()):
+                raise ValueError("Inconsistent V block size")
+            v[:, self.aux[i], self.aux[j]] += self._phase(r)[:, None, None]*block
+        if not self.vs:
+            raise ValueError("Missing Coulomb blocks")
+        self.vq = _hermitian(v, "V(q)")
+
+    def _phase(self, r):
+        return np.exp(2j*np.pi*(self.g.k @ r))
+
+    def g0w0(self, nfreq=16, *, minimax_emax=-1.):
+        """Return the diagonal exchange, correlation self-energy and QP energies."""
+        from pylri import mbpt
+
+        if self.vxc is None or self.vxc.shape != self.e.shape or not np.isfinite(self.vxc).all():
+            raise ValueError("GW needs vxc_Ry from run_scf(..., project_vxc=True)")
+        result = mbpt.g0w0(self.data, self.cs, self.vq, self.vxc, nfreq, minimax_emax)
+        if not all(np.isfinite(a).all() for a in result.values()):
+            raise RuntimeError("LibRPA failed to find finite quasiparticle energies or self-energies")
+        return result
+
+    @cached_property
+    def products(self):
+        """B[k,l,m,n,P] expands psi(m,k)* psi(n,l) on the auxiliary basis."""
+        b = np.zeros((self.nk, self.nk, self.nb, self.nb, self.naux), complex)
+        # Transform the translated ket first, then add the second RI centre
+        # by swapping the two Bloch states and conjugating.
+        for (i, j, r), c in self.cs.items():
+            left = self.g.c[:, self.ao[i]].conj()
+            right = self._phase(r)[:, None, None]*self.g.c[:, self.ao[j]]
+            b[..., self.aux[i]] += np.einsum("kim,ljn,Pij->klmnP", left, right, c, optimize=True)
+        return b + b.transpose(1, 0, 3, 2, 4).conj()
+
+    @cached_property
+    def chi0(self):
+        """Static Adler–Wiser sum, with both transition directions and spin."""
+        chi = np.zeros_like(self.vq)
+        for q, partners in enumerate(self.partners):
+            for k, l in enumerate(partners):
+                f = self.g.occ[k, :, None] - self.g.occ[l, None, :]
+                de = self.e[k, :, None] - self.e[l, None, :]
+                keep = f != 0
+                b = self.products[k, l][keep]
+                chi[q] += (b.T*(f[keep]/de[keep])) @ b.conj()/self.nk
+        return _hermitian(chi, "chi0")
+
+    @cached_property
+    def wq(self):
+        """Static W with the same Spencer-cut interaction as the GW step."""
+        dielectric = np.eye(self.naux) - self.vq @ self.chi0
+        return _hermitian(np.linalg.solve(dielectric, self.vq), "W(q)")
+
+    def real_space(self, matrices):
+        """Return one interaction block per atom pair and BvK residue."""
+        blocks = {}
+        for r in np.ndindex(*self.mesh):
+            wr = np.einsum("q,qij->ij", self._phase(r).conj(), matrices)/self.nk
+            for i, a in enumerate(self.aux):
+                for j, b in enumerate(self.aux):
+                    blocks[i, j, r] = wr[a, b]
+        return blocks
+
+    @cached_property
+    def native_kernels(self):
+        """LibBSE uses vertical transitions only and writes a per-rank log."""
+        from pylri import mbpt
+
+        if not hasattr(mbpt, "bse_kernels"):
+            raise RuntimeError("Rebuild pylri with PYLRI_BSE=ON for the LibBSE kernels")
+        with TemporaryDirectory() as log:
+            return mbpt.bse_kernels(self.data, self.cs, self.vs, self.real_space(self.wq), log)
+
+    def _momentum(self, q):
+        q = np.asarray(q, float)
+        if q.shape != (3,) or not np.isfinite(q).all():
+            raise ValueError("Expected three finite fractional coordinates for Q")
+        return int(k_partners(self.g.k, self.g.weights, q)[self.gamma])
+
+    def dense_kernels(self, q):
+        """Resonant A(Q) and coupling B(Q,-Q) from Bloch pair products."""
+        iq = self._momentum(q)
+        plus = self.partners[iq]
+        minus = np.argsort(plus)
+        v, c = slice(None, self.no), slice(self.no, None)
+        b = self.products
+        rows = np.arange(self.nk)
+        p = b[rows, plus, v, c].reshape(-1, self.naux)
+        m = b[rows, minus, v, c].reshape(-1, self.naux)
+        x = p.conj() @ self.vq[iq]
+        xa, xb = x @ p.T, x @ m.conj().T
+        shape = (self.nk, self.no, self.nv)*2
+        da, db = np.empty(shape, complex), np.empty(shape, complex)
+        for k, a in enumerate(plus):
+            for l, d in enumerate(plus):
+                w = self.wq[self.transfer[k, l]]
+                da[k, :, :, l] = np.einsum("ijP,PQ,abQ->iajb", b[k, l, v, v].conj(),
+                                           w, b[a, d, c, c], optimize=True)
+                w = self.wq[self.transfer[l, a]]
+                db[k, :, :, l] = np.einsum("jaP,PQ,ibQ->iajb", b[l, a, v, c].conj(),
+                                           w, b[k, minus[l], v, c].conj(), optimize=True)
+        return tuple(a.reshape(xa.shape)/self.nk for a in (xa, da, xb, db))
+
+    def solve(self, qp, q=(0, 0, 0), *, spin="singlet", tda=False):
+        """Solve the static BSE for quasiparticle energies in Hartree."""
+        qp = np.asarray(qp, float)
+        if (qp.shape != self.e.shape or not np.isfinite(qp).all()
+                or qp[:, self.no:].min() <= qp[:, :self.no].max()):
+            raise ValueError("Expected finite, gapped quasiparticle bands in KS order")
+        if spin not in ("singlet", "triplet"):
+            raise ValueError("Choose singlet or triplet")
+        factor = 2 if spin == "singlet" else 0
+        iq = self._momentum(q)
+        q = self.g.k[iq].copy()
+        native = iq == self.gamma
+
+        def matrices(idx):
+            xa, da, xb, db = self.native_kernels if native else self.dense_kernels(self.g.k[idx])
+            gaps = qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]
+            a = np.diag(gaps.ravel()) + factor*xa - da
+            return _hermitian(a, "BSE A"), factor*xb - db
+
+        a, b = matrices(iq)
+        if tda:
+            energies, x = np.linalg.eigh(a)
+            y = np.zeros_like(x)
+            residuals = np.linalg.norm(a @ x - x*energies, axis=0)
+        else:
+            imq = self._momentum(-q)
+            am, bm = (a, b) if imq == iq else matrices(imq)
+            if not np.allclose(b, bm.T, atol=1e-9, rtol=1e-9):
+                raise ValueError("B(Q) != B(-Q).T")
+            energies, x, y, residuals = _full_bse(a, am, b)
+        return Excitations(q, "LibBSE" if native else "dense RI", energies, x, y, residuals)
+
+
+def _full_bse(a, am, b):
+    """Solve J M z = omega z for stable M via the Hermitian L^H J L."""
+    from scipy.linalg import solve_triangular
+
+    n = len(a)
+    metric = np.repeat([1., -1.], n)[:, None]
+    m = np.block([[a, b], [b.conj().T, am.conj()]])
+    try:
+        lower = np.linalg.cholesky(m)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("Full BSE requires a positive definite stability matrix") from exc
+    adjoint = lower.conj().T
+    eig, vec = np.linalg.eigh(adjoint @ (metric*lower))
+    energies = eig[n:]
+    z = solve_triangular(adjoint, vec[:, n:]*np.sqrt(energies))
+    residuals = np.linalg.norm(metric*(m @ z) - z*energies, axis=0)
+    return energies, z[:n], z[n:], residuals
+
+
+def main():
+    import argparse
+
+    from bloch import reduced_coordinate
+    from dft import run_scf
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case")
+    parser.add_argument("--libxc")
+    parser.add_argument("--lcao-ecut", type=float, default=60., help="RI tabulation cutoff in Ry")
+    parser.add_argument("--nfreq", type=int, default=16)
+    parser.add_argument("--minimax-emax", type=float, default=-1., help="upper fit bound in Hartree")
+    parser.add_argument("--spin", choices=("singlet", "triplet"), default="singlet")
+    parser.add_argument("--tda", action="store_true")
+    parser.add_argument("--q", type=reduced_coordinate, nargs=3, action="append", help="repeat for more Q")
+    args = parser.parse_args()
+    state = run_scf(args.case, libxc=args.libxc, project_vxc=True)
+    model = GWScreening(state, lcao_ecut=args.lcao_ecut)
+    gw = model.g0w0(args.nfreq, minimax_emax=args.minimax_emax)
+    ev = 27.211386245988
+    print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
+    for q in args.q or [(0, 0, 0)]:
+        result = model.solve(gw["qp"], q, spin=args.spin, tda=args.tda)
+        print(f"Q={result.q}  {result.backend}  {args.spin}  {'TDA' if args.tda else 'full BSE'}")
+        print("Excitations (eV)", result.energies*ev)
+        print(f"Maximum residual {max(result.residuals):.3g} Ha")
+
+
+if __name__ == "__main__":
+    main()

@@ -34,6 +34,13 @@ def _ground_integrals(g, kernel, repeat, rows):
         ri = RIIntegrator(g.lattice, g.species, g.orbital_files, **options)
         return ri.compute(g.sites, derivatives=False, partition=(g.comm.rank, g.comm.size))[:2]
 
+    return spencer_integrals(g, repeat, rows, options)
+
+
+def spencer_integrals(g, repeat, rows, options):
+    """Primitive-cell RI rows with Spencer truncation set by the BvK volume."""
+    from pyabacus.ModuleRI import RIIntegrator
+
     # The native Spencer radius depends on the BvK volume. Only fit rows
     # centred in cell zero. Restore the primitive image labels of the ket.
     cells = np.indices(repeat).reshape(3, -1).T

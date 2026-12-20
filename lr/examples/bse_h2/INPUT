@@ -1,0 +1,17 @@
+INPUT_PARAMETERS
+calculation scf
+basis_type lcao
+symmetry -1
+nspin 1
+nbands 2
+dft_functional lda
+smearing_method fixed
+ecutwfc 35
+nx 36
+ny 36
+nz 36
+scf_thr 1e-10
+scf_nmax 100
+mixing_beta 0.5
+pseudo_dir ../../../tests/PP_ORB
+orbital_dir ../../../tests/PP_ORB

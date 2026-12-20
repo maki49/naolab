@@ -1,0 +1,184 @@
+"""Small-cell integration checks. Run from the repo root with one MPI rank."""
+from importlib.util import find_spec
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from mpi4py import MPI
+import numpy as np
+
+if find_spec("pylri.mbpt") is not None:
+    from pylri import mbpt
+else:
+    mbpt = None
+
+CASE = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+
+
+def pole_self_energy(model, qp):
+    """Independent real-frequency RPA poles and W residues for this TR-symmetric cell."""
+    sigma = np.zeros_like(qp)
+    sign = np.where(np.arange(model.nb) < model.no, 1., -1.)
+    for q, partners in enumerate(model.partners):
+        de = model.e[partners, None, model.no:] - model.e[:, :model.no, None]
+        b = model.products[np.arange(model.nk), partners, :model.no, model.no:]
+        f = b.reshape(-1, model.naux).T*np.sqrt(4*de.ravel()/model.nk)
+        v = model.vq[q]
+        values, u = np.linalg.eigh(np.diag(de.ravel()**2) + f.conj().T @ v @ f)
+        omega = np.sqrt(values)
+        residues = v @ f @ u/np.sqrt(2*omega)
+        static = v - (residues*(2/omega)) @ residues.conj().T
+        np.testing.assert_allclose(model.wq[q], static, atol=1e-10, rtol=0.)
+        for k, l in enumerate(partners):
+            strength = abs(model.products[k, l].conj() @ residues)**2
+            denom = qp[k, :, None, None] - model.e[l, None, :, None] + sign[:, None]*omega
+            sigma[k] += (strength/denom).sum(axis=(1, 2))/model.nk
+    return sigma
+
+
+def folded_kernels(model):
+    """All vertical supercell transitions include each primitive momentum."""
+    g = model.g
+    nk, no = model.nk, model.no
+    nat = len(g.sites)
+    cells = np.array(list(np.ndindex(*model.mesh)))
+    phases = np.exp(2j*np.pi*(g.k @ cells.T))/np.sqrt(nk)
+    # Occupied and empty states are separately sorted by energy in the supercell.
+    order = np.argsort(model.e.ravel())
+    wfc = np.einsum('kt,kim->kmti', phases, g.c).reshape(nk*model.nb, -1)
+    data = dict(ao=model.data['ao']*nk, aux=model.data['aux']*nk, mesh=(1, 1, 1),
+                energies=model.e.reshape(-1)[order][None], nocc=nk*no,
+                lattice=model.mesh[:, None]*g.lattice,
+                reciprocal=model.data['reciprocal']/model.mesh[:, None],
+                kcart=np.zeros((1, 3)), species=g.species*nk,
+                sites=(g.sites + (cells @ g.lattice)[:, None, :]).reshape(-1, 3),
+                wfc=wfc[order][None])
+
+    def expand(blocks):
+        out = {}
+        for t, cell in enumerate(cells):
+            for (i, j, r), block in blocks.items():
+                u = np.ravel_multi_index((cell+r) % model.mesh, model.mesh)
+                key = (t*nat+i, u*nat+j, (0, 0, 0))
+                out[key] = out.get(key, 0) + block
+        return out
+
+    with TemporaryDirectory() as log:
+        kernels = mbpt.bse_kernels(data, expand(model.cs), expand(model.vs),
+                                    expand(model.real_space(model.wq)), log)
+
+    # Reorder (valence, conduction) to (hole k, occupied, empty at k+Q).
+    indices = np.argsort(order).reshape(model.e.shape)
+    sectors = []
+    for row in model.partners:
+        i = indices[:, :no, None]
+        a = indices[row, None, no:] - nk*no
+        sectors.append((i*(nk*model.nv) + a).ravel())
+    return kernels, sectors, order
+
+
+@unittest.skipUnless(mbpt is not None and MPI.COMM_WORLD.size == 1, "needs single-rank LibRPA")
+class TestGW(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from dft import run_scf
+        from lr.bse import GWScreening
+
+        cls.state = run_scf(CASE, libxc=os.getenv("LIBXC"), project_vxc=True)
+        cls.model = GWScreening(cls.state)
+        cls.gw = cls.model.g0w0()
+
+    def test_vxc_and_exchange(self):
+        from lr.periodic_orbitals import PeriodicOrbitals
+        from xc.fields import LocalXC
+
+        state, model = self.state, self.model
+        # Project directly on the sampled Bloch functions. The stored SCF
+        # density is renormalized after quadrature, unlike each orbital.
+        g = PeriodicOrbitals.from_scf(state)
+        v = LocalXC(state["density"][None], None, "lda", os.getenv("LIBXC")).v.ravel()
+        diag = g.dv*np.einsum("kpj,p->kj", abs(g.psi)**2, v)
+        np.testing.assert_allclose(diag, state["vxc_Ry"], atol=1e-9, rtol=0.)
+        b = model.products[:, :, :, :model.no]
+        x = -np.einsum("klijP,klPQ,klijQ->ki", b.conj(), model.vq[model.transfer], b)/model.nk
+        np.testing.assert_allclose(self.gw["exx"], x, atol=1e-11, rtol=0.)
+
+    def test_gw_and_screening(self):
+        gw = self.gw
+        reference = pole_self_energy(self.model, gw["qp"])
+        np.testing.assert_allclose(gw["sigc_re"], reference, rtol=0., atol=2e-5)
+        eqp = self.model.e - self.model.vxc + gw["exx"] + gw["sigc_re"]
+        np.testing.assert_allclose(gw["qp"], eqp, atol=2e-9, rtol=0.)
+
+    def test_invalid_inputs(self):
+        m = self.model
+        with self.assertRaisesRegex(ValueError, "k mesh"):
+            m.solve(self.gw["qp"], [.25, 0., 0.])
+        with self.assertRaisesRegex(ValueError, "minimax"):
+            m.g0w0(7)
+        with self.assertRaisesRegex(ValueError, "wfc"):
+            mbpt.g0w0(dict(m.data, wfc=m.g.c[:, :, :1]), m.cs, m.vq, m.vxc)
+
+    def test_single_transition(self):
+        from dft import run_scf
+        from lr.bse import GWScreening
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            inputs = (CASE/"INPUT").read_text().replace("../../../tests", str(CASE.parents[2]/"tests"))
+            (case/"INPUT").write_text(inputs)
+            (case/"STRU").write_text((CASE/"STRU").read_text())
+            (case/"KPT").write_text("K_POINTS\n0\nGamma\n1 1 1 0 0 0\n")
+            m = GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
+            gw = m.g0w0()
+            np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6)
+
+    @unittest.skipUnless(hasattr(mbpt, "bse_kernels"), "needs LibBSE")
+    def test_momentum_sectors(self):
+        model = self.model
+        kernels, sectors, _ = folded_kernels(model)
+        for iq, q in enumerate(model.g.k):
+            dense = model.dense_kernels(q)
+            minus = model._momentum(-q)
+            for i, (supercell, actual) in enumerate(zip(kernels, dense)):
+                # A conserves Q. B couples the +Q and -Q subspaces.
+                target = iq if i < 2 else minus
+                for j, columns in enumerate(sectors):
+                    block = supercell[np.ix_(sectors[iq], columns)]
+                    np.testing.assert_allclose(block, actual if j == target else 0., atol=1e-11, rtol=0.)
+                if iq == model.gamma:
+                    np.testing.assert_allclose(model.native_kernels[i], actual, atol=1e-11, rtol=0.)
+
+    @unittest.skipUnless(hasattr(mbpt, "bse_kernels"), "needs LibBSE")
+    def test_full_bse_and_tda(self):
+        model, qp = self.model, self.gw["qp"]
+        (xa, da, xb, db), _, order = folded_kernels(model)
+        levels = qp.ravel()[order]
+        no = model.nk*model.no
+        gaps = (levels[None, no:] - levels[:no, None]).ravel()
+        for spin, factor in (("singlet", 2), ("triplet", 0)):
+            a = np.diag(gaps) + factor*xa - da
+            b = factor*xb - db
+            full = np.block([[a, b], [-b.conj(), -a.conj()]])
+            for tda in (False, True):
+                zero, plus, minus = [model.solve(qp, q, spin=spin, tda=tda) for q in model.g.k]
+                self.assertEqual(zero.backend, "LibBSE")
+                self.assertEqual(plus.backend, "dense RI")
+                # The real-frequency continuation is done independently at k and -k.
+                qp_error = abs(qp[1]-qp[2]).max()
+                self.assertLess(qp_error, 2e-5)
+                np.testing.assert_allclose(plus.energies, minus.energies,
+                                           atol=2*qp_error+1e-11, rtol=0.)
+                spectrum = np.concatenate([r.energies for r in (zero, plus, minus)])
+                ref = np.linalg.eigvals(a if tda else full)
+                self.assertLess(abs(ref.imag).max(), 1e-11)
+                np.testing.assert_allclose(np.sort(spectrum), np.sort(ref.real)[-len(gaps):],
+                                           rtol=0., atol=1e-11)
+                for result in (zero, plus, minus):
+                    self.assertGreater(result.energies.min(), 0.)
+                    self.assertLess(result.residuals.max(), 1e-11)
+                    x, y = result.x, result.y
+                    self.assertEqual(bool(np.any(y)), not tda)
+                    np.testing.assert_allclose(x.conj().T @ x - y.conj().T @ y,
+                                               np.eye(len(x)), atol=1e-11, rtol=0.)

@@ -121,7 +121,7 @@ class _Orbitals:
         return _normalize(rho, ne, self.grid.grid_weight, self.domain)
 
 
-def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
+def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False):
     """Run a neutral scalar or collinear LDA/PBE SCF from INPUT, STRU, KPT and basis files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -129,6 +129,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
     eigenvalues in Ry and coefficients indexed by k, AO and band. Collinear
     band arrays have an additional leading spin axis. Inspect the
     returned converged flag before using the last iterate.
+    Set project_vxc=True to include the KS diagonal of the final XC potential
+    in vxc_Ry, with the same shape and units as eigenvalues_Ry.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError("Choose device='cpu' or 'cuda' for Gint")
@@ -188,6 +190,9 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=1)
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
+    if project_vxc:
+        vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), orbitals.project(v), c,
+                                 optimize=True).real for c, v in zip(coeff, xc.v)])
     if g.nspin == 1:
         eig, coeff, occ = eig[0], coeff[0], occ[0]
     result = dict(energy_Ry=energy, free_energy_Ry=energy, internal_energy_Ry=internal,
@@ -207,4 +212,6 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False):
                       absolute_magnetization=dv*np.abs(out[0]-out[1]).sum())
     if g.smearing == "fd":
         result["entropy_kB"] = -demet/g.width
+    if project_vxc:
+        result["vxc_Ry"] = vxc[0] if g.nspin == 1 else vxc
     return result
