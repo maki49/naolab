@@ -14,7 +14,7 @@
 git clone https://github.com/AESM-Group/LibRPA.git "$HOME/LibRPA"
 git clone -b feat/finite-q https://github.com/maki49/LibBSE.git "$HOME/LibBSE"
 git -C "$HOME/LibRPA" checkout 217c3053488a6ade0e51ccc3d97e9e6df042b1ce
-git -C "$HOME/LibBSE" checkout c220dbae96be3f66d7563022dbf308d13f1bb8cc
+git -C "$HOME/LibBSE" checkout 9066facec9440c92869ab01af8de9da782e27e47
 
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6 \
   .venv/bin/python -m pip install -Ccmake.define.PYLRI_BSE=ON \
@@ -45,9 +45,9 @@ state = run_scf("lr/examples/bse_h2", project_vxc=True)
 model = GWScreening(state, lcao_ecut=60., nfreq=16)
 gw = model.g0w0()
 wq = model.wq  # 完整的 W(q,0)，首次使用时计算并缓存
-for q in ([0, 0, 0], [1/3, 0, 0]):
-    states = model.solve(gw["qp"], q, spin="singlet", tda=False)
-    print(states.backend, states.energies, states.residuals)
+momenta = [[0, 0, 0], [1/3, 0, 0], [-1/3, 0, 0]]
+for states in model.solve_many(gw["qp"], momenta, spin="singlet", tda=False):
+    print(states.q, states.backend, states.energies, states.residuals)
 ```
 
 `project_vxc=True` 用最后一轮 SCF 的 XC 势求出含空带的 `vxc_Ry`。工作流将其和 KS 能量由 Ry 转为 Ha。`gw` 的 `exx`、`sigc_re`、`sigc_im`、`qp` 均按 `(k, band)` 排列。`states.x` 和 `states.y` 的每一列对应一个激发态，行按 `(k, v, c)` 依次展开，$c$ 变化最快。完整 BSE 中 $X$ 对应 $Q$，$Y$ 对应 $-Q$，归一化为 $X^\dagger X-Y^\dagger Y=I$。
@@ -74,6 +74,14 @@ $$
 ## BSE 核与求解
 
 `pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。单重态取 $A_Q=\Delta E_Q^{\rm QP}+2X_A-D_A$，$B_Q=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
+
+### 跨 $Q$ 复用
+
+`model.solve_many(qp, momenta, spin="singlet", tda=False)` 按输入顺序返回结果，等价动量共享同一份结果。完整 BSE 同时请求 $Q$ 和 $-Q$ 时只对角化一次。$Q$ 扇区中能量为 $-\omega$ 的本征矢 $(X,Y)$ 对应于 $-Q$ 扇区中能量为 $\omega$ 的 $(Y^*,X^*)$。此关系只需要 $B_Q=B_{-Q}^T$ 和两个 $A$ 矩阵的厄米性，允许两侧正能谱不同。TDA 逐个求解不同的 $Q$。
+
+- 新版绑定提供 `plan = model.dataset.prepare_bse(model.vs, model.real_space(model.wq))` 和 `plan.kernels(q, components=(True, True, True, True))`。四个开关按 $(X_A,D_A,X_B,D_B)$ 排列，跳过的项返回 `None`。只需一个直接项时可用 `(False, True, False, False)`。
+- `solve` 和 `solve_many` 在首次使用同一份屏蔽时把 $W(q)$ 变换到 $W(R)$，建立原生对象并完成一次 AO 到 MO 变换。扫描只缓存最近一对 $\pm Q$ 的只读核，按需补算缺少的项。TDA 跳过 $B$，三重态跳过交换项。传入新的准粒子能量只改变对角项。返回的多组激发态仍需各自的存储空间。
+- 换用另一份 `model.wq` 或另一个粗网格块字典会重建原生对象。原地修改屏蔽数据后需调用 `model.clear_bse_cache()`。该方法也可以用来释放原生变换结果和缓存的核。旧版 LibBSE 缺少 `prepare_bse` 时仍走单次核接口。
 
 ## 从粗网格插值静态屏蔽
 

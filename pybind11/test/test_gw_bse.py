@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 from mpi4py import MPI
 import numpy as np
@@ -196,6 +197,60 @@ class TestGW(unittest.TestCase):
                 for j, columns in enumerate(sectors):
                     block = supercell[np.ix_(sectors[iq], columns)]
                     np.testing.assert_allclose(block, actual if j == target else 0., atol=1e-11, rtol=0.)
+
+    @unittest.skipUnless(hasattr(mbpt, "BSE"), "needs reusable LibBSE")
+    def test_prepared_bse(self):
+        m = self.model
+        # Only the native scan owns the temporary Dataset after this line.
+        scan = mbpt.Dataset(m.data, m.cs, m.vq).prepare_bse(m.vs, m.real_space(m.wq))
+        with self.assertRaisesRegex(ValueError, "commensurate"):
+            scan.kernels([.25, 0, 0])
+        for q in m.g.k[::-1]:
+            kernels = scan.kernels(q, components=(False, True, False, False))
+            self.assertEqual([v is not None for v in kernels], [False, True, False, False])
+            np.testing.assert_allclose(kernels[1], m.dense_kernels(q)[1], atol=1e-11, rtol=0.)
+            np.testing.assert_allclose(scan.kernels(q), m.dense_kernels(q), atol=1e-11, rtol=0.)
+
+    @unittest.skipUnless(hasattr(mbpt, "BSE"), "needs reusable LibBSE")
+    def test_scan_and_partial_kernels(self):
+        from lr.bse import GWScreening
+
+        m = GWScreening(self.state, integrals=(self.model.cs, self.model.vs))
+        m.real_space = Mock(wraps=m.real_space)
+        ds = m.dataset
+        m.dataset = Mock(wraps=ds)
+        m.dataset.prepare_bse.side_effect = lambda *a, **kw: Mock(wraps=ds.prepare_bse(*a, **kw))
+        zero, plus, minus = m.g.k
+        qp = self.gw["qp"].copy()
+        qp[1, -1] += .07  # The two signs must come from distinct eigenpairs.
+        m.solve(qp, plus, spin="triplet", tda=True)
+        calls = m._bse.native.kernels
+        self.assertEqual(calls.call_args.kwargs["components"], (False, True, False, False))
+        m.solve(qp, plus, tda=True)
+        self.assertEqual(calls.call_args.kwargs["components"], (True, False, False, False))
+        m.solve(qp, plus)
+        self.assertEqual(calls.call_args_list[2].kwargs["components"], (False, False, True, True))
+        self.assertEqual(calls.call_count, 4)
+        m.solve(qp, minus)
+        self.assertEqual(calls.call_count, 4)
+
+        with patch.object(np.linalg, "eigh", wraps=np.linalg.eigh) as eigh:
+            states = m.solve_many(qp, [minus, zero, plus, minus + [1, 0, 0]])
+            self.assertEqual(eigh.call_count, 2)
+        self.assertIs(states[0], states[-1])
+        self.assertGreater(abs(states[0].energies - states[2].energies).max(), .001)
+        for state in states:
+            ref = m.solve(qp, state.q)
+            np.testing.assert_allclose(state.energies, ref.energies, atol=1e-11, rtol=0.)
+            overlap = ref.x.conj().T @ state.x - ref.y.conj().T @ state.y
+            np.testing.assert_allclose(abs(overlap), np.eye(len(state.x)), atol=1e-10, rtol=0.)
+        self.assertEqual(m.real_space.call_count, 1)
+        self.assertEqual(m.dataset.prepare_bse.call_count, 1)
+        self.assertLessEqual(len(m._bse.sectors), 2)
+        self.assertFalse(m.libbse_kernels(plus)[0].flags.writeable)
+        m.clear_bse_cache()
+        m.solve(qp, plus)
+        self.assertEqual(m.dataset.prepare_bse.call_count, 2)
 
     @unittest.skipUnless(getattr(mbpt, "finite_q", False), "needs finite-Q LibBSE")
     def test_coarse_screening(self):

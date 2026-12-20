@@ -46,6 +46,27 @@ class Excitations:
     residuals: np.ndarray
 
 
+class _BSECache:
+    """Keep one screening source and at most the current pair of Q sectors."""
+
+    def __init__(self, mesh, source, native):
+        self.mesh, self.source, self.native = mesh, source, native
+        self.sectors = {}
+
+    def kernels(self, iq, imq, q, components):
+        if iq not in self.sectors and imq not in self.sectors:
+            self.sectors.clear()
+        values = self.sectors.setdefault(iq, [None]*4)
+        missing = tuple(need and value is None for need, value in zip(components, values))
+        if any(missing):
+            blocks = self.native.kernels(q, components=missing)
+            for i, block in enumerate(blocks):
+                if block is not None:
+                    block.flags.writeable = False
+                    values[i] = block
+        return tuple(values)
+
+
 class GWScreening:
     """One KS starting point, its localized RI integrals and static screening.
 
@@ -55,6 +76,7 @@ class GWScreening:
 
     def __init__(self, state, *, integrals=None, lcao_ecut=60., auxiliary_files=(),
                  nfreq=16, minimax_emax=-1.):
+        self._bse = None
         self.nfreq = nfreq
         self.minimax_emax = minimax_emax
         g = self.g = SCFBands(state)
@@ -185,18 +207,33 @@ class GWScreening:
                     blocks[i, j, r] = wr[a, b]
         return blocks
 
-    @cached_property
+    def clear_bse_cache(self):
+        """Drop the prepared interactions and kernels, e.g. after editing W in place."""
+        self._bse = None
+
+    @property
     def native_kernels(self):
         """Cached vertical LibBSE kernels."""
         return self.libbse_kernels((0, 0, 0))
 
     def libbse_kernels(self, q, *, screened=None):
         """Native kernels at fractional Q. Optionally interpolate (mesh, W(R)) in Ha."""
+        iq = self._momentum(q)
+        return self._libbse_kernels(iq, screened, (True, True, True, True))
+
+    def _libbse_kernels(self, iq, screened, components):
         from pylri import mbpt
 
         if not hasattr(mbpt, "bse_kernels"):
             raise RuntimeError("Rebuild pylri with PYLRI_BSE=ON for the LibBSE kernels")
-        iq = self._momentum(q)
+        if hasattr(self.dataset, "prepare_bse"):
+            mesh, source = (None, self.wq) if screened is None else (tuple(screened[0]), screened[1])
+            cache = self._bse
+            if cache is None or cache.mesh != mesh or cache.source is not source:
+                blocks = self.real_space(source) if screened is None else source
+                native = self.dataset.prepare_bse(self.vs, blocks, w_mesh=mesh)
+                self._bse = cache = _BSECache(mesh, source, native)
+            return cache.kernels(iq, self.transfer[iq, self.gamma], self.g.k[iq], components)
         if getattr(mbpt, "finite_q", False):
             mesh, blocks = (None, self.real_space(self.wq)) if screened is None else screened
             if self.dataset is not None:
@@ -245,6 +282,10 @@ class GWScreening:
 
     def solve(self, qp, q=(0, 0, 0), *, spin="singlet", tda=False, screened=None):
         """Solve the static BSE in Hartree, optionally with coarse (mesh, W(R)) blocks."""
+        return self.solve_many(qp, [q], spin=spin, tda=tda, screened=screened)[0]
+
+    def solve_many(self, qp, momenta, *, spin="singlet", tda=False, screened=None):
+        """Solve distinct Q sectors once and return results in input order."""
         qp = np.asarray(qp, float)
         if (qp.shape != self.e.shape or not np.isfinite(qp).all()
                 or qp[:, self.no:].min() <= qp[:, :self.no].max()):
@@ -252,36 +293,50 @@ class GWScreening:
         if spin not in ("singlet", "triplet"):
             raise ValueError("Choose singlet or triplet")
         factor = 2 if spin == "singlet" else 0
-        iq = self._momentum(q)
-        q = self.g.k[iq].copy()
-        native = iq == self.gamma or screened is not None or getattr(_optional_mbpt(), "finite_q", False)
+        requested = [self._momentum(q) for q in momenta]
+        pending = set(requested)
+        results = {}
+        components = (bool(factor), True, bool(factor) and not tda, not tda)
+        finite = getattr(_optional_mbpt(), "finite_q", False)
 
-        def matrices(idx):
-            if idx == self.gamma and screened is None:
-                xa, da, xb, db = self.native_kernels
-            elif native:
-                xa, da, xb, db = self.libbse_kernels(self.g.k[idx], screened=screened)
+        def matrices(idx, native):
+            if native:
+                xa, da, xb, db = self._libbse_kernels(idx, screened, components)
             else:
                 xa, da, xb, db = self.dense_kernels(self.g.k[idx])
             gaps = qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]
-            a = np.diag(gaps.ravel()) + factor*xa - da
-            return _hermitian(a, "BSE A"), factor*xb - db
+            a = np.diag(gaps.ravel()) - da
+            if factor:
+                a += factor*xa
+            b = None if tda else (factor*xb - db if factor else -db)
+            return _hermitian(a, "BSE A"), b
 
-        a, b = matrices(iq)
-        if tda:
-            energies, x = np.linalg.eigh(a)
-            y = np.zeros_like(x)
-            residuals = np.linalg.norm(a @ x - x*energies, axis=0)
-        else:
-            imq = self._momentum(-q)
-            am, bm = (a, b) if imq == iq else matrices(imq)
-            if not np.allclose(b, bm.T, atol=1e-9, rtol=1e-9):
-                raise ValueError("B(Q) != B(-Q).T")
-            energies, x, y, residuals = _full_bse(a, am, b)
-        return Excitations(q, "LibBSE" if native else "dense RI", energies, x, y, residuals)
+        for iq in requested:
+            if iq not in pending:
+                continue
+            native = iq == self.gamma or screened is not None or finite
+            a, b = matrices(iq, native)
+            indices = [iq]
+            if tda:
+                energies, x = np.linalg.eigh(a)
+                residuals = np.linalg.norm(a @ x - x*energies, axis=0)
+                states = [(energies, x, np.zeros_like(x), residuals)]
+            else:
+                imq = self.transfer[iq, self.gamma]
+                am, bm = (a, b) if imq == iq else matrices(imq, native)
+                if not np.allclose(b, bm.T, atol=1e-9, rtol=1e-9):
+                    raise ValueError("B(Q) != B(-Q).T")
+                if imq != iq and imq in pending:
+                    indices.append(imq)
+                states = _full_bse(a, am, b, both=len(indices) == 2)
+            for idx, state in zip(indices, states, strict=True):
+                backend = "LibBSE" if native else "dense RI"
+                results[idx] = Excitations(self.g.k[idx].copy(), backend, *state)
+                pending.remove(idx)
+        return [results[iq] for iq in requested]
 
 
-def _full_bse(a, am, b):
+def _full_bse(a, am, b, *, both):
     """Solve J M z = omega z for stable M via the Hermitian L^H J L."""
     from scipy.linalg import solve_triangular
 
@@ -294,10 +349,18 @@ def _full_bse(a, am, b):
         raise ValueError("Full BSE requires a positive definite stability matrix") from exc
     adjoint = lower.conj().T
     eig, vec = np.linalg.eigh(adjoint @ (metric*lower))
-    energies = eig[n:]
-    z = solve_triangular(adjoint, vec[:, n:]*np.sqrt(energies))
-    residuals = np.linalg.norm(metric*(m @ z) - z*energies, axis=0)
-    return energies, z[:n], z[n:], residuals
+    if not both:
+        eig, vec = eig[n:], vec[:, n:]
+    z = solve_triangular(adjoint, vec*np.sqrt(abs(eig)))
+    residuals = np.linalg.norm(metric*(m @ z) - z*eig, axis=0)
+    states = [(eig[-n:], z[:n, -n:], z[n:, -n:], residuals[-n:])]
+    if both:
+        # A negative eigenpair at Q gives a positive one at -Q after
+        # swapping and conjugating the two components. No TR degeneracy
+        # assumption on the input quasiparticle energies is required.
+        neg = slice(n-1, None, -1)
+        states.append((-eig[neg], z[n:, neg].conj(), z[:n, neg].conj(), residuals[neg]))
+    return states
 
 
 def main():
@@ -322,8 +385,8 @@ def main():
     gw = model.g0w0()
     ev = 27.211386245988
     print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
-    for q in args.q or [(0, 0, 0)]:
-        result = model.solve(gw["qp"], q, spin=args.spin, tda=args.tda)
+    momenta = args.q or [(0, 0, 0)]
+    for result in model.solve_many(gw["qp"], momenta, spin=args.spin, tda=args.tda):
         print(f"Q={result.q}  {result.backend}  {args.spin}  {'TDA' if args.tda else 'full BSE'}")
         print("Excitations (eV)", result.energies*ev)
         print(f"Maximum residual {max(result.residuals):.3g} Ha")
