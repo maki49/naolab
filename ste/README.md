@@ -1,0 +1,111 @@
+# 自陷激子与激子极化子
+
+从原胞的有限动量裸激子与谐振声子出发，在全部激子动量上自洽求解单个激子与静态晶格畸变。采用 [Dai 等，PRL 132, 036902，式 (5)–(10)](https://arxiv.org/pdf/2401.09363#page=2) 的复相位约定，能量与位移可用于分析 [Bai 等，PRL 133, 046903，式 (3)–(6)](https://www.iop.cas.cn/xwzx/kydt/202410/P020241022361532146213.pdf#page=2) 的形成能、Stokes 位移和空间局域化。接口使用 Ry、Bohr 和原胞倒格矢分数坐标。
+
+## 从 TDA 和 DFPT 开始
+
+在仓库根目录用已配置 [DFT](../dft/README.md) 和 [DFPT](../dfpt/README.md) 的 Python 环境运行。这个 H₂ 测试晶胞有虚频，仅为验证接口显式忽略虚频。真实材料默认拒绝虚频，应先检查平衡结构、数值收敛和动力学稳定性。
+
+```python
+import numpy as np
+
+from dft import run_scf
+from dfpt.ground import GroundState
+from dfpt.run import calculate
+from lr.finite_q import FiniteQTDA, PeriodicOrbitals
+from ste import from_dfpt, carrier_densities, displacements_bohr
+
+state = run_scf("lr/examples/bse_h2")
+g = PeriodicOrbitals.from_scf(state)
+ground = GroundState.from_scf(state)
+roots = [FiniteQTDA(g, Q).solve(3) for Q in g.k]
+model = from_dfpt(roots, (calculate(ground, q) for q in g.k), skip_imaginary=True)
+s = model.solve()
+print(s.iterations, s.residual_ry, s.energy_ry, s.formation_ry, s.distortion_ry)
+
+cells = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+u = displacements_bohr(model, s.b, cells)
+electron, hole = carrier_densities(roots, s.a, cells)
+print(electron.sum(axis=1)*g.dv, hole.sum(axis=1)*g.dv)
+scales = np.linspace(0., 1.5, 31)
+gs, excited = model.energy_surface(s.b, scales, nroots=2)
+```
+
+[投影入口](src/projection.py)逐个读取 `calculate` 结果，按裸根的 $Q$ 顺序重新排列 $q$。两套动量使用同一个等权、加法封闭网格。每个 $Q$ 的根数相同，$k$ 网格须在所有动量平移下封闭。各动量共用一份 `PeriodicOrbitals`、相同的带窗口和一份 SCF 波函数。程序可检查网格、能量和几何，跨计算的轨道相位及简并子空间仍需调用方对齐。
+
+[lr.excitons](../lr/src/excitons.py) 将单电子算符从 $k\to k+q$ 投影到 $Q\to Q+q$。导带散射减去价带散射，保留复振幅。共线自旋守恒时按各通道的带窗口收缩后相加。`g_Ry` 已含零点振幅，TDA 振幅已含积分权重。`valid_mode` 为假的模在模型里以零频、零耦合占位。正频模能量由 `2*np.sqrt(omega2_au)` 转成 Ry。
+
+使用 [GW–BSE](../lr/BSE.md) 时，将上例从 `state` 到 `roots` 的部分换成下面的代码。`ExcitonSector.from_bse` 选取最低若干根并将 Ha 转为 Ry。要求全带窗口的共振 TDA，不能直接丢弃完整 BSE 的 $Y$ 振幅。各 $Q$ 应选择同一自旋多重度。
+
+```python
+from lr.bse import GWScreening
+from lr.excitons import ExcitonSector
+
+state = run_scf("lr/examples/bse_h2", project_vxc=True)
+g = PeriodicOrbitals.from_scf(state)
+ground = GroundState.from_scf(state)
+gw = GWScreening(state)
+qp = gw.g0w0()["qp"]
+roots = [ExcitonSector.from_bse(g, gw.solve(qp, Q, tda=True), 3) for Q in g.k]
+```
+
+## 直接输入模型
+
+[STEModel](src/solver.py) 也接受已投影的数据。令 $N$ 为 $Q$ 点数，等于相容 Born–von Kármán 超胞的原胞数。下面使用平坦激子带、无色散的单支光学声子和常数耦合。局域解的畸变能为 $g^2/w$。设带底为亮态，Stokes 位移为 $2g^2/w$。
+
+```python
+import numpy as np
+from ste import STEModel
+
+N = 5
+q = np.arange(N)[:, None] * np.array([[1/N, 0., 0.]])
+E = np.full((N, 1), 1.5)
+w = np.full((N, 1), .02)
+G = np.full((N, 1, N, 1, 1), .06)
+s = STEModel(q, E, w, G).solve()
+print(s.formation_ry, s.distortion_ry, s.stokes_shift_ry(1.5))  # -0.18, 0.18, 0.36 Ry
+```
+
+| 数组 | 含义 |
+|---|---|
+| `q[N,3]` | 两个动量轴使用同一顺序，允许倒格矢折回 |
+| `energies_ry[Q,n]` | 未畸变晶格的裸激子能量 |
+| `phonon_ry[q,nu]` | $w_{q\nu}=\hbar\omega_{q\nu}$，零值对应的耦合必须为零 |
+| `coupling_ry[q,nu,Q,m,n]` | 连接初态 $(Q,n)$ 与末态 $([Q+q],m)$ 的矩阵元，省去其余零块 |
+| `eigenvectors[q,3*atom+axis,nu]`、`masses_u[atom]` | 可选的质量加权正交声子本征矢与原子质量，重建位移时需要两者 |
+
+程序校验 $q$ 与 $-q$ 的耦合互为伴随。提供本征矢时，通过两组模的重叠矩阵处理独立相位和简并子空间的酉旋转。省略时要求负动量模已经逐支配对，满足 $e_{-q,\nu}=e_{q,\nu}^*$。
+
+## 自洽与性质
+
+用单位归一化 $a_{Qn}=A_{nQ}/\sqrt{N}$，令 $G_{q\nu}$ 为包含所有 $Q$ 的算符。依次更新
+
+$$
+B_{q\nu}=\frac{(a^\dagger G_{q\nu}a)^*}{w_{q\nu}},
+\qquad
+\left[E-\frac{2}{N}\sum_{q\nu}B_{q\nu}G_{q\nu}\right]a=\varepsilon a .
+$$
+
+`solve(initial=None, mixing=1., tol=1e-10, maxiter=500)` 默认在每个 $Q$ 选最低根等幅叠加。可传入复数 `initial[Q,n]`，程序归一化后开始迭代。`mixing` 为更新 $B$ 时新解的比例。要求 $\max |w\Delta B|$ 和用更新后 $B$ 计算的电子本征对残差均不超过 `tol`，超出迭代上限抛出异常。可用多个初猜比较总能及局域化程度，单动量初猜可能保持平移对称性。相位约定改变时也应相应变换初猜。
+
+| 返回值 | 定义 |
+|---|---|
+| `s.a`、`s.b` | $a_{Qn}$、$B_{q\nu}$，保留输入规范。`abs(s.a)**2` 和 `abs(s.b)**2` 给出各模式的权重 |
+| `s.mode_energy_ry`、`s.distortion_ry` | $w_{q\nu}|B_{q\nu}|^2/N$ 和其总和 $E_{\rm dist}$ |
+| `s.energy_ry` | $E_{\rm STE}=a^\dagger Ea-E_{\rm dist}$，以平衡基态能量为零 |
+| `s.free_ry`、`s.formation_ry` | 最低裸激子能量 $E_{\min}$ 及有符号的 $E_{\rm STE}-E_{\min}$，负值表示降能 |
+| `s.emission_ry` | $\varepsilon=E_{\rm STE}-E_{\rm dist}$，畸变构型的垂直跃迁能 |
+| `s.stokes_shift_ry(absorption_ry)` | $E_{\rm abs}-\varepsilon$。显式给定亮态吸收能以计入亮暗态能差。这里未计算发光概率或线形 |
+
+`energy_surface` 在每个缩放因子下固定畸变、重新对角化，返回基态弹性能和包含弹性能的最低若干条绝热势能面，按能量排序。[实空间性质](src/properties.py)中 `u[cell,atom,axis]` 使用 $-2 B_{q\nu}e_{q\nu}\exp(2\pi i q\cdot R)/N$ 乘以零点位移并求和。电子和空穴密度先把 $a_{Qn}X^{nQ}_{kvc}$ 相干叠加，再迹掉另一粒子和自旋。返回形状为 `(cell, local_grid_point)`，单位为 Bohr⁻³。完整周期的两种积分各为 1，允许格点积分误差。
+
+采用谐性、线性耦合和固定屏蔽的一体算符近似。投影未包含完整激发态核随位移的变化。矩阵以复数稠密数组存储，若每个 $Q$ 保留 $S$ 根、每个 $q$ 有 $M$ 个模，耦合存储量为 $N^2 M S^2$ 个复数，每步对角化 $NS$ 维矩阵，适合中小规模。有限网格上的能量降低还需结合密度、位移随网格的收敛来判断是否自陷。
+
+## 测试
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv/bin/python -m unittest discover -s ste/test -v
+```
+
+[解析模型](test/test_solver.py)检查归一化、平移、简并模和复耦合。[投影测试](test/test_projection.py)将双自旋密度与显式双粒子波函数比较。[H₂ 测试](test/test_h2.py)从 SCF 开始，将重建的位移代入力常数核对畸变能。含 GW 的测试需要可选的 `pylri.mbpt`。

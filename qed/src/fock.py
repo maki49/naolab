@@ -5,7 +5,8 @@ from operator import index
 
 import numpy as np
 
-from .excitons import _same_q, _sectors, density_m, finite_m
+from lr.excitons import same_q
+from .excitons import _basis, density_m
 from .vertices import _vector, _velocity
 
 
@@ -31,7 +32,7 @@ def _blocks(momentum, q, nph, total_q):
             photons = np.bincount(occupied, minlength=len(q))
             states = np.arange(len(momentum))
             if total_q is not None:
-                states = np.flatnonzero(_same_q(momentum + photons @ q, total_q))
+                states = np.flatnonzero(same_q(momentum + photons @ q, total_q))
             if len(states):
                 key = tuple(map(int, photons))
                 blocks[key] = (slice(len(basis), len(basis)+len(states)), states)
@@ -102,9 +103,9 @@ def polariton_h(energies_ry, M, omega, a0, ne, *, nexc, nph):
                      [a0*M[:size, :size]], quadratic, quadratic)
 
 
-def _emission(roots, modes, q, pol, ncells):
+def _emission(excitons, modes, q, pol, ncells):
     """Contract each polarized one-body vertex with the same exciton basis."""
-    g = roots[0].sector.g
+    g = excitons.g
     velocity = None
     emission = []
     for mode, momentum, e in zip(modes, q, pol):
@@ -115,7 +116,7 @@ def _emission(roots, modes, q, pol, ncells):
             if velocity is None:
                 velocity = _velocity(g, None)
             p = np.einsum("d,kdij->kij", e.conj(), velocity)
-        emission.append(mode.a0*finite_m(roots, momentum, p, ncells=ncells))
+        emission.append(mode.a0*excitons.one_body(-momentum, p, ncells=ncells))
     return emission
 
 
@@ -147,7 +148,7 @@ def plane_wave_h(roots, modes, *, ncells, nph, total_q=None):
     Keep all supplied TDA roots and at most nph photons in total. For finite q
     supply each mode's emission vertex explicitly. A² uses local minimal coupling.
     """
-    groups = _sectors(roots)
+    excitons = _basis(roots)
     if not modes:
         raise ValueError("Supply at least one photon mode")
     omega = np.asarray([m.omega for m in modes])
@@ -161,10 +162,10 @@ def plane_wave_h(roots, modes, *, ncells, nph, total_q=None):
         raise ValueError("Normalize polarizations and include the scale in a0")
     energy = np.r_[0., np.concatenate([r.energies_ry for r in roots])/2]
     momentum = np.zeros((len(energy), 3))
-    for s, _, rows in groups:
-        momentum[rows] = s.q
+    for Q, rows in zip(excitons.q, excitons.slices):
+        momentum[1:][rows] = Q
     blocks, basis = _blocks(momentum, q, nph, total_q)
-    emission = _emission(roots, modes, q, pol, ncells)
+    emission = _emission(excitons, modes, q, pol, ncells)
     number, pair = _diamagnetic(roots, q, a0[:, None]*pol, ncells)
     H = _assemble(energy, omega, blocks, len(basis), emission, number, pair)
     return H, basis

@@ -5,7 +5,7 @@
 | 入口 | 计算内容 |
 |---|---|
 | [`optical_pairs`、`plane_wave_kinetic`](src/vertices.py) | 同 $k$ 吸收偶极和电流，跨 $k$ 发射算符的动能项 |
-| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 单电子算符投影到基态及单激子态，保留复相位和电子、空穴两项 |
+| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 调用 [LR 的裸激子投影](../lr/src/excitons.py)，把发射动量 $q$ 转为传递动量 $-q$，处理偏振及 $A^2$ 的基态密度背景 |
 | [`polariton_h`、`plane_wave_h`](src/fock.py) | 含反旋转项和局域 $A^2$ 项的稠密直积基哈密顿量 |
 | [`casida_action`、`dense_casida`](src/casida.py) | 联合电子与光子响应的矩阵向量乘和稠密求解 |
 

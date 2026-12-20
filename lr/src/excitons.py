@@ -1,0 +1,122 @@
+"""One-body operators in a basis of finite-momentum TDA excitons."""
+from dataclasses import dataclass
+from operator import index
+
+import numpy as np
+
+from bloch import k_partners
+
+
+def same_q(a, b):
+    """Compare crystal momenta modulo reciprocal lattice vectors."""
+    delta = np.asarray(a) - b
+    return np.max(abs(delta - np.rint(delta)), axis=-1) < 3e-8
+
+
+@dataclass(frozen=True)
+class ExcitonSector:
+    """Bare energies and (spin, valence, conduction, X[root,k,v,c]) views at one Q."""
+    g: object
+    q: np.ndarray
+    partner: np.ndarray
+    energies_ry: np.ndarray
+    channels: list
+
+    @classmethod
+    def from_tda(cls, root):
+        s = root.sector
+        if getattr(s.g, "nspin", 1) == 1:
+            channels = [(0, s.occ, s.virt, root.amplitudes)]
+        else:
+            x = root.spin_amplitudes
+            channels = [(i, v, c, x[i]) for i, _, v, c, _ in s.spin_blocks]
+        return cls(s.g, s.q, s.partner, root.energies_ry, channels)
+
+    @classmethod
+    def from_bse(cls, g, states, nroots):
+        """Select resonant roots from lr.bse in the full scalar KS window."""
+        n = index(nroots)
+        if g.nspin != 1 or not 1 <= n <= len(states.energies) or np.any(states.y[:, :n]):
+            raise ValueError("Select available scalar BSE roots computed with tda=True")
+        nk, nb = g.e.shape
+        x = states.x[:, :n].T.copy().reshape(n, nk, g.no, nb-g.no)
+        channels = [(0, slice(0, g.no), slice(g.no, nb), x)]
+        partner = k_partners(g.k, g.weights, states.q)
+        return cls(g, states.q, partner, 2*states.energies[:n], channels)
+
+
+def _scattering(X, Y, electron, hole, minus):
+    """Initial hole k. The final hole is k in the electron term and k-q in the hole term."""
+    return (np.einsum("mkvb,...kbc,nkvc->...mn", Y.conj(), electron, X, optimize=True)
+            - np.einsum("mkic,...kvi,nkvc->...mn", Y[:, minus].conj(), hole, X, optimize=True))
+
+
+class ExcitonBasis:
+    """TDA roots sharing KS orbitals and band windows, in input momentum order."""
+
+    def __init__(self, roots):
+        self.roots = tuple(r if isinstance(r, ExcitonSector) else ExcitonSector.from_tda(r) for r in roots)
+        if not self.roots:
+            raise ValueError("Supply at least one set of TDA roots")
+        self.g = self.roots[0].g
+        self.q = np.array([r.q for r in self.roots])
+        if self.q.shape != (len(self.roots), 3) or np.iscomplexobj(self.q) or not np.isfinite(self.q).all():
+            raise ValueError("Expected finite real exciton momenta")
+        windows = [ch[:3] for ch in self.roots[0].channels]
+        for i, r in enumerate(self.roots):
+            if r.g is not self.g:
+                raise ValueError("All sectors must share orbitals")
+            if np.any(same_q(self.q[:i], self.q[i])):
+                raise ValueError("Duplicate exciton momentum")
+            if [ch[:3] for ch in r.channels] != windows:
+                raise ValueError("All sectors must share the band window")
+        offsets = np.cumsum([0, *(len(r.energies_ry) for r in self.roots)])
+        self.slices = [slice(i, j) for i, j in zip(offsets, offsets[1:])]
+        self.size = offsets[-1]
+
+    def scattering(self, q, p):
+        """Yield (final sector, initial sector, block[...,final root,initial root]).
+
+        p[..., (spin), k, bra, ket] transfers +q, from k to k+q. Leading
+        dimensions can batch phonon branches. Only retained Q+q are emitted.
+        """
+        g = self.g
+        q = np.asarray(q)
+        if q.shape != (3,) or np.iscomplexobj(q) or not np.isfinite(q).all():
+            raise ValueError("Invalid momentum transfer")
+        p = np.asarray(p)
+        shape = (*g.e.shape, g.e.shape[-1])
+        if p.shape[-len(shape):] != shape or not np.isfinite(p).all():
+            raise ValueError("Expected finite p[..., (spin), k, bra, ket] for all KS bands")
+        if getattr(g, "nspin", 1) == 1:
+            p = np.expand_dims(p, -4)
+        minus = k_partners(g.k, g.weights, -q)
+        for i, r in enumerate(self.roots):
+            for j in np.flatnonzero(same_q(self.q, self.q[i]+q)):
+                block = 0
+                for (spin, v, c, X), (_, _, _, Y) in zip(r.channels, self.roots[j].channels):
+                    op = p[..., spin, :, :, :]
+                    block += _scattering(X, Y, op[..., r.partner, c, c], op[..., minus, v, v], minus)
+                yield j, i, block
+
+    def one_body(self, q, p, *, ncells):
+        """Normal-ordered scalar operator with transfer +q, ground state first."""
+        if getattr(self.g, "nspin", 1) != 1:
+            raise ValueError("Ground-state transitions require scalar closed-shell singlets")
+        if index(ncells) <= 0:
+            raise ValueError("ncells must be positive")
+        p = np.asarray(p)
+        if p.ndim != 3:
+            raise ValueError("Expected p[k, bra, ket]")
+        M = np.zeros((1+self.size, 1+self.size), complex)
+        excited = M[1:, 1:]
+        for j, i, block in self.scattering(q, p):
+            excited[self.slices[j], self.slices[i]] = block
+        w = np.sqrt(2*ncells*self.g.weights)
+        for r, sl in zip(self.roots, self.slices):
+            _, v, c, X = r.channels[0]
+            if same_q(r.q, -np.asarray(q)):
+                M[0, 1:][sl] = np.einsum("k,kvc,nkvc->n", w, p[r.partner, v, c], X)
+            if same_q(r.q, q):
+                M[1:, 0][sl] = np.einsum("k,mkvc,kcv->m", w, X.conj(), p[:, c, v])
+        return M

@@ -11,6 +11,7 @@
 | 入口 | 用途 |
 |---|---|
 | [GW 与静态 BSE](BSE.md) | 从 SCF 和 pyabacus RI 积分计算准粒子能量，再求零动量和有限动量的完整 BSE 或 TDA。 |
+| [裸激子的一体算符投影](src/excitons.py) | `ExcitonBasis.scattering(q, p)` 将 $k\to k+q$ 的算符投影到 $Q\to Q+q$ 的激子块。供[自陷激子](../ste/README.md)和[激子极化激元](../qed/README.md)共用。 |
 | [有限 $q$ 的 LR-TDA 与激子特征标](FINITE_Q_TDA.md) | 从一份基态计算 $k\to[k+q]$ 单重态，直接将复振幅和轨道交给 stateid 分析 $q$ 小群。含 LiF 算例与原生超胞对照。 |
 | [pylri](../pybind11/README.md) | 原生 LibRI 的实数 $\Gamma$ 点交换收缩。固定几何保存 $C,V$，每次传入有向 AO 跃迁密度，返回带符号的交换响应。 |
 | [Si 原胞多 $k$ 点 LR-TDA](SI_MULTIK_TDA.md) | 逐 rank 与原生 $h(R)$ 的二维块循环分布和矩阵值对照，独立复算 24 个单重态 RPA 激发能。 |
