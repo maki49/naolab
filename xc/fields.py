@@ -36,6 +36,26 @@ def _symmetric_product(packed, vector):
     return result
 
 
+class SpinorXC:
+    """Local spin frame for n,mx,my,mz. Return V I + B.sigma in Ry."""
+    def __init__(self, fields, core, fft, functional, library=None, *, axis=None):
+        n, m = fields[0]+core, fields[1:]
+        length = np.linalg.norm(m, axis=0)
+        if axis is not None:
+            # A collinear texture may reverse sign. Preserve the same spin
+            # labels across such a node when taking the GGA gradients.
+            length = np.where(np.einsum("i,i...->...", axis, m) < 0, -length, length)
+        direction = np.divide(m, length, out=np.zeros_like(m), where=abs(length) > 1e-14)
+        n = abs(n)
+        length = np.clip(length, -n, n)
+        split = .5*np.stack((n+length, n-length))
+        xc = LocalXC(split, fft, functional, library)
+        self.eps = xc.eps
+        self.v = np.empty_like(fields)
+        self.v[0] = .5*(xc.v[0]+xc.v[1])
+        self.v[1:] = .5*(xc.v[0]-xc.v[1])*direction
+
+
 class LocalXC:
     """Input and potential have shape (nspin, nx_local, ny, nz). Include frozen cores in rho."""
     def __init__(self, rho, fft, functional, library=None, *, response=False):

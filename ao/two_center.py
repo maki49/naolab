@@ -3,6 +3,8 @@ from functools import cached_property
 
 import numpy as np
 
+from .spinor import build_spinor_projectors, spin_diagonal, spin_trace
+
 
 def _images(lattice, delta, reach):
     inverse = np.linalg.inv(lattice)
@@ -53,12 +55,18 @@ def _table(bra, ket, operator, mesh):
 
 class TwoCenter:
     """Resample the supplied basis once, then tabulate S, T and AO–beta on first use."""
-    def __init__(self, basis, upf=None):
+    def __init__(self, basis, upf=None, *, spinor=False):
         from pyabacus.ModuleNAO import RadialCollection
 
         self.basis = basis
+        self.spinor = spinor
         self.beta = RadialCollection() if upf is not None else None
-        self.info = self.beta.build_projectors(upf) if self.beta is not None else []
+        if spinor:
+            if upf is None:
+                raise ValueError("Spinor tables require pseudopotentials")
+            self.info = build_spinor_projectors(self.beta, upf)
+        else:
+            self.info = self.beta.build_projectors(upf) if self.beta is not None else []
         self._mesh = _radial_mesh(basis, self.beta) if self.beta is not None else _radial_mesh(basis)
         self.orbitals = [basis.orbital_indices(it) for it in range(basis.ntype)]
         self.projector_channels = [self.beta.orbital_indices(it) for it in range(len(self.info))]
@@ -157,7 +165,7 @@ def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *
     nk, dtype = (1, float) if kpoints is None else (len(kpoints), complex)
     for j, jt in enumerate(species):
         data = tables.info[jt]
-        nch = len(data.snap_channels)
+        nch = len(tables.projector_channels[jt])
         b = np.zeros((nk, nao, nch), dtype)
         db = np.zeros((nk, 3, nao, nch), dtype) if gradients else None
         for i, (u, bra) in enumerate(selected):
@@ -180,26 +188,30 @@ def nonlocal_matrices(tables, lattice, sites, species, kpoints):
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     selected = list(zip(_atom_slices(offsets), channels))
-    matrix = np.zeros((len(kpoints), offsets[-1], offsets[-1]), complex)
+    dim = offsets[-1]*(2 if tables.spinor else 1)
+    matrix = np.zeros((len(kpoints), dim, dim), complex)
     for b, _, coupling in _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1],
                                            gradients=False):
-        matrix += _kb_matrix(b, coupling)
+        matrix += _kb_matrix(spin_diagonal(b) if tables.spinor else b, coupling)
     return matrix
 
 
 def two_center_force(tables, lattice, sites, species, kpoints, p, w):
     """Contract Tr[W dS - P d(T+Vnl)] in Ry/Bohr for Hermitian, k-weighted matrices.
 
-    P and W have shape (nk, nao, nao). Accumulate equal and opposite
-    centre forces without constructing a stack of atomic derivatives.
+    P and W have shape (nk, nao, nao), with doubled spin-major axes for
+    spinor tables. Accumulate opposite centre forces without constructing
+    a stack of atomic derivatives.
     """
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     slices = _atom_slices(offsets)
-    shape = (len(kpoints), offsets[-1], offsets[-1])
+    dim = offsets[-1]*(2 if tables.spinor else 1)
+    shape = (len(kpoints), dim, dim)
     if p.shape != shape or w.shape != shape:
         raise ValueError(f"Expected density and energy-density matrices of shape {shape}")
     force = np.zeros((len(sites), 3))
+    charge, energy = (spin_trace(p), spin_trace(w)) if tables.spinor else (p, w)
     for i, bra in enumerate(channels):
         for j in range(i+1, len(sites)):
             reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
@@ -207,7 +219,7 @@ def two_center_force(tables, lattice, sites, species, kpoints, p, w):
             if not len(r):
                 continue
             # The reversed AO pair contributes the complex conjugate.
-            for table, dm, sign in ((tables.s, w, 1), (tables.t, p, -1)):
+            for table, dm, sign in ((tables.s, energy, 1), (tables.t, charge, -1)):
                 _, grad = bloch_block(table, bra, channels[j], r, phase)
                 pair = 2*sign*np.einsum("kaij,kji->a", grad, dm[:, slices[j], slices[i]]).real
                 force[j] += pair
@@ -218,7 +230,9 @@ def two_center_force(tables, lattice, sites, species, kpoints, p, w):
     for j, (b, db, coupling) in enumerate(blocks):
         # dB is with respect to the beta centre. Moving the AO instead
         # changes its sign. The adjoint term doubles the real part.
-        rows = 2*np.einsum("kaip,kip->ia", db, (p @ b @ coupling).conj()).real
+        # Keep spin coherences through the product with D. Only dB is spin diagonal.
+        factor = spin_trace(p @ spin_diagonal(b) @ coupling) if tables.spinor else p @ b @ coupling
+        rows = 2*np.einsum("kaip,kip->ia", db, factor.conj()).real
         for i, u in enumerate(slices):
             if i != j:
                 pair = rows[u].sum(axis=0)
@@ -233,6 +247,8 @@ class BlochIntegrals:
     ds and dt are unmasked ket-centre derivatives, the negative of the spatial gradient.
     """
     def __init__(self, tables, lattice, sites, species, kpoints):
+        if tables.spinor:
+            raise ValueError("Bloch response derivatives require scalar projectors")
         channels = [tables.orbitals[it] for it in species]
         self.offsets = np.cumsum([0, *map(len, channels)])
         self.slices = _atom_slices(self.offsets)

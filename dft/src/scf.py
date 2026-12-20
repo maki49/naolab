@@ -1,4 +1,4 @@
-"""A compact scalar and collinear LCAO self-consistency loop in Ry and Bohr."""
+"""LCAO self-consistency for scalar, collinear and spinor states in Ry and Bohr."""
 from collections import deque
 import warnings
 
@@ -13,9 +13,9 @@ from electrostatics import ion_energy
 from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
 from lr.parallel import configure_device, get_comm, map_tasks, root_call
-from xc.fields import LocalXC
+from xc.fields import LocalXC, SpinorXC
 from xc.core import CoreCharge
-from .density import Density, normalize
+from .density import Density, normalize, total_charge
 from .forces import ground_forces
 from .inputs import System
 from .occupations import check_gap, fill_bands
@@ -58,17 +58,18 @@ class _Orbitals:
         self.grid = GridIntegrator(g.lattice, g.sites, g.species, basis, g.mesh,
                                    device=device, grid_slice=domain.real_slice)
         self.offsets = np.cumsum([0]+[len(basis.orbital_indices(it)) for it in g.species])
-        self.nbands = g.nbands or self.grid.nao
-        max_pop = max(g.populations)/(2//g.nspin)
-        if not 0 < self.nbands <= self.grid.nao or self.nbands < max_pop:
+        dim = self.grid.nao*(2 if g.spinor else 1)
+        self.nbands = g.nbands or dim
+        max_pop = max(g.populations)/g.degeneracy
+        if not 0 < self.nbands <= dim or self.nbands < max_pop:
             raise ValueError("Require occupied band count <= nbands <= AO count")
         if g.smearing != "fixed" and max_pop == self.nbands:
             raise ValueError("Increase nbands to include empty bands for smearing")
-        self.nsolve = min(self.grid.nao, self.nbands + int(max_pop == self.nbands))
-        self.gamma = len(g.k) == 1 and np.all(g.k == 0.)
+        self.nsolve = min(dim, self.nbands + int(max_pop == self.nbands))
+        self.gamma = not g.spinor and len(g.k) == 1 and np.all(g.k == 0.)
 
         def core():
-            tables = TwoCenter(basis, g.upf)
+            tables = TwoCenter(basis, g.upf, spinor=g.spinor)
             if g.cal_force:
                 self.tables = tables
             return core_matrices(tables, g.lattice, g.sites, g.species, g.k, derivatives=False)
@@ -84,8 +85,16 @@ class _Orbitals:
         matrix = fold_blocks(self.grid.local_blocks(field), self.g.lattice, self.g.k, self.offsets)
         return self.domain.sum(matrix)
 
-    def solve(self, potential):
-        h = self.h0 + self.project(potential)
+    def matrices(self, fields):
+        """One KS problem per collinear spin, or one coupled spinor problem."""
+        if self.g.spinor:
+            v, x, y, z = map(self.project, fields)
+            yield np.block([[v+z, x-1j*y], [x+1j*y, v-z]])
+        else:
+            yield from map(self.project, fields)
+
+    def solve(self, matrix):
+        h = self.h0 + matrix
         # Keep one conduction band for the gap check even if only occupied
         # states were requested. The Cholesky factors stay on the k owner.
         n = self.nsolve
@@ -103,12 +112,13 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None):
-    """Run a neutral scalar or collinear LDA/PBE SCF from INPUT, STRU, KPT and basis files.
+    """Run a neutral LDA/PBE SCF from INPUT, STRU, KPT and basis files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
     All ranks receive the final arrays, including normalized density in e/Bohr^3,
     eigenvalues in Ry and coefficients indexed by k, AO and band. Collinear
-    band arrays have an additional leading spin axis. Inspect the
+    band arrays have an additional leading spin axis. Spinor coefficients
+    have axes (k, spin, AO, band) and one occupation per band. Inspect the
     returned converged flag before using the last iterate.
     Set project_vxc=True to include the KS diagonal of the final XC potential
     in vxc_Ry, with the same shape and units as eigenvalues_Ry.
@@ -139,15 +149,21 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if g.nlcc:
         forms = CoreCharge(fft, abs(np.linalg.det(g.lattice)), g.upf, g.rcut)
         core = forms.density(g.sites, g.species)
-    rho = normalize(_initial_density(g, fft), g.ne, dv, domain)
+    rho = normalize(_initial_density(g, fft), g.ne, dv, domain, spinor=g.spinor)
     mixer = _Pulay(domain, g.beta)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
-        total = rho.sum(axis=0)
+        total = total_charge(rho)
         vh = fft.field(fft.kernel*fft.spectrum(total)).real
-        xc = LocalXC(rho+core/g.nspin, fft, g.functional, libxc)
-        common = ionic.field + vh
-        eig, coeff = map(np.stack, zip(*(orbitals.solve(common+v) for v in xc.v)))
+        if g.spinor:
+            xc = SpinorXC(rho, core, fft, g.functional, libxc, axis=g.spin_axis)
+            potential = xc.v.copy()
+            potential[0] += ionic.field + vh
+        else:
+            xc = LocalXC(rho+core/g.nspin, fft, g.functional, libxc)
+            potential = xc.v + (ionic.field + vh)
+        solutions = (orbitals.solve(v) for v in orbitals.matrices(potential))
+        eig, coeff = map(np.stack, zip(*solutions))
         occ, fermi, demet = fill_bands(g, eig)
         density = Density(orbitals, coeff, occ[..., :orbitals.nbands])
         out = density.fields
@@ -157,7 +173,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         # Remove the input Hartree and XC potential counted in the occupied
         # eigenvalues, then add the corresponding energy functionals.
         eh, exc, deband = dv*domain.sum(np.array([.5*np.sum(total*vh), np.sum((total+core)*xc.eps),
-                                                -np.sum(out*(vh+xc.v))]))
+                                                -np.sum(total_charge(out)*vh)-np.sum(out*xc.v)]))
         internal = band + deband + eh + exc + eion
         energy = internal + demet
         energies.append(energy)
@@ -166,7 +182,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
             print(f"SCF {iteration:4d}  E {energy:18.11f} Ry   |drho|/N {residual:.3e}", flush=True)
         if residual < g.tol or iteration == g.maxiter:
             break
-        rho = normalize(mixer.step(rho, delta), g.ne, dv, domain)
+        del density  # Release AO and grid matrices before the next solve.
+        rho = normalize(mixer.step(rho, delta), g.ne, dv, domain, spinor=g.spinor)
 
     converged = bool(residual < g.tol)
     if converged:
@@ -175,19 +192,21 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         warnings.warn("Highest band has appreciable occupation. Check nbands and the AO basis", RuntimeWarning)
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if converged and g.cal_force:
-        force = ground_forces(orbitals, coeff, occ, eig, density, ionic, common, xc.v, forms)
+        force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=1)
     if project_vxc:
-        vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), orbitals.project(v), c,
-                                 optimize=True).real for c, v in zip(coeff, xc.v)])
-    if g.nspin == 1:
+        vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), v, c, optimize=True).real
+                        for c, v in zip(coeff, orbitals.matrices(xc.v))])
+    if g.nspin != 2:
         eig, coeff, occ = eig[0], coeff[0], occ[0]
+    if g.spinor:
+        coeff = coeff.reshape(len(g.k), 2, orbitals.grid.nao, orbitals.nbands)
     result = dict(energy_Ry=energy, free_energy_Ry=energy, internal_energy_Ry=internal,
                 smearing_Ry=demet, fermi_Ry=fermi, smearing_method=g.smearing, smearing_sigma_Ry=g.width,
                 nlcc=g.nlcc, band_Ry=band, double_counting_Ry=deband,
                 hartree_Ry=eh, xc_Ry=exc, ewald_Ry=eion, eigenvalues_Ry=eig,
-                coefficients=coeff, occupations=occ, density=out.sum(axis=0), nelec=g.ne,
+                coefficients=coeff, occupations=occ, density=total_charge(out), nelec=g.ne,
                 nspin=g.nspin, nupdown=g.nupdown, species=np.array(g.species), symbols=np.array(g.symbols),
                 masses=g.masses, charges=g.charges, pseudo_rcut=g.rcut, ecutrho_Ry=g.cutoff,
                 upf=np.array([str(p.resolve()) for p in g.upf]),
@@ -200,8 +219,12 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if g.nspin == 2:
         result.update(spin_density=out, magnetization=dv*(out[0]-out[1]).sum(),
                       absolute_magnetization=dv*np.abs(out[0]-out[1]).sum())
+    if g.spinor:
+        result.update(lspinorb=g.soc, noncolin=g.noncolin, magnetization_density=out[1:],
+                      magnetization=dv*out[1:].sum(axis=(1, 2, 3)),
+                      absolute_magnetization=dv*np.linalg.norm(out[1:], axis=0).sum())
     if g.smearing == "fd":
         result["entropy_kB"] = -demet/g.width
     if project_vxc:
-        result["vxc_Ry"] = vxc[0] if g.nspin == 1 else vxc
+        result["vxc_Ry"] = vxc if g.nspin == 2 else vxc[0]
     return result

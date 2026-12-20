@@ -1,4 +1,4 @@
-"""ABACUS inputs for neutral scalar or collinear LCAO calculations."""
+"""ABACUS inputs for neutral LCAO calculations."""
 from pathlib import Path
 
 import numpy as np
@@ -50,8 +50,21 @@ def _mesh(inp, lattice, cutoff):
     return mesh
 
 
+def _moment(value):
+    """Cartesian magnetic moment in Bohr magnetons. STRU angles are in degrees."""
+    if np.isscalar(value):
+        return 0., 0., value
+    kind, data = value
+    if kind == "Cartesian":
+        return data
+    if kind != "Spherical":
+        raise ValueError(f"Unrecognized moment representation {kind}")
+    theta, phi = np.deg2rad(data[1:])
+    return data[0]*np.array([np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)])
+
+
 class System:
-    """Read the geometry, numerical basis, scalar pseudopotentials and SCF controls."""
+    """Read the geometry, numerical basis, pseudopotentials and SCF controls."""
     def __init__(self, case):
         case = Path(case)
         inp = read_input(case/"INPUT")
@@ -59,14 +72,22 @@ class System:
             raise ValueError("Expected calculation scf and basis_type lcao")
         off = ("0", "f", "false", ".false.")
         self.cal_force = inp.get("cal_force", "0").lower() not in off
-        for key in ("lspinorb", "noncolin", "dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
+        for key in ("dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
                     "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
             if inp.get(key, "0").lower() not in off:
                 raise ValueError(f"Unsupported SCF option {key}")
         self.nspin = int(inp.get("nspin", 1))
+        self.spinor = self.nspin == 4
+        self.degeneracy = 2 if self.nspin == 1 else 1
+        self.soc = inp.get("lspinorb", "0").lower() not in off
+        self.noncolin = inp.get("noncolin", "0").lower() not in off
+        if self.spinor != (self.soc or self.noncolin):
+            raise ValueError("Set nspin 4 together with lspinorb or noncolin")
+        if self.soc and float(inp.get("soc_lambda", 1)) != 1:
+            raise ValueError("Only full SOC strength (soc_lambda 1) is supported")
         self.nupdown = float(inp.get("nupdown", 0))
-        if self.nspin not in (1, 2) or inp.get("vdw_method", "none").lower() != "none":
-            raise ValueError("Use nspin 1 or 2 without dispersion corrections")
+        if self.nspin not in (1, 2, 4) or inp.get("vdw_method", "none").lower() != "none":
+            raise ValueError("Use nspin 1, 2 or 4 without dispersion corrections")
         self.smearing, self.width = smearing_settings(inp)
         if float(inp.get("kspacing", 0)) != 0:
             raise ValueError("Specify a KPT file instead of kspacing")
@@ -83,8 +104,10 @@ class System:
                 raise FileNotFoundError(path)
         headers = [read_upf_header(path) for path in self.upf]
         for header, path in zip(headers, self.upf):
-            if header.get("pseudo_type") != "NC" or header.get("has_so", "F").lower() not in off:
-                raise ValueError(f"Use a scalar NC UPF2 without SOC: {path}")
+            if header.get("pseudo_type") != "NC":
+                raise ValueError(f"Use a norm-conserving UPF2: {path}")
+        if self.soc != any(h.get("has_so", "F").strip().lower() not in off for h in headers):
+            raise ValueError("Use lspinorb 1 with at least one fully relativistic NC UPF2")
         self.nlcc = any(has_core(p) for p in self.upf)
         self.charges = np.array([float(h["z_valence"]) for h in headers])[self.species]
         self.ne = round(self.charges.sum())
@@ -100,9 +123,23 @@ class System:
                 raise ValueError("Initial moments must be finite and bounded by each atom's valence")
             self.initial = (self.charges + np.array([[1.], [-1.]])*moments)/2
             self.populations = (self.ne + np.array([self.nupdown, -self.nupdown]))/2
-        if not abs(self.nupdown) <= self.ne or (self.nspin == 1 and self.nupdown):
+        if self.spinor:
+            moments = np.array([_moment(a.get("mag", e["mag_each"])) for e in elements for a in e["atom"]])
+            if not np.isfinite(moments).all() or np.any(np.linalg.norm(moments, axis=1) > self.charges+1e-12):
+                raise ValueError("Invalid initial spin vector or magnitude greater than atom valence")
+            if not self.noncolin:
+                moments[:, :2] = 0.
+            self.initial = np.vstack((self.charges, moments.T))
+            self.spin_axis = None
+            gga_grad = int(inp.get("gga_grad", 0))
+            if gga_grad not in (0, 1):
+                raise ValueError("Supported noncollinear gga_grad values are 0 and 1")
+            if gga_grad == 0 and np.linalg.matrix_rank(moments) == 1:
+                axis = moments[np.argmax(np.linalg.norm(moments, axis=1))]
+                self.spin_axis = axis/np.linalg.norm(axis)
+        if not abs(self.nupdown) <= self.ne or (self.nspin != 2 and self.nupdown):
             raise ValueError("A nonzero nupdown requires nspin 2 and |nupdown| <= nelec")
-        if self.smearing == "fixed" and np.any(self.populations % (2//self.nspin)):
+        if self.smearing == "fixed" and np.any(self.populations % self.degeneracy):
             raise ValueError("Fixed occupations require integer band counts. Use smearing or set nupdown")
         xc = inp.get("dft_functional", "default").lower()
         if xc == "default":

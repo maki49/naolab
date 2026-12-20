@@ -1,4 +1,4 @@
-"""Scalar ground-state checks that do not require an ABACUS executable."""
+"""Ground-state checks that do not require an ABACUS executable."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -72,9 +72,14 @@ class GroundStateTest(unittest.TestCase):
             self.assertNotIn("forces_Ry_per_bohr", result)
 
     def test_free_energy_force(self):
+        for name in ("si", "si-soc"):
+            with self.subTest(name=name):
+                self.check_free_energy_force(name)
+
+    def check_free_energy_force(self, name):
         with TemporaryDirectory() as tmp:
-            case = Path(tmp)/"si"
-            prepare(case, "si", forces=True)
+            case = Path(tmp)/name
+            prepare(case, name, forces=True)
             inp = case/"INPUT"
             inp.write_text(inp.read_text().replace("method fixed", "method fd\nsmearing_sigma 0.06"))
             state = run_scf(case)
