@@ -111,6 +111,28 @@ class TestGW(unittest.TestCase):
         eqp = self.model.e - self.model.vxc + gw["exx"] + gw["sigc_re"]
         np.testing.assert_allclose(gw["qp"], eqp, atol=2e-9, rtol=0.)
 
+    def test_static_wq(self):
+        from lr.bse import GWScreening
+
+        # A fresh model must be able to screen without the dynamic GW step
+        # or the dense Python tensor of band-pair products.
+        m = GWScreening(self.state, integrals=(self.model.cs, self.model.vs))
+        w = m.wq
+        self.assertNotIn("products", vars(m))
+        self.assertNotIn("chi0", vars(m))
+        self.assertIs(w, m.wq)
+        self.assertGreater(abs(w.imag).max(), 1e-3)
+        np.testing.assert_allclose(w, m.dense_wq, atol=1e-10, rtol=0.)
+
+        # LibRPA's frequency and q maps have a different traversal order
+        # from the input. Move Gamma away from the first slot as well.
+        order = [2, 0, 1]
+        data = dict(m.data)
+        for key in ("kcart", "energies", "wfc"):
+            data[key] = data[key][order]
+        actual = mbpt.static_wq(data, m.cs, m.vq[order], nfreq=20)
+        np.testing.assert_allclose(actual, m.dense_wq[order], atol=1e-10, rtol=0.)
+
     def test_invalid_inputs(self):
         m = self.model
         with self.assertRaisesRegex(ValueError, "k mesh"):
@@ -119,6 +141,10 @@ class TestGW(unittest.TestCase):
             m.g0w0(7)
         with self.assertRaisesRegex(ValueError, "wfc"):
             mbpt.g0w0(dict(m.data, wfc=m.g.c[:, :, :1]), m.cs, m.vq, m.vxc)
+        with self.assertRaisesRegex(ValueError, "minimax"):
+            mbpt.static_wq(m.data, m.cs, m.vq, 7)
+        with self.assertRaisesRegex(ValueError, "V"):
+            mbpt.static_wq(m.data, m.cs, m.vq[:1])
 
     def test_single_transition(self):
         from dft import run_scf
@@ -131,6 +157,7 @@ class TestGW(unittest.TestCase):
             (case/"STRU").write_text((CASE/"STRU").read_text())
             (case/"KPT").write_text("K_POINTS\n0\nGamma\n1 1 1 0 0 0\n")
             m = GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
+            np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-10, rtol=0.)
             gw = m.g0w0()
             np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6)
 

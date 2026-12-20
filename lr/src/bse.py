@@ -14,6 +14,16 @@ from bloch import k_partners
 from lr.periodic_exchange import bvk_mesh, spencer_integrals
 
 
+def _optional_mbpt():
+    try:
+        import pylri.mbpt as mbpt
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("pylri", "pylri.mbpt"):
+            raise
+        return None
+    return mbpt
+
+
 def _slices(counts):
     offsets = np.cumsum([0, *counts])
     return [slice(i, j) for i, j in zip(offsets[:-1], offsets[1:])]
@@ -43,7 +53,10 @@ class GWScreening:
     dictionaries for the same BvK cell. The default uses pyabacus HF/Spencer.
     """
 
-    def __init__(self, state, *, integrals=None, lcao_ecut=60., auxiliary_files=()):
+    def __init__(self, state, *, integrals=None, lcao_ecut=60., auxiliary_files=(),
+                 nfreq=16, minimax_emax=-1.):
+        self.nfreq = nfreq
+        self.minimax_emax = minimax_emax
         g = self.g = SCFBands(state)
         if g.nspin != 1 or not g.counts[0]:
             raise ValueError("GW/BSE requires a closed-shell insulator")
@@ -95,13 +108,15 @@ class GWScreening:
     def _phase(self, r):
         return np.exp(2j*np.pi*(self.g.k @ r))
 
-    def g0w0(self, nfreq=16, *, minimax_emax=-1.):
-        """Return the diagonal exchange, correlation self-energy and QP energies."""
+    def g0w0(self, nfreq=None, *, minimax_emax=None):
+        """Return diagonal GW results. Grid overrides apply only to this GW call."""
         from pylri import mbpt
 
         if self.vxc is None or self.vxc.shape != self.e.shape or not np.isfinite(self.vxc).all():
             raise ValueError("GW needs vxc_Ry from run_scf(..., project_vxc=True)")
-        result = mbpt.g0w0(self.data, self.cs, self.vq, self.vxc, nfreq, minimax_emax)
+        result = mbpt.g0w0(self.data, self.cs, self.vq, self.vxc,
+                           self.nfreq if nfreq is None else nfreq,
+                           self.minimax_emax if minimax_emax is None else minimax_emax)
         if not all(np.isfinite(a).all() for a in result.values()):
             raise RuntimeError("LibRPA failed to find finite quasiparticle energies or self-energies")
         return result
@@ -132,10 +147,19 @@ class GWScreening:
         return _hermitian(chi, "chi0")
 
     @cached_property
-    def wq(self):
-        """Static W with the same Spencer-cut interaction as the GW step."""
+    def dense_wq(self):
+        """Adler-Wiser reference for static W using dense pair products."""
         dielectric = np.eye(self.naux) - self.vq @ self.chi0
         return _hermitian(np.linalg.solve(dielectric, self.vq), "W(q)")
+
+    @cached_property
+    def wq(self):
+        """Full W(q,0) in Ha. Use the dense reference with older or absent bindings."""
+        mbpt = _optional_mbpt()
+        if not hasattr(mbpt, "static_wq"):
+            return self.dense_wq
+        w = mbpt.static_wq(self.data, self.cs, self.vq, self.nfreq, self.minimax_emax)
+        return _hermitian(w, "LibRPA W(q,0)")
 
     def real_space(self, matrices):
         """Return one interaction block per atom pair and BvK residue."""
@@ -211,13 +235,7 @@ class GWScreening:
         factor = 2 if spin == "singlet" else 0
         iq = self._momentum(q)
         q = self.g.k[iq].copy()
-        native = iq == self.gamma or screened is not None
-        if not native:
-            try:
-                import pylri.mbpt as mbpt
-            except ModuleNotFoundError:
-                mbpt = None
-            native = getattr(mbpt, "finite_q", False)
+        native = iq == self.gamma or screened is not None or getattr(_optional_mbpt(), "finite_q", False)
 
         def matrices(idx):
             if idx == self.gamma and screened is None:
@@ -280,8 +298,9 @@ def main():
     parser.add_argument("--q", type=reduced_coordinate, nargs=3, action="append", help="repeat for more Q")
     args = parser.parse_args()
     state = run_scf(args.case, libxc=args.libxc, project_vxc=True)
-    model = GWScreening(state, lcao_ecut=args.lcao_ecut)
-    gw = model.g0w0(args.nfreq, minimax_emax=args.minimax_emax)
+    model = GWScreening(state, lcao_ecut=args.lcao_ecut, nfreq=args.nfreq,
+                        minimax_emax=args.minimax_emax)
+    gw = model.g0w0()
     ev = 27.211386245988
     print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
     for q in args.q or [(0, 0, 0)]:

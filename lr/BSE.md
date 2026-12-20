@@ -1,6 +1,6 @@
 # 从 pyabacus RI 积分求 $G_0W_0$ 和静态 BSE
 
-[工作流](src/bse.py) · [LibRPA 绑定](../pybind11/librpa/gw.cpp) · [LibBSE 绑定](../pybind11/libbse/bse.cpp) · [H₂ 输入](examples/bse_h2) · [回归测试](../pybind11/test/test_gw_bse.py)
+[工作流](src/bse.py) · [GW 绑定](../pybind11/librpa/gw.cpp) · [静态屏蔽绑定](../pybind11/librpa/screening.cpp) · [LibBSE 绑定](../pybind11/libbse/bse.cpp) · [H₂ 输入](examples/bse_h2) · [回归测试](../pybind11/test/test_gw_bse.py)
 
 从闭壳层绝缘体的 LDA 或 PBE 基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求单重态或三重态的完整 BSE 或 TDA。输入和中间矩阵都在内存中传递。当前适合单 MPI 进程的小体系，需要完整等权的 Γ 中心网格、整数占据和空带。
 
@@ -23,8 +23,8 @@ LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6
 ```
 
 - `PYLRI_BSE=ON` 包含 GW，默认从 `~/LibRPA` 和 `~/LibBSE` 编译。可通过 `LibRPA_ROOT` 和 `LibBSE_ROOT` 指向其他源码目录。默认给 `pylri.mbpt` 使用 LibBSE 随附的 LibRI、LibComm、cereal 和 greenX。传入 `-Ccmake.define.LibBSE_LibRI_ROOT="$HOME/LibRI"` 可让 LibRPA 和 LibBSE 共用自定义 LibRI，已用 `afa2e06` 验证。交换扩展仍使用 `LIBRI_DIR` 和 `LIBCOMM_DIR`。
-- 单独启用 `PYLRI_GW=ON` 时只需要 LibRPA，它会准备指定版本的依赖。两个开关都默认关闭。要同时使用 [LibGDLA](../pybind11/LIBGDLA.md)，还需加入其构建选项。
-- GW 调用 LibRPA 的 C API。LibBSE 还要从 LibRPA 的源码接口取得 `Dataset`。这里直接编译核矩阵及其依赖，使用 NumPy 和 SciPy 求解，无需 ELPA 或两个库的可执行程序。内部接口可能随源码版本变化。
+- 单独启用 `PYLRI_GW=ON` 时可计算 GW 和静态屏蔽，只需要 LibRPA，它会准备指定版本的依赖。两个开关都默认关闭。要同时使用 [LibGDLA](../pybind11/LIBGDLA.md)，还需加入其构建选项。
+- GW 调用 LibRPA 的 C API。静态屏蔽调用 LibRPA 的内部 C++ 接口，LibBSE 也需要从源码接口取得 `Dataset`。这里直接编译核矩阵及其依赖，使用 NumPy 和 SciPy 求解，无需 ELPA 或两个库的可执行程序。内部接口可能随源码版本变化。
 
 ## 运行
 
@@ -42,8 +42,9 @@ from dft import run_scf
 from lr.bse import GWScreening
 
 state = run_scf("lr/examples/bse_h2", project_vxc=True)
-model = GWScreening(state, lcao_ecut=60.)
-gw = model.g0w0(nfreq=16)
+model = GWScreening(state, lcao_ecut=60., nfreq=16)
+gw = model.g0w0()
+wq = model.wq  # 完整的 W(q,0)，首次使用时计算并缓存
 for q in ([0, 0, 0], [1/3, 0, 0]):
     states = model.solve(gw["qp"], q, spin="singlet", tda=False)
     print(states.backend, states.energies, states.residuals)
@@ -55,7 +56,11 @@ for q in ([0, 0, 0], [1/3, 0, 0]):
 
 1. `GWScreening` 默认调用 `pyabacus.ModuleRI.RIIntegrator`。Spencer 球形截断半径由整个 Born–von Kármán 超胞体积决定。也可用 `integrals=(Cs, Vs)` 传入相同约定的完整原胞块。键为 `(i,j,R)`，两种张量的轴分别为 `(aux_i,ao_i,ao_j)` 和 `(aux_i,aux_j)`。传入多点数据时应保留原子对及其平移标签。
 2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，计算交换、动态相关自能并解准粒子方程。占据数传入 2 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
-3. BSE 的静态屏蔽用相同 KS 态和同一截断库仑矩阵在 Python 中独立求得。记 $B_{mn}(k,k+q)$ 为 $\psi_{mk}^*\psi_{n,k+q}$ 的辅助基系数，$f$ 已含自旋简并，$V(q)=\sum_R e^{2\pi i q\cdot R}V(R)$。只求和占据不同的态对。
+3. `model.wq` 默认调用 `pylri.mbpt.static_wq(model.data, model.cs, model.vq, nfreq=16, minimax_emax=-1.)`。输入只需要 KS 数据、三中心 RI 系数和截断裸库仑矩阵，独立于 `g0w0` 和 `vxc`。输出是完整的 $W(q,0)$，以 Ha 计，形状为 `(nq, naux, naux)`，类型为 `complex128`，按输入网格顺序排列。静态屏蔽与动态 GW 分别计算，整个过程在内存中进行。
+
+LibRPA 的 `TFGrids::generate_static_export` 使用 minimax 虚时间求积计算零频响应 $\chi^0(q,0)=2\int_0^\infty \chi^0(q,\tau)\,d\tau$。该路径适用于这里的时间反演对称闭壳层体系。绑定在构造响应后只保留零频分量，调用 `compute_Wc_freq_q`，再补回 $V(q)$。这里的频率严格为零，数值误差来自有限求积。构造模型时的 `nfreq` 和 `minimax_emax` 控制动态 GW 和静态求积，单次传给 `g0w0` 的参数只覆盖该次 GW。默认静态路径避免构造 Python 轨道乘积大张量。LibRPA 在构造响应期间仍会分配与求积节点有关的工作空间。
+
+`model.dense_wq` 用 Python 实现的 Adler–Wiser 求和做独立对照。未安装 `pylri.mbpt` 或旧绑定缺少 `static_wq` 时，`model.wq` 使用该实现。记 $B_{mn}(k,k+q)$ 为 $\psi_{mk}^*\psi_{n,k+q}$ 的辅助基系数，$f$ 已含自旋简并，$V(q)=\sum_R e^{2\pi i q\cdot R}V(R)$。只求和占据不同的态对。
 
 $$
 \chi^0(q,0)=\frac{1}{N_k}\sum_{kmn}
@@ -64,7 +69,9 @@ B_{mn}(k,k+q)B_{mn}^\dagger(k,k+q),\qquad
 W(q,0)=[I-V(q)\chi^0(q,0)]^{-1} V(q).
 $$
 
-4. `pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。单重态取 $A_Q=\Delta E_Q^{\rm QP}+2X_A-D_A$，$B_Q=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
+## BSE 核与求解
+
+`pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。单重态取 $A_Q=\Delta E_Q^{\rm QP}+2X_A-D_A$，$B_Q=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
 
 ## 从粗网格插值静态屏蔽
 
@@ -77,7 +84,7 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 
 - 默认 Spencer 截断半径随网格变化。分别建立两个模型时需先核对截断约定，必要时用 `integrals` 传入匹配的积分。接口无法从裸数组判断辅助基和截断是否一致。
 - 粗网格各方向的点数须整除细网格点数。也可传入外部 `(mesh, blocks)`，键为 `(i, j, R)`，值为以 Ha 计的辅助基矩阵，每个原子对和粗网格周期余类至多一份。绑定按原子对选最近周期像，调用 `set_screened_period`，启用偶数网格边界相位平均。它不会插值准粒子能量、波函数或裸交换积分。
-- LibRPA `217c305` 的 GW 公共 C 接口不返回静态辅助基 $W(R)$。内部动态 $W_c$ 需要按所用库仑约定补回 $V$，最低非零虚频值只近似静态极限。当前示例用上面的静态响应计算，也可以在内存中传入其他来源的 $W(R)$。
+- `coarse.wq` 已包含 $V$，Python 用逆傅里叶变换得到 $W(R)$。若改用外部来源的 $W_c(R,0)$，应先补回同一截断约定下的 $V(R)$。
 - 批量路径在 LibBSE 内部修正傅里叶和，不依赖 LibRI 的 `screened_q_correction`。这里只暴露了边界平均，二维和三维解析长程模型需要额外输入，尚未接入 Python。
 
 ## 验收和限制
@@ -89,6 +96,6 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 | $(0,0,0)$ | 19.47517 | 30.47555 | 31.48080 |
 | $(\pm1/3,0,0)$ | 22.62829 | 30.57689 | 31.38887 |
 
-[测试](../pybind11/test/test_gw_bse.py)用显式实频 RPA 极点和留数核对 $W(0)$ 和相关自能。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
+[测试](../pybind11/test/test_gw_bse.py)用独立的 Adler–Wiser 求和、显式实频 RPA 极点和留数核对 $W(q,0)$ 和相关自能。16 个 minimax 节点时，三点 H₂ 的静态屏蔽与直接求和的最大元素差约 $1.8\times10^{-12}$ Ha。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
 
-这些数值用于接口回归。实际材料需要另外检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正、SOC 或金属部分占据。轨道乘积和 BSE 矩阵采用稠密存储，分别按 $N_k^2 N_b^2 N_\mathrm{aux}$ 和 $(N_k N_v N_c)^2$ 增长。
+这些数值用于接口回归。实际材料需要另外检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正、SOC 或金属部分占据。返回的静态屏蔽和 BSE 矩阵采用稠密存储，分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。

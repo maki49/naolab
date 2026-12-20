@@ -91,22 +91,16 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     }
 }
 
-static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py::array vxc,
-                     int nfreq, double minimax_emax) {
-    Input in(data, cs);
-    auto* h = in.handler.get();
-    const int nk = in.nk, nb = in.nb;
-    const int naux = std::accumulate(in.aux.begin(), in.aux.end(), 0);
-    auto v = checked<Complex>(vq, {nk, naux, naux}, "V(q)");
-    auto xc = checked<double>(vxc, {nk, nb}, "vxc");
+LibrpaOptions Input::configure_screening(const Array<Complex>& v, int nfreq, double minimax_emax) {
     if (nfreq < 6 || nfreq > 34 || nfreq % 2)
         throw py::value_error("Expected an even minimax grid size from 6 to 34");
-    for (int k : in.indices) {
+    auto* h = handler.get();
+    for (int k : indices) {
         int row = 0;
-        for (size_t i = 0; i < in.aux.size(); ++i) {
+        for (size_t i = 0; i < aux.size(); ++i) {
             int col = 0;
-            for (size_t j = 0; j < in.aux.size(); ++j) {
-                const int m = in.aux[i], n = in.aux[j];
+            for (size_t j = 0; j < aux.size(); ++j) {
+                const int m = aux[i], n = aux[j];
                 std::vector<Complex> block(size_t(m) * n);
                 for (int a = 0; a < m; ++a)
                     std::copy_n(v.data(k, row + a, col), n, block.data() + size_t(a) * n);
@@ -114,7 +108,7 @@ static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py:
                     reinterpret_cast<const double*>(block.data()), 0.);
                 col += n;
             }
-            row += in.aux[i];
+            row += aux[i];
         }
     }
     LibrpaOptions opts;
@@ -124,11 +118,24 @@ static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py:
     opts.nfreq = nfreq;
     // A single transition collapses the default GreenX fit interval to a point.
     // Give narrow spectra room for the time/frequency transform and W poles.
-    opts.minimax_emax = minimax_emax > 0 ? minimax_emax : std::max(in.span, 16 * in.gap);
-    if (!std::isfinite(opts.minimax_emax) || opts.minimax_emax < in.span || opts.minimax_emax <= in.gap)
+    opts.minimax_emax = minimax_emax > 0 ? minimax_emax : std::max(span, 16 * gap);
+    if (!std::isfinite(opts.minimax_emax) || opts.minimax_emax < span || opts.minimax_emax <= gap)
         throw py::value_error("The minimax upper bound must span the spectrum and exceed the gap");
-    opts.n_params_anacon = nfreq;
     opts.use_fullcoul_eps = LIBRPA_SWITCH_OFF;
+    opts.use_fullcoul_wc = LIBRPA_SWITCH_OFF;
+    return opts;
+}
+
+static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py::array vxc,
+                     int nfreq, double minimax_emax) {
+    Input in(data, cs);
+    auto* h = in.handler.get();
+    const int nk = in.nk, nb = in.nb;
+    const int naux = in.naux();
+    auto v = checked<Complex>(vq, {nk, naux, naux}, "V(q)");
+    auto xc = checked<double>(vxc, {nk, nb}, "vxc");
+    auto opts = in.configure_screening(v, nfreq, minimax_emax);
+    opts.n_params_anacon = nfreq;
     opts.qpe_solver_thres = 1.e-9;
     Array<double> exx({nk, nb}), re({nk, nb}), im({nk, nb}), qp({nk, nb});
     librpa_build_exx(h, &opts);
@@ -140,6 +147,7 @@ static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py:
 }
 
 PYBIND11_MODULE(mbpt, m) {
+    bind_screening(m);
     m.def("g0w0", &g0w0, "data"_a, "cs"_a, "vq"_a, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.,
           "Diagonal one-shot GW on a full mesh. All energies in Hartree.");
 #ifdef PYLRI_BSE

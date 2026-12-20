@@ -32,8 +32,12 @@ struct Input {
     std::vector<int> ao, aux, indices;
     int nk, nb, no;
     double gap, span;
+    int naux() const { return std::accumulate(aux.begin(), aux.end(), 0); }
+    LibrpaOptions configure_screening(const Array<Complex>& v, int nfreq, double minimax_emax);
     explicit Input(const py::dict& data, const py::dict& cs);
 };
+
+void bind_screening(py::module_& module);
 
 #ifdef PYLRI_BSE
 void bind_bse(py::module_& module);

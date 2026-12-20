@@ -72,7 +72,7 @@ if(PYLRI_GW OR PYLRI_BSE)
     set(CEREAL_INCLUDE_DIR "")
   endif()
   add_subdirectory("${LibRPA_ROOT}" LibRPA EXCLUDE_FROM_ALL)
-  pybind11_add_module(mbpt NO_EXTRAS librpa/gw.cpp)
+  pybind11_add_module(mbpt NO_EXTRAS librpa/gw.cpp librpa/screening.cpp)
   target_compile_features(mbpt PRIVATE cxx_std_17)
   target_link_libraries(mbpt PRIVATE rpa_lib MPI::MPI_CXX OpenMP::OpenMP_CXX)
   if(PYLRI_BSE)
@@ -82,8 +82,10 @@ if(PYLRI_GW OR PYLRI_BSE)
       "${bse}/bse/molecular_lri.cpp" "${bse}/parameter/parameter.cpp"
       "${bse}/utils/memory.cpp" "${bse}/utils/profiler.cpp")
     target_compile_definitions(mbpt PRIVATE PYLRI_BSE)
-    target_include_directories(mbpt PRIVATE "${bse}" "${LibRPA_ROOT}/src"
+    target_include_directories(mbpt PRIVATE "${bse}"
       "${LIBRI_INCLUDE_DIR}" "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
   endif()
+  # Both projects have utils/profiler.h. LibBSE resolves its copy via -I.
+  target_include_directories(mbpt PRIVATE "${LibRPA_ROOT}/src")
   install(TARGETS mbpt LIBRARY DESTINATION pylri)
 endif()
