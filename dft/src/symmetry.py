@@ -5,25 +5,41 @@ from functools import cached_property
 import numpy as np
 from scipy import sparse
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 from ao.harmonics import atom_rotations
 
 
 def _operations(g, mode, fractional, tol):
-    if g.nspin != 1:
-        raise ValueError("Symmetry reduction requires a scalar calculation")
+    """Yield (W, t, conjugate, swap_collinear_channels)."""
     if mode == 0:
-        spatial = [(np.eye(3, dtype=int), np.zeros(3))]
-    else:
-        import spglib
+        w, t = np.eye(3, dtype=int), np.zeros(3)
+        yield w, t, False, False
+        if not g.spinor or np.max(abs(g.initial[1:])) < tol:
+            yield w, t, True, False
+        return
+    import spglib
 
-        group = spglib.get_symmetry((g.lattice, fractional, np.asarray(g.species)+1), symprec=tol)
-        if group is None:
-            raise ValueError("spglib could not determine the space group")
-        spatial = zip(group["rotations"], group["translations"])
-    for w, t in spatial:
-        for anti in (False, True):
-            yield w, t, anti
+    cell = (g.lattice, fractional, np.asarray(g.species)+1)
+    allow_swap = False
+    if g.nspin == 1:
+        group = spglib.get_symmetry(cell, symprec=tol)
+    else:
+        moments = g.initial[1:].T if g.spinor else g.initial[0]-g.initial[1]
+        allow_swap = not g.nupdown and np.max(abs(moments)) >= tol
+        group = spglib.get_magnetic_symmetry((*cell, moments), is_axial=g.spinor,
+                                            with_time_reversal=True, symprec=tol, mag_symprec=tol)
+    if group is None:
+        raise ValueError("spglib could not determine the space group")
+    for i, (w, t) in enumerate(zip(group["rotations"], group["translations"])):
+        reverse = g.nspin != 1 and bool(group["time_reversals"][i])
+        if g.spinor:
+            yield w, t, reverse, False
+        elif not reverse or allow_swap:
+            # The two collinear Hamiltonians are individually real in real
+            # space. Conjugation is independent of interchanging spin labels.
+            for anti in (False, True):
+                yield w, t, anti, reverse
 
 
 def _permutation(tree, points, tol):
@@ -46,7 +62,29 @@ class Operation:
     shift: np.ndarray       # W tau_i + t = tau_perm(i) + shift_i
     rotations: tuple        # Real AO rotation on each atom
     anti: bool
+    flip: bool
+    spinor: bool
     targets: np.ndarray     # Source k index -> target k index
+
+    @cached_property
+    def axial(self):
+        return np.sign(np.linalg.det(self.q))*self.q
+
+    @cached_property
+    def spin(self):
+        """SU(2) lift followed on the right by i sigma_y for time reversal."""
+        x, y, z, w = Rotation.from_matrix(self.axial).as_quat()
+        u = np.array([[w-1j*z, -y-1j*x], [y-1j*x, w+1j*z]])
+        return u @ np.array([[0, 1], [-1, 0]]) if self.anti else u
+
+    def channels(self, data):
+        return data[::-1] if self.flip else data
+
+    def field_map(self, n):
+        transform = np.eye(n)
+        if self.spinor:
+            transform[1:, 1:] = -self.axial if self.anti else self.axial
+        return self.channels(transform)
 
     @cached_property
     def orbital_map(self):
@@ -61,8 +99,14 @@ class Operation:
     def transform(self, data, target, *, matrix):
         # Cell-phase Bloch sum. The phase uses the target k, even for conjugation.
         phase = np.exp(-2j*np.pi*(self.row_shift @ target))[:, None]
+
         def apply(a):
-            return phase*(self.orbital_map @ a)
+            if not self.spinor:
+                return phase*(self.orbital_map @ a)
+            pair = np.stack([phase*(self.orbital_map @ b) for b in np.split(a, 2)])
+            return (self.spin @ pair.reshape(2, -1)).reshape(a.shape)
+
+        data = self.channels(data)
         value = np.stack([apply(a) for a in (data.conj() if self.anti else data)])
         if matrix:
             value = np.stack([apply(a.conj().T).conj().T for a in value])
@@ -76,7 +120,7 @@ def _compatible(g, basis, mode, tol):
     species = np.asarray(g.species)
     mesh = np.array(g.mesh)
     rotations = {}
-    for w, t, anti in _operations(g, mode, frac, tol):
+    for w, t, anti, flip in _operations(g, mode, frac, tol):
         if np.any((mesh[:, None]*w) % mesh) or np.max(abs(t*mesh-np.rint(t*mesh))) > 1.e-7:
             continue
         image = (-1 if anti else 1)*g.k @ np.linalg.inv(w)
@@ -89,10 +133,12 @@ def _compatible(g, basis, mode, tol):
             raise ValueError("Ambiguous symmetry mapping of atomic sites")
         shift = np.rint(moved-frac[perm]).astype(int)
         q = g.lattice.T @ w @ np.linalg.inv(g.lattice.T)
+        if g.spinor and not g.noncolin and np.linalg.norm(q[:2, 2]) > tol:
+            continue
         key = w.tobytes()
         if key not in rotations:
             rotations[key] = atom_rotations(basis, g.species, q)
-        yield Operation(w, t, q, perm, shift, rotations[key], anti, indices)
+        yield Operation(w, t, q, perm, shift, rotations[key], anti, flip, g.spinor, indices)
 
 
 class _GridMap:
@@ -154,26 +200,36 @@ class Symmetry:
         self.reps = np.array(reps)
         self.star_weights = np.bincount(self.owner, self.weights)
         self.maps = {}
+        # Combine spin actions that have identical grid routing, including
+        # opposite time-reversal flags in a non-magnetic crystal.
+        self.spatial = {}
+        for op in self.ops:
+            key = op.w.tobytes(), op.t.tobytes()
+            if key not in self.spatial:
+                self.spatial[key] = op, np.zeros((g.nspin, g.nspin))
+            _, action = self.spatial[key]
+            action += op.field_map(g.nspin)
 
     def fields(self, rho):
         """Project representative-weighted charge onto invariant real-grid fields."""
         flat = np.ascontiguousarray(rho).reshape(len(rho), -1)
         out = np.zeros_like(flat)
         # All ranks make the same caching decision, including uneven slabs.
-        cache = np.prod(self.domain.mesh)*len(self.ops)*8 <= self.domain.size*(128 << 20)
-        spatial = {(op.w.tobytes(), op.t.tobytes()): op for op in self.ops}
-        for key, op in spatial.items():
+        cache = np.prod(self.domain.mesh)*len(self.spatial)*16 <= self.domain.size*(128 << 20)
+        for key, (op, action) in self.spatial.items():
+            values = action @ flat
             if np.array_equal(op.w, np.eye(3)) and not np.any(op.t):
-                out += flat
+                out += values
                 continue
             route = self.maps.get(key)
             if route is None:
                 route = _GridMap(self.domain, op)
                 if cache:
                     self.maps[key] = route
-            for source, dest in zip(flat, out):
-                dest[route.index] += route.route(source)
-        return (out/len(spatial)).reshape(rho.shape)
+            for source, dest, row in zip(values, out, action):
+                if np.any(row):
+                    dest[route.index] += route.route(source)
+        return (out/len(self.ops)).reshape(rho.shape)
 
     def forces(self, forces):
         out = np.zeros_like(forces)
@@ -184,10 +240,11 @@ class Symmetry:
     def bands(self, data, *, coefficients=False):
         """Use one operation per image to retain orthonormal eigenvectors."""
         out = data[:, self.owner].astype(complex if coefficients else data.dtype, copy=False)
-        if coefficients:
-            for j, op in enumerate(self.images):
-                if op is not None:
-                    out[:, j] = op.transform(data[:, self.owner[j]], self.k[j], matrix=False)
+        for j, op in enumerate(self.images):
+            if op is not None:
+                source = data[:, self.owner[j]]
+                out[:, j] = (op.transform(source, self.k[j], matrix=False) if coefficients
+                             else op.channels(source))
         return out
 
     def matrices(self, data):

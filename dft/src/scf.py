@@ -33,13 +33,15 @@ def _initial_density(g, fft):
 
 class _Pulay:
     """Mix a short history of densities using the global real-grid residual norm."""
-    def __init__(self, domain, beta):
+    def __init__(self, domain, beta, weights):
         self.domain = domain
         self.beta = beta
+        self.scale = np.sqrt(weights)[:, None, None]
         self.history = deque(maxlen=6)
 
     def step(self, rho, drho, fock, dfock):
-        self.history.append((rho+self.beta*drho, drho.ravel(), fock+self.beta*dfock, dfock))
+        dk = dfock*self.scale if np.ndim(dfock) else dfock
+        self.history.append((rho+self.beta*drho, drho.ravel(), fock+self.beta*dfock, dk))
         if len(self.history) == 1:
             return self.history[-1][0], self.history[-1][2]
         # Minimize ||sum c_i drho_i||^2 subject to sum c_i = 1. Scale the
@@ -49,7 +51,7 @@ class _Pulay:
         if np.ndim(dfock):
             # K(k) is replicated, so include this residual only once.
             dk = np.stack([entry[3].ravel() for entry in self.history])
-            gram += (dk @ dk.conj().T).real/dfock.shape[1]
+            gram += (dk @ dk.conj().T).real
         norms = np.sqrt(np.diag(gram))
         if np.any(norms == 0.):
             return self.history[-1][0], self.history[-1][2]
@@ -175,7 +177,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         core = forms.density(g.sites, g.species)
     rho = _initial_density(g, fft)
     rho = normalize(sym.fields(rho) if sym else rho, g.ne, dv, domain, spinor=g.spinor)
-    mixer = _Pulay(domain, g.beta)
+    mixer = _Pulay(domain, g.beta, g.weights)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
         total = total_charge(rho)

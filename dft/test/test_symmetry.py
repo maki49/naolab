@@ -63,6 +63,46 @@ class MeshTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             Symmetry(g, basis, domain, 1)
 
+    def test_spin(self):
+        with TemporaryDirectory() as tmp:
+            for name in ("h3", "h3-y", "si-soc"):
+                case = Path(tmp)/name
+                prepare(case, name)
+                state = compare(case)
+                self.assertEqual(len(state["irreducible_indices"]), 2)
+                g = System(case)
+                tr = Symmetry(g, load_orbitals(g.orbitals), GridDomain(g.mesh), 0)
+                if name == "h3-y":
+                    # Time reversal alone would erase the y magnetization.
+                    self.assertEqual(len(tr.ops), 1)
+                    self.assertAlmostEqual(state["magnetization"][1], 1., delta=3.e-6)
+                elif name == "si-soc":
+                    self.assertEqual(len(tr.reps), 4)
+                    u = tr.ops[1].spin
+                    np.testing.assert_allclose(u @ u.conj(), -np.eye(2), atol=1.e-14)
+
+    def test_antiferromagnet(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)/"afm"
+            prepare(case, "h3")
+            path = case/"INPUT"
+            path.write_text(path.read_text().replace("nupdown 1\n", "").replace("nbands 3", "nbands 2"))
+            path = case/"STRU"
+            path.write_text(path.read_text().split("Cartesian")[0]+"Cartesian\nH\n0\n2\n"
+                            "2 4 4 1 1 1 mag 0.8\n6 4 4 1 1 1 mag -0.8\n")
+            g = System(case)
+            sym = Symmetry(g, load_orbitals(g.orbitals), GridDomain(g.mesh), 1)
+            self.assertTrue(any(op.flip and np.allclose(op.t, [.5, 0, 0]) for op in sym.ops))
+            up, down = compare(case)["spin_density"]
+            self.assertGreater(abs(up-down).max(), .01)
+            np.testing.assert_allclose(up, np.roll(down, g.mesh[0]//2, axis=0), atol=1.e-12)
+            if find_spec("pylri"):
+                path = case/"INPUT"
+                path.write_text(path.read_text().replace("dft_functional lda", "dft_functional hse")
+                                .replace("mixing_beta 0.5", "mixing_beta 0.7")
+                                +"exx_c_threshold 0\nexx_v_threshold 0\n")
+                compare(case)
+
     @unittest.skipUnless(find_spec("pylri"), "requires pylri")
     def test_exchange(self):
         with TemporaryDirectory() as tmp:
