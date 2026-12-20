@@ -46,6 +46,7 @@ class Density:
     def __init__(self, orbitals, coeff, occupation):
         g, grid = orbitals.g, orbitals.grid
         self.p, self.blocks = None, []
+        self.kdm = []
 
         def contract(component):
             if orbitals.gamma and not g.cal_force:
@@ -59,6 +60,8 @@ class Density:
         fields = []
         for c, f in zip(coeff, occupation):
             dm = weighted_matrix(c, f, g.weights)
+            if g.alpha:
+                self.kdm.append(dm/g.weights[:, None, None])
             if g.cal_force and not orbitals.comm.rank:
                 # Only the owner of the two-centre tables needs P(k).
                 self.p = dm if self.p is None else self.p+dm

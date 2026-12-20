@@ -13,6 +13,9 @@ class SCFBands:
         if ns not in (1, 2):
             raise ValueError("Expected scalar or collinear orbitals")
         self.functional = str(state["functional"])
+        self.exchange = {key: np.asarray(state[key]).item() for key in state
+                         if key.startswith(("exx_", "lcao_")) and key != "exx_Ry"}
+        self.auxiliary = list(map(Path, state.get("auxiliary_files", ())))
         self.k = np.asarray(state["kpoints"])
         self.weights = np.asarray(state["weights"])
         self.mesh = tuple(map(int, state["mesh"]))

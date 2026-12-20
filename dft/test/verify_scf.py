@@ -54,6 +54,11 @@ def prepare(case, name, pp_orb=None, *, forces=False):
                           nx=64, ny=64, nz=64, mixing_beta=.4)
     if name == "al":
         fields.update(nbands=10, smearing_method="fd", smearing_sigma=.025)
+    if name in ("hf", "pbe0", "hse"):
+        fields.update(dft_functional=name, nbands=6, exx_real_number=1, exx_separate_loop=0,
+                      exx_ccp_rmesh_times=1.5, exx_c_threshold=0, exx_v_threshold=0,
+                      exx_dm_threshold=0, exx_c_grad_threshold=0, exx_v_grad_threshold=0,
+                      mixing_beta=.4, gamma_only=int(name == "pbe0"))
     fields.update(suffix="test", pseudo_dir=pp, orbital_dir=pp, scf_thr="1e-10",
                   out_wfc_lcao=1, out_chg="1 12", ks_solver="scalapack_gvx")
     if forces:
@@ -62,6 +67,12 @@ def prepare(case, name, pp_orb=None, *, forces=False):
     (case/"INPUT").write_text(data)
     for f in ("KPT", "STRU"):
         (case/f).write_bytes((source/f).read_bytes())
+    if name in ("hf", "pbe0", "hse"):
+        path = case/"STRU"
+        path.write_text(path.read_text().replace("PBE2PZ", "PBE").replace("1s.orb", "2s1p.orb")
+                        .replace("4.760420985697", "4.96"))
+        if name != "pbe0":
+            (case/"KPT").write_text("K_POINTS\n0\nGamma\n3 1 1 0 0 0\n")
     if name == "h-spin":
         head = (case/"STRU").read_text().split("Cartesian")[0]
         head = head.replace("1s.orb", "2s1p.orb").replace("PBE2PZ", "PBE")
@@ -121,6 +132,9 @@ def compare(work, name, comm, device, libxc, pp_orb=None, *, forces=False):
     if "#SCF IS CONVERGED#" not in log:
         raise RuntimeError(f"Unconverged ABACUS reference for {name}")
     energy = float(re.findall(r"^\s*E_KohnSham\s+(\S+)", log, re.MULTILINE)[-1])
+    if data["exx_alpha"]:
+        exx = float(re.findall(r"^\s*E_exx\s+(\S+)", log, re.MULTILINE)[-1])
+        np.testing.assert_allclose(data["exx_Ry"], exx, atol=1e-6, rtol=0)
     k, w = read_k_mesh(out)
     dk = k-data["kpoints"]
     np.testing.assert_allclose(dk, np.rint(dk), atol=1e-8, rtol=0)
@@ -207,10 +221,13 @@ if __name__ == "__main__":
     parser.add_argument("--spin", action="store_true", help="Include collinear H3 and spin-constrained PBE hydrogen")
     parser.add_argument("--forces", action="store_true", help="Check forces and displace Si off symmetry")
     parser.add_argument("--soc", action="store_true", help="Check spinor H3 and fully relativistic silicon")
+    parser.add_argument("--hybrid", action="store_true", help="Check HF, PBE0 and HSE on stretched hydrogen")
     args = parser.parse_args()
     cases = CASES + (("si-core", "al") if args.nlcc_pp_orb else ())
     if args.spin:
         cases += ("h3", "h-spin")
+    if args.hybrid:
+        cases += ("hf", "pbe0", "hse")
     if args.soc:
         cases += ("h3-y", "si-soc-gamma", "si-soc")
         if args.nlcc_pp_orb:

@@ -72,6 +72,8 @@ class FiniteQTDA:
             raise ValueError("Select an RPA, LDA, PBE, HF or HSE kernel")
         if self.kernel in ("hf", "hse") and g.functional != self.kernel:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
+        if self.kernel in ("hf", "hse") and getattr(g, "nspin", 1) == 2:
+            raise ValueError("Hybrid LR currently requires a closed shell")
         self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
         self.fx = self.gga = self.exchange = self.xc = None
         self.spin_blocks = []

@@ -107,7 +107,8 @@ class PeriodicOrbitals(ScalarOrbitals):
         self.mesh, self.cutoff = bands.mesh, bands.cutoff
         self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
         self.symbols, self.upf, self.orbital_files = bands.symbols, bands.upf, bands.orbital_files
-        self.auxiliary = []
+        self.input.update(bands.exchange)
+        self.auxiliary = bands.auxiliary
         self.basis = load_orbitals(self.orbital_files)
         self.channels = [self.basis.orbital_indices(it) for it in self.species]
         self.k, self.weights = bands.k, bands.weights

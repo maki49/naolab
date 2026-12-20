@@ -38,7 +38,7 @@ def _symmetric_product(packed, vector):
 
 class SpinorXC:
     """Local spin frame for n,mx,my,mz. Return V I + B.sigma in Ry."""
-    def __init__(self, fields, core, fft, functional, library=None, *, axis=None):
+    def __init__(self, fields, core, fft, functional, library=None, *, axis=None, alpha=0., omega=.11):
         n, m = fields[0]+core, fields[1:]
         length = np.linalg.norm(m, axis=0)
         if axis is not None:
@@ -49,7 +49,7 @@ class SpinorXC:
         n = abs(n)
         length = np.clip(length, -n, n)
         split = .5*np.stack((n+length, n-length))
-        xc = LocalXC(split, fft, functional, library)
+        xc = LocalXC(split, fft, functional, library, alpha=alpha, omega=omega)
         self.eps = xc.eps
         self.v = np.empty_like(fields)
         self.v[0] = .5*(xc.v[0]+xc.v[1])
@@ -58,16 +58,22 @@ class SpinorXC:
 
 class LocalXC:
     """Input and potential have shape (nspin, nx_local, ny, nz). Include frozen cores in rho."""
-    def __init__(self, rho, fft, functional, library=None, *, response=False):
+    def __init__(self, rho, fft, functional, library=None, *, response=False, alpha=0., omega=.11):
         self.nspin = len(rho)
-        self.gga = functional == "pbe"
+        self.gga = functional in ("pbe", "pbe0", "hse")
         self.kernel = None
+        if response and functional not in ("lda", "pbe"):
+            raise ValueError("LocalXC response requires LDA or PBE")
+        if functional == "hf":
+            self.eps = np.zeros_like(rho[0])
+            self.v = np.zeros_like(rho)
+            return
         if self.gga:
             self.grad = np.array([_gradient(fft, r).real for r in rho])
         if self.nspin == 1:
             r = rho[0]
             sigma = _dot(self.grad[0], self.grad[0]) if self.gga else None
-            eps, vr, vs = ground_state_xc(abs(r), sigma, functional, library)
+            eps, vr, vs = ground_state_xc(abs(r), sigma, functional, library, alpha=alpha, omega=omega)
             if self.gga:
                 vr = gga_potential(r, self.grad[0], sigma, (vr, vs),
                                    lambda flux: _divergence(fft, flux).real)
@@ -85,7 +91,7 @@ class LocalXC:
                 a, b = self.grad
                 sigma = np.stack((_dot(a, a), _dot(a, b), _dot(b, b)), -1)
             eps, vr, *rest = collinear_xc(np.moveaxis(rho, 0, -1), sigma, functional, library,
-                                          order=2 if response else 1)
+                                          order=2 if response else 1, alpha=alpha, omega=omega)
             self.v = 2*np.moveaxis(vr, -1, 0)
             if self.gga:
                 self.vs = rest.pop(0)
