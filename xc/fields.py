@@ -74,6 +74,8 @@ class LocalXC:
             r = rho[0]
             sigma = _dot(self.grad[0], self.grad[0]) if self.gga else None
             eps, vr, vs = ground_state_xc(abs(r), sigma, functional, library, alpha=alpha, omega=omega)
+            if functional == "hse":
+                vs = np.where((abs(r) > 1.e-6) & (sigma > 1.e-20), vs, 0.)
             if self.gga:
                 vr = gga_potential(r, self.grad[0], sigma, (vr, vs),
                                    lambda flux: _divergence(fft, flux).real)
@@ -92,6 +94,15 @@ class LocalXC:
                 sigma = np.stack((_dot(a, a), _dot(a, b), _dot(b, b)), -1)
             eps, vr, *rest = collinear_xc(np.moveaxis(rho, 0, -1), sigma, functional, library,
                                           order=2 if response else 1, alpha=alpha, omega=omega)
+            if functional == "hse":
+                # Match ABACUS cal_sgn_vxc. At stationary points Libxc's
+                # screened-exchange v_sigma can amplify FFT rounding noise
+                # into a spurious symmetry-breaking magnetic field.
+                valid = rho.min(axis=0) > 1.e-10
+                eps = np.where(valid, eps, 0.)
+                vr = np.where(valid[..., None], vr, 0.)
+                active = (rho.min(axis=0) > 1.e-6) & (np.minimum(sigma[..., 0], sigma[..., 2]) > 1.e-20)
+                rest[0] = np.where(active[..., None], rest[0], 0.)
             self.v = 2*np.moveaxis(vr, -1, 0)
             if self.gga:
                 self.vs = rest.pop(0)
