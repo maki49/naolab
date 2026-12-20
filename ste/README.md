@@ -52,7 +52,7 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 
 含 SOC 时，`GWScreening` 自动选择 `spinor` 通道。`ExcitonSector.from_bse` 使用一套旋量带和一组 `X[root,k,v,c]` 振幅。`PeriodicOrbitals.from_scf` 返回的 `psi` 为 `(k, 2, grid, band)`，载流子密度在每个旋量分量内先相干叠加各 $Q$ 的贡献，再对两个分量的概率求和。只做耦合投影时可将 `gw.g` 传给 `from_bse`，省去实空间采样。
 
-**本仓库 DFPT 尚未生成 SOC 电声耦合。** 旋量计算应跳过上面的 `GroundState.from_scf`，给 `from_dfpt(roots, responses)` 提供外部同规范的旋量电声矩阵元及声子数据。每个 $q$ 的字典沿用 [`calculate`](../dfpt/src/run.py) 的字段，设 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。其中每个带间矩阵元已经包含两个旋量分量，不能再添加自旋通道轴或简并因子。
+对保持时间反演的非磁绝缘体，可将上例的输入换成 [Si SOC 全带算例](../dfpt/examples/si-soc)，让 GW–BSE 和 [DFPT](../dfpt/README.md#非磁-soc) 共用同一次 SCF 的旋量波函数。每个 $q$ 的 [`calculate`](../dfpt/src/run.py) 结果保留 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。每个矩阵元已经包含两个旋量分量，无需额外的自旋轴或简并因子。该算例的粗网格会产生负的 BSE 激发能，仅用于检验投影与自洽接口。
 
 ## 直接输入模型
 

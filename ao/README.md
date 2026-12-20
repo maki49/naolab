@@ -64,7 +64,17 @@ D_{pp'}=D_{pp'}^{\rm UPF}\,\Pi_j,\qquad
 \Pi_{l-1/2}=\frac{l I-\boldsymbol\sigma\cdot\mathbf L}{2l+1}.
 $$
 
-`angular_projector` 按 ABACUS 的实球谐顺序 $0,+1,-1,\ldots$ 旋转 $\mathbf L$。$V_{\rm nl}=\sum_I\tilde B_I D_I \tilde B_I^\dagger$。求力时 $S,T$ 直接与自旋迹收缩，非局域项先算 $P\tilde B_I D_I$ 再取自旋迹与 $\partial B_I$ 收缩，保留了自旋翻转项。速度对易子与有限 $q$ 响应导数仍用标量投影子。
+`angular_projector` 按 ABACUS 的实球谐顺序 $0,+1,-1,\ldots$ 旋转 $\mathbf L$。$V_{\rm nl}=\sum_I\tilde B_I D_I \tilde B_I^\dagger$。求力时 $S,T$ 直接与自旋迹收缩，非局域项先算 $P\tilde B_I D_I$ 再取自旋迹与 $\partial B_I$ 收缩，保留了自旋翻转项。速度对易子仍用标量投影子。
+
+[`BlochIntegrals.derivative`](two_center.py) 复用 pyabacus 的 `calculate_batch(..., cal_grad=True)` 计算空间导数。令 $K=[k+q]$，$\partial$ 只移动第 $I$ 个投影子中心，固定轨道上的非局域扰动为
+
+$$
+\delta V_{\rm nl}(K,k)=
+(\partial\tilde B_I(K))D_I\tilde B_I(k)^\dagger
++\tilde B_I(K)D_I(\partial\tilde B_I(k))^\dagger .
+$$
+
+移动轨道上的 $\delta(T+V_{\rm nl})$ 还包含 bra 和 ket 中心的移动项。旋量表返回的 $\delta S$、$\delta(T+V_{\rm nl})$ 和 $\delta V_{\rm nl}$ 均按先自旋后空间轨道排列，缓存的投影子重叠及其空间导数保留原来的空间维度。
 
 ## 格点积分
 

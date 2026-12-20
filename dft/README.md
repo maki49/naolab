@@ -54,7 +54,7 @@ print(phonons["signed_frequency_THz"])
 
 [共用入口](../io/scf.py)复用 SCF 的能带、系数、占据、几何和网格。两个求解器仍按结果中保存的绝对路径读取 `.orb` 和 UPF 来初始化积分，无需写出或重读 `OUT.*`。同样可以传入 `np.load("scf.npz", allow_pickle=False)` 的结果。多次计算不同 $q$ 时，复用 `PeriodicOrbitals.from_scf(state)` 或 `GroundState.from_scf(state)`。LR 可用 MPI 切分格点，DFPT 在单进程内计算。MPI 基态完成后，可让 rank 0 单独进入 DFPT。
 
-两个入口都检查基态收敛、绝缘带隙、每个自旋通道内的整数占据和空带，并要求 $k\mapsto k+q$ 保持采样权重。DFPT 还要求 `nbands=nao`。这两个响应入口暂不接受旋量基态，也不计算金属费米面响应和自旋翻转。H₃ 是非平衡的回归构型，可出现虚频。
+两个入口都检查基态收敛、绝缘带隙、整数占据和空带，并要求 $k\mapsto k+q$ 保持采样权重。DFPT 需要全带基态，标量和共线每通道 `nbands=nao`，[非磁 SOC](../dfpt/README.md#非磁-soc) 需要 `nbands=2*nao`。`FiniteQTDA` 仍限标量和共线自旋守恒跃迁。两个入口均不计算金属费米面响应。H₃ 是非平衡的回归构型，可出现虚频。
 
 ## 输入与范围
 

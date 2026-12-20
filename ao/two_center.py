@@ -245,10 +245,11 @@ class BlochIntegrals:
     """Cache S, T and AO–projector factors at each k for arbitrary pairs (K,k).
 
     ds and dt are unmasked ket-centre derivatives, the negative of the spatial gradient.
+    For spinors the AO labels, gradients and projector overlaps stay spatial.
+    S, T and the returned operators have spin-major rows and columns.
     """
     def __init__(self, tables, lattice, sites, species, kpoints):
-        if tables.spinor:
-            raise ValueError("Bloch response derivatives require scalar projectors")
+        self.spinor = tables.spinor
         channels = [tables.orbitals[it] for it in species]
         self.offsets = np.cumsum([0, *map(len, channels)])
         self.slices = _atom_slices(self.offsets)
@@ -261,29 +262,40 @@ class BlochIntegrals:
         for u, v, args in _ao_blocks(tables.basis, lattice, sites, species, kpoints, channels, self.slices):
             self.s[:, u, v], self.ds[:, :, u, v] = bloch_block(tables.s, *args)
             self.t[:, u, v], self.dt[:, :, u, v] = bloch_block(tables.t, *args)
+        self.s, self.t = self.lift(self.s), self.lift(self.t)
         selected = list(zip(self.slices, channels))
         self.projectors = list(_projector_blocks(tables, lattice, sites, species, kpoints, selected, nao))
+
+    def lift(self, matrix):
+        """Represent a spin-independent matrix in the same basis as S and T."""
+        return spin_diagonal(matrix) if self.spinor else matrix
 
     def nonlocal_matrix(self, k):
         """Return the ionic AO matrix Vnl(k) = sum_a B_a(k) D_a B_a(k)^H, in Ry."""
         matrix = np.zeros_like(self.s[k])
         for b, _, coupling in self.projectors:
-            matrix += _kb_matrix(b[k], coupling)
+            matrix += _kb_matrix(self.lift(b[k]), coupling)
         return matrix
 
     def derivative(self, k, K, atom, axis):
         """Return moving dS, moving d(T+Vnl), and fixed-AO dVnl, with bra K and ket k."""
         mask = self.atoms == atom
         def moving(grad):
-            return grad[K, axis]*mask[None, :] - grad[k, axis]*mask[:, None]
+            return self.lift(grad[K, axis]*mask[None, :] - grad[k, axis]*mask[:, None])
         ds = moving(self.ds)
         core = moving(self.dt)
         fixed = np.zeros_like(ds)
+        if self.spinor:
+            mask = np.tile(mask, 2)
         for j, (b, db, coupling) in enumerate(self.projectors):
+            # Only B and dB are spin diagonal. D can mix both spin components.
+            dk = self.lift(db[k, axis]) @ coupling
+            dK = self.lift(db[K, axis]) @ coupling
+            bk, bK = self.lift(b[k]), self.lift(b[K])
             if j == atom:
-                fixed += db[K, axis] @ coupling @ b[k].conj().T + b[K] @ coupling @ db[k, axis].conj().T
-            core -= mask[:, None] * (db[k, axis] @ coupling @ b[k].conj().T)
-            core -= (b[K] @ coupling @ db[K, axis].conj().T) * mask[None, :]
+                fixed += dK @ bk.conj().T + bK @ dk.conj().T
+            core[mask, :] -= dk[mask] @ bk.conj().T
+            core[:, mask] -= bK @ dK[mask].conj().T
         return ds, core + fixed, fixed
 
 

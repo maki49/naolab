@@ -13,7 +13,7 @@ from .fields import FourierGrid
 
 @dataclass
 class Response:
-    """For collinear spin all five electronic arrays have an extra leading spin axis."""
+    """Only collinear spin has a channel axis. Spinor dp and dw have spin-major AO axes."""
     D: np.ndarray                # (k, final band m, initial band n), Ry/Bohr
     dp: np.ndarray               # (k, final AO, initial AO)
     dw: np.ndarray               # energy-weighted density matrix, Ry/Bohr
@@ -80,14 +80,14 @@ class WaveVector:
         self.core = CoreCharge(self.fft, ground.volume, ground.upf, ground.rcut) if ground.nlcc else None
 
     def density(self, dp):
-        if self.g.nspin == 1 and dp.ndim == 3:
+        if self.g.nchannels == 1 and dp.ndim == 3:
             return self.density(dp[None])[0]
         g = self.g
         return np.array([sum(g.weights[k]*density_pair(g.chi[K], block[k], g.chi[k])
-                             for k, K in enumerate(self.partner)) for block in dp])
+                             for k, K in enumerate(self.partner)) for block in g.charge_matrix(dp)])
 
     def normalize_response(self, density):
-        if self.g.nspin == 1 and density.ndim == 1:
+        if self.g.nchannels == 1 and density.ndim == 1:
             return self.normalize_response(density[None])[0]
         result = np.empty_like(density)
         for i, ch in enumerate(self.g.channels):
@@ -104,15 +104,18 @@ class WaveVector:
 
     def project_field(self, field):
         g = self.g
-        return np.array([project_field(g.chi[K], field, g.chi[k], g.dv) for k, K in enumerate(self.partner)])
+        local = np.array([project_field(g.chi[K], field, g.chi[k], g.dv) for k, K in enumerate(self.partner)])
+        return g.ints.lift(local)
 
     def response_potential(self, density, ionic, kb, core=0.):
         """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
         g = self.g
-        if g.nspin == 1 and density.ndim == 1:
+        if g.nchannels == 1 and density.ndim == 1:
             field, b = self.response_potential(density[None], ionic, kb, core)
             return field[0], b[0]
-        dvxc = g.xc.apply((density+core/g.nspin).reshape(g.xc.v.shape), self.fft)
+        # Static displacements preserve time reversal in a nonmagnetic spinor
+        # ground state. Only the charge responds, including for a complex q mode.
+        dvxc = g.xc.apply((density+core/g.nchannels).reshape(g.xc.v.shape), self.fft)
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
         return field, kb + np.array([self.project_field(v) for v in field])
 
@@ -126,8 +129,8 @@ class WaveVector:
         ionic = self.fft.ionic_derivative(self.shells[g.species[atom]], g.sites[atom], axis)
         s = np.empty_like(g.ints.s)
         fixed = np.empty_like(s)
-        moving = np.empty((g.nspin, *s.shape), complex)
-        basis_density = np.zeros((g.nspin, g.chi.shape[1]), complex)
+        moving = np.empty((g.nchannels, *s.shape), complex)
+        basis_density = np.zeros((g.nchannels, g.chi.shape[1]), complex)
         dc = 0.
         if self.core is not None:
             dc = self.core.derivative(g.sites[atom], g.species[atom], axis).ravel()
@@ -136,10 +139,11 @@ class WaveVector:
             eta_plus = -g.grad[K, axis] * mask
             eta_minus = -g.grad[k, axis] * mask
             for i, ch in enumerate(g.channels):
-                basis_density[i] += g.weights[k] * (density_pair(eta_plus, ch.p[k], g.chi[k])
-                                                    + density_pair(g.chi[K], ch.p[K], eta_minus))
-                moving[i, k] = (core - fixed[k] + project_field(eta_minus, ch.v, g.chi[k], g.dv)
-                                + project_field(g.chi[K], ch.v, eta_plus, g.dv))
+                basis_density[i] += g.weights[k] * (density_pair(eta_plus, ch.p_charge[k], g.chi[k])
+                                                    + density_pair(g.chi[K], ch.p_charge[K], eta_minus))
+                local = (project_field(eta_minus, ch.v, g.chi[k], g.dv)
+                         + project_field(g.chi[K], ch.v, eta_plus, g.dv))
+                moving[i, k] = core - fixed[k] + g.ints.lift(local)
         n0 = self.normalize_response(basis_density)
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)

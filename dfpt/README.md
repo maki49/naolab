@@ -6,7 +6,22 @@
 
 [`GroundState.from_scf(state)`](src/ground.py) 直接接收 [DFT 自洽结果](../dft/README.md#内存接口)，再调用 `calculate(ground, q)` 或 `WaveVector(ground, q).solve(atom, axis)`。需要完整基组中的全部能带、各自旋通道的整数占据和绝缘带隙。
 
-内存入口支持标量或共线的 LDA 和 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。`D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量情形省略自旋轴。动力学矩阵由所有自旋通道的力共同决定。
+内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA 与 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
+
+## 非磁 SOC
+
+从仓库根目录运行[全相对论 Si 算例](examples/si-soc)。它使用 $3\times1\times1$ 完整 $k$ 网格、26 个空间轨道和 52 条旋量带，其中 8 条占据。已有的 [DFT Γ 点示例](../dft/examples/si-soc) 只求了 16 条带，不能直接用于全带 DFPT。
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv/bin/python -m dft dfpt/examples/si-soc --output si-soc.npz
+.venv/bin/python -m dfpt.run si-soc.npz --q 1/3 0 0 --output si-soc-q3.npz
+```
+
+- [基态](src/ground.py)要求 `nspin 4`、`nbands` 等于空间轨道数的两倍，每条带占据 0 或 1。使用完整的时间反演对称网格，$k$、$-k$ 和 $k+q$ 的权重相同。程序检查局域磁化密度（如有）和占据态密度矩阵的时间反演关系。磁性旋量和破坏时间反演的采样不在支持范围内。
+- [双中心位移导数](../ao/README.md#全相对论投影子)保留全相对论投影子耦合的非对角自旋块。[Sternheimer 求解器](src/response.py) 把两个旋量分量作为一套广义本征问题，$\delta P,\delta W$ 的两个矩阵轴均按 `(spin, AO)` 排列。超胞力的相应轴为 `(spin, cell, AO)`。
+- 实静态位移保持时间反演，局域磁化响应为零。对 $\delta P$ 求自旋迹，加上轨道随动项得到 $\delta n$。Hartree 只用价电荷，单通道 XC 核作用于 $\delta n+\delta n_{\rm core}$，PBE 保留有限 $q$ 的梯度项。标量局域势进入两个自旋对角块。非局域扰动和[力响应](src/phonons.py)仍使用完整旋量矩阵。
+- 输出 `nspin=4`，`D_Ry_per_bohr` 和 `g_Ry` 的形状分别为 `(2,3,3,52,52)` 和 `(6,3,52,52)`。与 [GW–BSE 和 STE](../ste/README.md#从-tda-和-dfpt-开始) 联算时，使用 `run_scf("dfpt/examples/si-soc", project_vxc=True)` 的同一份结果，保证简并带的规范一致。
 
 ## 输入与运行
 
@@ -55,6 +70,22 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 标量局域势力 `Gint_fvl` 接受调用方的密度矩阵 $P$，依次计算 $V\phi\,\Delta v$、$(V\phi\,\Delta v)P$，再与 $\nabla\phi$ 点乘并累加到各原子的三个力分量。密度矩阵的数值可以更换，但这一步已经消去了两个 AO 指标。需要一阶 Hamiltonian 的 AO 移动项时，`Gint_dvlocal(full_triangle=true)` 保留两个 AO 指标，对三个方向分别给出 $\langle\phi_{i0}|V|\nabla_\alpha\phi_{j\mathbf R}\rangle$。轨道中心移动导数有 $\partial_{\tau_\alpha}\phi=-\nabla_\alpha\phi$。原子位移引起的势自身变化 $\langle\phi_{i0}|\delta V|\phi_{j\mathbf R}\rangle$ 是另一项。
 
 可以在同一个 `grid` 上调用 `J = grid.cal_gint_dvlocal(V)` 和 `F = grid.cal_gint_fvl(V, P)`。`J` 的三行各自沿用 `block_layout`，`F` 的行按输入原子排序。两个自旋通道时给 `V` 和 `P` 各增加长度为 2 的首轴，返回两通道之和。一般有向 $P$ 给出两倍 ket 侧收缩，对称 $P$ 给出完整的固定势 AO 力。[格点算例](../grid_integrals.py)在同一体系逐原子对照这两种收缩。CUDA 积分器的 `fvl` 在设备上执行，`dvlocal` 使用原生 CPU 内核。[力收缩](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_fvl.cpp#L65-L79) · [单侧 AO 梯度积分](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_dvlocal.cpp#L46-L54) · [按移动原子组装](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_lcao/module_operator_lcao/veff_dh.cpp#L70-L87)
+
+## Si SOC 验收
+
+[单元测试](test/test_spinor.py)检查任意简并自旋基下的闭壳层极限、磁性输入拦截、全相对论 Si 的力常数和正负 $q$ 顶角的共轭关系。[有限位移脚本](test/verify_soc.py)对第二个 Si 原子沿 $x$ 方向施加 $q=(1/3,0,0)$ 的余弦位移，独立求解两个 $3\times1\times1$ 超胞 SCF。把密度、局域势和力投影回 $+q$，将超胞矩阵变换到 $(k+q,k)$ 块。计算固定轨道顶角时只移动投影子中心，用重叠积分值做差分。
+
+```bash
+.venv/bin/python -m unittest dfpt.test.test_response dfpt.test.test_spinor
+.venv/bin/python -m dfpt.test.verify_soc
+```
+
+默认步长 $10^{-4}$ Bohr。下表给出一个位移方向上所有 $k$ 点和矩阵元素的最大绝对误差。第二行使用外部 ABACUS 测试数据，可用 `--upf /path/to/Si_dojo_soc.upf` 复算。粗网格用于验证导数，计算材料性质需另做收敛测试。
+
+| Si 赝势 | $\delta P$ | $\delta W$ | $D$ (Ry/Bohr) | 力常数列 (Ry/Bohr²) |
+|---|---:|---:|---:|---:|
+| `Si_ONCV_PBE_FR-1.1.upf` | $5.04\times10^{-8}$ | $2.08\times10^{-8}$ | $1.65\times10^{-7}$ | $1.86\times10^{-7}$ |
+| `Si_dojo_soc.upf`，含 NLCC | $3.20\times10^{-8}$ | $1.41\times10^{-8}$ | $7.46\times10^{-8}$ | $8.46\times10^{-8}$ |
 
 ## H₂ 验收
 

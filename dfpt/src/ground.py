@@ -9,6 +9,7 @@ from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamm
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
 from ao import BlochIntegrals, TwoCenter, density_pair, project_field, sample_bloch
+from ao.spinor import spin_trace
 from xc.core import CoreCharge
 from xc.fields import LocalXC
 from .fields import FourierGrid
@@ -25,12 +26,12 @@ class GroundState:
 
     @classmethod
     def from_scf(cls, state, libxc=None):
-        """Reuse converged full-band arrays from run_scf, including both collinear channels."""
+        """Reuse full-band scalar, collinear or time-reversal invariant spinor SCF arrays."""
         return cls(SCFBands(state), libxc)
 
     def _from_memory(self, bands):
-        if bands.nspin == 4:
-            raise ValueError("DFPT does not yet support spinor perturbations")
+        if bands.nspin == 4 and np.max(abs(getattr(bands, "magnetization_density", 0.))) > 1e-8:
+            raise ValueError("Spinor DFPT requires a nonmagnetic ground state with zero local magnetization")
         if bands.functional not in ("lda", "pbe"):
             raise ValueError("DFPT currently requires a semilocal ground state")
         self.nspin, self.nlcc, self.functional = bands.nspin, bands.nlcc, bands.functional
@@ -40,6 +41,9 @@ class GroundState:
         self.upf, self.orbitals = bands.upf, bands.orbital_files
         self.cutoff, self.rcut = bands.cutoff, bands.rcut
         self.c, self.e, self.counts = bands.c, bands.e, bands.counts
+        if self.nspin == 4:
+            # One band manifold, with spin-major AO rows in the Sternheimer equation.
+            self.c = self.c.reshape(len(self.k), -1, self.e.shape[-1])
 
     def _from_files(self, case):
         self.nspin, self.nlcc, self.functional = 1, False, "lda"
@@ -94,32 +98,56 @@ class GroundState:
         self.counts = [self.no]
 
     def pack(self, values):
-        """Preserve scalar shapes while keeping spin as the leading axis for nspin=2."""
-        return values[0] if self.nspin == 1 else np.stack(values)
+        """Only collinear spin has a separate channel axis."""
+        return values[0] if self.nchannels == 1 else np.stack(values)
 
     def split(self, value):
-        return value[None] if self.nspin == 1 else value
+        return value[None] if self.nchannels == 1 else value
+
+    def charge_matrix(self, p):
+        """Trace spinor components only when contracting a spin-independent operator."""
+        return spin_trace(p) if self.spinor else p
+
+    def _check_time_reversal(self, p):
+        """Check the occupied projector, independent of Kramers-pair gauge and SCF metadata."""
+        n = p.shape[-1]//2
+        for k, point in enumerate(self.k):
+            delta = self.k + point
+            hits = np.flatnonzero(np.max(abs(delta-np.rint(delta)), axis=1) < 3e-8)
+            if len(hits) != 1 or abs(self.weights[k]-self.weights[hits[0]]) > 1e-10:
+                raise ValueError("Spinor DFPT requires one equally weighted -k partner for each k")
+            # Theta = i sigma_y K in the real spatial AO basis.
+            pk = p[k]
+            reversed_p = np.block([[pk[n:, n:], -pk[n:, :n]], [-pk[:n, n:], pk[:n, :n]]]).conj()
+            if not np.allclose(p[hits[0]], reversed_p, rtol=1e-7, atol=1e-8):
+                raise ValueError("Spinor DFPT requires a time-reversal invariant occupied subspace")
 
     def _build(self):
+        self.spinor = self.nspin == 4
+        self.nchannels = 2 if self.nspin == 2 else 1
         if self.c.shape[-2] != self.c.shape[-1]:
-            raise ValueError("DFPT requires all LCAO bands (nbands=nao)")
+            raise ValueError("DFPT requires all LCAO bands (nbands=nao per channel or 2*nao for spinors)")
         self.volume = abs(np.linalg.det(self.lattice))
         self.basis = load_orbitals(self.orbitals)
         # Two-center tabulation resamples its radial functions. Keep Gint's mesh intact.
-        self.tables = TwoCenter(load_orbitals(self.orbitals), self.upf)
+        self.tables = TwoCenter(load_orbitals(self.orbitals), self.upf, spinor=self.spinor)
         self.ints = BlochIntegrals(self.tables, self.lattice, self.sites, self.species, self.k)
         self.chi, self.grad, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis, self.mesh, self.k)
-        if self.c.shape[-1] != self.chi.shape[2]:
+        if self.c.shape[-1] != self.ints.s.shape[-1] or self.chi.shape[2] != len(self.ints.atoms):
             raise ValueError("SCF band count differs from the AO basis size")
         self.channels = []
-        d = 2//self.nspin
+        d = 2 if self.nspin == 1 else 1
         for c, e, n in zip(self.split(self.c), self.split(self.e), self.counts):
             o = c[:, :, :n]
             p = d*o @ o.conj().transpose(0, 2, 1)
             w = d*(o*e[:, None, :n]) @ o.conj().transpose(0, 2, 1)
-            rho = sum(weight*density_pair(a, dm, a).real for weight, a, dm in zip(self.weights, self.chi, p))
+            if self.spinor:
+                self._check_time_reversal(p)
+            p_charge = self.charge_matrix(p)
+            rho = sum(weight*density_pair(a, dm, a).real
+                      for weight, a, dm in zip(self.weights, self.chi, p_charge))
             norm = d*n/(self.dv*rho.sum()) if n else 1.
-            self.channels.append(SimpleNamespace(c=c, e=e, no=n, o=o, p=p, w=w, ne=d*n,
+            self.channels.append(SimpleNamespace(c=c, e=e, no=n, o=o, p=p, p_charge=p_charge, w=w, ne=d*n,
                                                  norm=norm, rho=norm*rho, ints=self.ints, degeneracy=d))
         self.ne = d*sum(self.counts)
         if abs(self.charges.sum()-self.ne) > 1e-7:
@@ -131,21 +159,22 @@ class GroundState:
         core = 0.
         if self.nlcc:
             core = CoreCharge(fft, self.volume, self.upf, self.rcut).density(self.sites, self.species)
-        self.xc = LocalXC(rho+core/self.nspin, fft, self.functional, self.libxc, response=True)
+        self.xc = LocalXC(rho+core/self.nchannels, fft, self.functional, self.libxc, response=True)
         common = ions.field.ravel() + fft.hartree(rho.sum(axis=0)).real
         self.metric_error = self.ks_error = 0.
         for ch, vxc in zip(self.channels, self.xc.v):
             ch.v = common + vxc.ravel()
             ch.h = np.empty_like(self.ints.s)
             for k, c in enumerate(ch.c):
-                h = self.ints.t[k] + project_field(self.chi[k], ch.v, self.chi[k], self.dv)
+                local = project_field(self.chi[k], ch.v, self.chi[k], self.dv)
+                h = self.ints.t[k] + self.ints.lift(local)
                 h += self.ints.nonlocal_matrix(k)
                 ch.h[k] = h
                 s = self.ints.s[k]
                 self.metric_error = max(self.metric_error, np.max(abs(c.conj().T @ s @ c - np.eye(len(c)))))
                 self.ks_error = max(self.ks_error, np.max(abs(h @ c - (s @ c)*ch.e[k])))
-        self.no = self.counts[0] if self.nspin == 1 else np.array(self.counts)
-        if self.nspin == 1:
+        self.no = self.counts[0] if self.nchannels == 1 else np.array(self.counts)
+        if self.nchannels == 1:
             ch = self.channels[0]
             self.o, self.p, self.w, self.norm = ch.o, ch.p, ch.w, ch.norm
             self.rho, self.v, self.h = ch.rho, ch.v, ch.h

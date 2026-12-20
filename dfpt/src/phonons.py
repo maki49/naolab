@@ -60,20 +60,25 @@ class ForceResponse:
 
     def fold(self, blocks, partner):
         g = self.g
-        n = len(self.cells)*g.c.shape[-2]
+        npol = 2 if g.spinor else 1
+        nao = len(g.ints.atoms)
+        n = npol*len(self.cells)*nao
         result = np.zeros((len(self.super_k), n, n), complex)
         for k, K in enumerate(partner):
             phase = self.bloch[K, :, None] * self.bloch[k].conj()
-            result[self.groups[k]] += g.weights[k]*np.kron(phase, blocks[k])
+            # Each supercell axis is (spin, cell, spatial AO), as in two_center_force.
+            block = blocks[k].reshape(npol, nao, npol, nao)
+            folded = np.einsum("ij,satb->siatjb", phase, block, order="C")
+            result[self.groups[k]] += g.weights[k]*folded.reshape(n, n)
         return result
 
     def force(self, sites, p, w):
         g = self.g
-        if g.nspin == 1 and p.ndim == 3:
+        if g.nchannels == 1 and p.ndim == 3:
             p, w = p[None], w[None]
         grid = GridIntegrator(self.lattice, sites, self.species, g.basis, self.mesh)
         offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in self.species])
-        packed = [pack_density(grid, block, offsets, kpoints=self.super_k) for block in p]
+        packed = [pack_density(grid, block, offsets, kpoints=self.super_k) for block in g.charge_matrix(p)]
         rho = np.array([ao_density(grid, dm, symmetric=True, packed=True) for dm in packed])
         for r, ch in zip(rho, g.channels):
             if ch.ne:
@@ -82,7 +87,7 @@ class ForceResponse:
         ions = LocalIonicPotential(self.lattice, sites, self.species, self.mesh, g.upf,
                                    g.cutoff, pseudo_rcut=g.rcut)
         core = self.core.density(sites, self.species) if self.core is not None else 0.
-        xc = LocalXC(rho+core/g.nspin, self.fft, g.functional, g.libxc)
+        xc = LocalXC(rho+core/g.nchannels, self.fft, g.functional, g.libxc)
         common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
         force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
         for vxc, dm in zip(xc.v, packed):

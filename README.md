@@ -9,6 +9,6 @@ Python tools for numerical atomic orbitals, ground-state DFT and response calcul
 - [Velocity matrices](lr/README.md#velocity-matrices) in the atomic orbital and Kohn-Sham bases, with LibRPA export.
 - [Exciton polaritons](qed/README.md) in a photon-number basis at zero or finite momentum and in the real Gamma-point electron-photon Casida equation.
 - [Self-trapped excitons](ste/README.md) from finite-momentum TDA roots and phonons, including relaxation energies, Stokes shifts, displacements and carrier densities.
-- [Density functional perturbation theory](dfpt/README.md) for phonons and electron-phonon coupling at a chosen wave vector. LR-TDA and DFPT can read [SCF arrays in memory](dft/README.md#内存接口).
+- [Density functional perturbation theory](dfpt/README.md) for phonons and electron-phonon coupling at a chosen wave vector, including [nonmagnetic SOC](dfpt/examples/si-soc). LR-TDA and DFPT can read [SCF arrays in memory](dft/README.md#内存接口).
 - [Exact exchange](pybind11/README.md), forces and stress with LibRI or [LibGDLA](pybind11/LIBGDLA.md).
 - [Semilocal exchange-correlation kernels](xc/README.md) with Libxc and [linear and eigenvalue solvers](linalg/README.md) for response equations.

@@ -56,17 +56,22 @@ def calculate(ground, q, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_f
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", type=Path, help="ABACUS case containing INPUT, STRU and OUT.<suffix>")
+    parser.add_argument("case", type=Path, help="Full-band naolab SCF NPZ or scalar ABACUS output directory")
     parser.add_argument("--q", type=reduced_coordinate, nargs=3, required=True, metavar=("Q1", "Q2", "Q3"))
     parser.add_argument("--output", type=Path, required=True, help="Output NPZ")
-    parser.add_argument("--libxc", help="Path to a Libxc shared library providing Slater/PZ LDA")
+    parser.add_argument("--libxc", help="Path to a Libxc shared library")
     parser.add_argument("--tol", type=float, default=1e-9)
     parser.add_argument("--force-step", type=float, default=1e-3, help="Tangent differentiation step in Bohr")
     parser.add_argument("--max-cells", type=int, default=64, help="Largest diagonal supercell for force evaluation")
     parser.add_argument("--frequency-floor", type=float, default=1e-6, help="Minimum positive angular frequency in a.u. for g")
     parser.add_argument("--no-gamma-asr", action="store_true", help="Keep the raw translation drift at Gamma")
     args = parser.parse_args()
-    result = calculate(GroundState(args.case, args.libxc), args.q, tol=args.tol, force_step=args.force_step,
+    if args.case.is_file():
+        with np.load(args.case, allow_pickle=False) as state:
+            ground = GroundState.from_scf(state, args.libxc)
+    else:
+        ground = GroundState(args.case, args.libxc)
+    result = calculate(ground, args.q, tol=args.tol, force_step=args.force_step,
                        max_cells=args.max_cells, frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr)
     save_result(args.output, result)
     print(f"q = {result['q']}; signed frequencies (THz) = {result['signed_frequency_THz']}")
