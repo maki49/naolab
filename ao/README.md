@@ -14,7 +14,7 @@ python3 -m venv .venv
 
 已有 `~/pyabacus-int` 独立检出时，也可直接执行 `.venv/bin/python -m pip install "$HOME/pyabacus-int" 'scipy>=1.15'`。发行包名为 `pyabacus-int`，Python 中仍用 `import pyabacus`。旧版 `pyabacus` 占用相同的导入路径，迁移已有环境时先用 `.venv/bin/python -m pip uninstall pyabacus` 卸载旧包。算例通过相对链接复用子模块中的数据，两种安装方式都要初始化子模块。可用 `git submodule status` 查看仓库固定的版本。
 
-HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal、LibRI 和 LibComm。用下面的命令启用 `ModuleRI`，再按 [pylri 编译说明](../pylri/README.md#编译和验证) 安装交换收缩扩展。CUDA 格点积分可另加 `-Ccmake.define.PYABACUS_GINT_CUDA=ON`。
+HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal、LibRI 和 LibComm。用下面的命令启用 `ModuleRI`，再按 [pylri 编译说明](../pybind11/README.md#编译和验证) 安装交换收缩扩展。CUDA 格点积分可另加 `-Ccmake.define.PYABACUS_GINT_CUDA=ON`。
 
 ```bash
 .venv/bin/python -m pip install './pyabacus-int[mpi]' 'scipy>=1.15' \

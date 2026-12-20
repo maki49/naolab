@@ -1,14 +1,14 @@
 # 回归测试与算例数据
 
-先按 [AO 安装说明](../ao/README.md#安装) 初始化 `pyabacus-int` 子模块并安装积分库。下列命令从 naolab 根目录运行。`unittest discover` 收集 AO、DFT、DFPT 和 LR 的单元测试。DFT 测试需要 Libxc 动态库，并行测试需要 MPI 和 `mpi4py`。安装 [pylri](../pylri/README.md#编译和验证) 后单独运行其测试。
+先按 [AO 安装说明](../ao/README.md#安装) 初始化 `pyabacus-int` 子模块并安装积分库。下列命令从 naolab 根目录运行。`unittest discover` 收集 AO、DFT、DFPT 和 LR 的单元测试。DFT 测试需要 Libxc 动态库，并行测试需要 MPI 和 `mpi4py`。安装 [pylri](../pybind11/README.md#编译和验证) 后单独运行其测试。
 
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 .venv/bin/python -m pip install mpi4py
 .venv/bin/python -m unittest discover
 mpiexec -n 2 .venv/bin/python -m unittest dft.test.test_scf lr.test.test_parallel
-.venv/bin/python -m unittest discover -s pylri/tests
-mpiexec -n 2 .venv/bin/python -m unittest discover -s pylri/tests
+.venv/bin/python -m unittest discover -s pybind11/test
+mpiexec -n 2 .venv/bin/python -m unittest discover -s pybind11/test
 ```
 
 单进程运行会跳过需要其他 rank 的测试。激子特征标还需要 [stateid 的对称性依赖](../lr/FINITE_Q_TDA.md#运行)。独立数值对照的命令和误差见 [AO](../ao/README.md#数值对照)、[DFT](../dft/README.md#数值对照)、[LR](../lr/README.md#算例与参考计算) 和 [DFPT](../dfpt/README.md#h₂-验收)。

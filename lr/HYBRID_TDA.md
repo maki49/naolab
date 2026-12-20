@@ -25,7 +25,7 @@ done
 )
 ```
 
-`files` 是默认选项，读取单进程 ABACUS 写出的 `OUT.autotest/Cs` 和 `Vs`。每个泛函必须读取自己那次运行的积分，HF 使用全程裸库仑相互作用，HSE 使用 $\operatorname{erfc}(\omega r)/r$。`memory` 直接调用 `pyabacus.ModuleRI.generate_ri_integrals(..., derivatives=False)`，传同一结构、AO 文件、径向和拟合参数，得到的块字典直接交给 `RIExchange`。生成参考时可以给 `prepare_hybrid_water` 加 `--no-ri-output`，它会设置 `out_ri_cv 0`。此时直接运行 `--integrals memory` 即可。pybind11 模块的构建和块布局见 [pylri](../pylri/)。
+`files` 是默认选项，读取单进程 ABACUS 写出的 `OUT.autotest/Cs` 和 `Vs`。每个泛函必须读取自己那次运行的积分，HF 使用全程裸库仑相互作用，HSE 使用 $\operatorname{erfc}(\omega r)/r$。`memory` 直接调用 `pyabacus.ModuleRI.generate_ri_integrals(..., derivatives=False)`，传同一结构、AO 文件、径向和拟合参数，得到的块字典直接交给 `RIExchange`。生成参考时可以给 `prepare_hybrid_water` 加 `--no-ri-output`，它会设置 `out_ri_cv 0`。此时直接运行 `--integrals memory` 即可。pybind11 模块的构建和块布局见 [pylri](../pybind11/)。
 
 ### 只用 HF 或 HSE 基态求激发
 
@@ -70,7 +70,7 @@ mpiexec -n 2 .venv/bin/python -m lr.hybrid_tda . "$run_dir/hse_ks" \
   --solve-only --nvirt 2 --nroots 2 --libxc "$xc_lib"
 ```
 
-默认任务并行模式下，`WaterTDA(..., comm=...)` 接受 `mpi4py` 通信器，MPI 启动时默认使用 `COMM_WORLD`。通信器内所有 rank 使用相同输入调用 `solve()`，每个 rank 都得到按能量排序的根、振幅与残差，CLI 在 rank 0 打印结果。rank 0 只拟合或读取一次 $C,V$，再广播给各 rank。各 rank 保留完整格点、FFT 和自己的 `COMM_SELF` 交换上下文，可同时处理不同试探振幅。当跃迁数 $N<5n_\mathrm{roots}$ 时，各 rank 分担矩阵列，再由 rank 0 稠密对角化。更大的窗口由 rank 0 驱动预条件 LOBPCG，各 rank 分担试探列，返回前逐根检查真实残差。算子调用分摊到多个 rank，每个 rank 的内存仍须容纳完整 RI 积分和格点。[MPI 调度](src/parallel.py) · [交换接口](../pylri/README.md)
+默认任务并行模式下，`WaterTDA(..., comm=...)` 接受 `mpi4py` 通信器，MPI 启动时默认使用 `COMM_WORLD`。通信器内所有 rank 使用相同输入调用 `solve()`，每个 rank 都得到按能量排序的根、振幅与残差，CLI 在 rank 0 打印结果。rank 0 只拟合或读取一次 $C,V$，再广播给各 rank。各 rank 保留完整格点、FFT 和自己的 `COMM_SELF` 交换上下文，可同时处理不同试探振幅。当跃迁数 $N<5n_\mathrm{roots}$ 时，各 rank 分担矩阵列，再由 rank 0 稠密对角化。更大的窗口由 rank 0 驱动预条件 LOBPCG，各 rank 分担试探列，返回前逐根检查真实残差。算子调用分摊到多个 rank，每个 rank 的内存仍须容纳完整 RI 积分和格点。[MPI 调度](src/parallel.py) · [交换接口](../pybind11/README.md)
 
 使用 `--distributed` 时，同一通信器的 rank 合作计算一个试探振幅。Gint 和 LibRI 收发同一布局的局部 AO 子矩阵，内存路径按第一原子分区生成 RI 几何。[两种 MPI 模式](README.md#分布式网格ri-和-ao-矩阵)
 

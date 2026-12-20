@@ -4,14 +4,14 @@
 
 也可以从 [naolab 的 SCF 数组](../dft/README.md#内存接口)直接调用 `FiniteQTDA.from_scf(state, q)`。这条路径包括标量单重态和共线自旋守恒的 TDA，支持 $q=0$ 及有限 $q$。
 
-先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pylri/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
+先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
 ## 算例与参考计算
 
 | 入口 | 用途 |
 |---|---|
 | [有限 $q$ 的 LR-TDA 与激子特征标](FINITE_Q_TDA.md) | 从一份基态计算 $k\to[k+q]$ 单重态，直接将复振幅和轨道交给 stateid 分析 $q$ 小群。含 LiF 算例与原生超胞对照。 |
-| [pylri](../pylri/README.md) | 原生 LibRI 的实数 $\Gamma$ 点交换收缩。固定几何保存 $C,V$，每次传入有向 AO 跃迁密度，返回带符号的交换响应。 |
+| [pylri](../pybind11/README.md) | 原生 LibRI 的实数 $\Gamma$ 点交换收缩。固定几何保存 $C,V$，每次传入有向 AO 跃迁密度，返回带符号的交换响应。 |
 | [Si 原胞多 $k$ 点 LR-TDA](SI_MULTIK_TDA.md) | 逐 rank 与原生 $h(R)$ 的二维块循环分布和矩阵值对照，独立复算 24 个单重态 RPA 激发能。 |
 | [HF 与 HSE06 TDA](HYBRID_TDA.md) | 用同一 H₂O 基态对照原生激发能和完整 TDA 矩阵，可读取 ABACUS 导出的积分，也可用 pyabacus 在内存生成。 |
 | [RI 积分与导数对照](test/check_ri_integrals.py) | 逐块比较 ABACUS 与 pyabacus 的 $C,V$，对三个方向的 $dC,dV$ 做原子位移差分。 |
@@ -35,7 +35,7 @@ mpiexec -n 2 .venv/bin/python -m unittest lr.test.test_parallel
 
 ## Velocity matrices
 
-从已收敛的标量 LCAO 基态生成 LibRPA 格式的 `velocity_matrix.txt`。使用 `nspin 1`、`out_wfc_lcao 1` 和 `symmetry -1`，单个 Γ 点也可用 `gamma_only 1`。保留输入结构、轨道、UPF 和 SCF 目录。运行不需要 `out_hsr`、`out_mat_r`、`out_ri_cv` 或原生 RPA 输出。位置积分使用 SciPy 的 `sph_harm_y`。含 EXX 的计算需要启用 `ModuleRI` 并安装带周期接口的 [pylri](../pylri/README.md)。
+从已收敛的标量 LCAO 基态生成 LibRPA 格式的 `velocity_matrix.txt`。使用 `nspin 1`、`out_wfc_lcao 1` 和 `symmetry -1`，单个 Γ 点也可用 `gamma_only 1`。保留输入结构、轨道、UPF 和 SCF 目录。运行不需要 `out_hsr`、`out_mat_r`、`out_ri_cv` 或原生 RPA 输出。位置积分使用 SciPy 的 `sph_harm_y`。含 EXX 的计算需要启用 `ModuleRI` 并安装带周期接口的 [pylri](../pybind11/README.md)。
 
 ```bash
 .venv/bin/python -m lr.velocity /path/to/scf --output velocity_matrix.txt
@@ -70,7 +70,7 @@ export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mpiexec -n 2 .venv/bin/python -m lr.hse_force . "$ks" --nvirt 2 --nroots 2 --libxc "$xc"
 ```
 
-默认模式的外层 MPI 分配矩阵列、迭代中的试探向量和各激发态的 Z-vector 与力。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何、AO 网格及力计算所需的响应矩阵，Hartree 卷积仍使用本地 NumPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pylri/README.md)
+默认模式的外层 MPI 分配矩阵列、迭代中的试探向量和各激发态的 Z-vector 与力。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何、AO 网格及力计算所需的响应矩阵，Hartree 卷积仍使用本地 NumPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pybind11/README.md)
 
 在装有 CUDA 版 pyabacus 和 pylri 的节点上，给 HSE 命令加 `--device cuda`。Fisherd 作业 2418 使用两个 rank 共用一张 RTX 3090，每个 rank 均运行了 Gint 与 DDLA 的 CUDA kernel。使用多张卡时，可以由启动器对每个进程设置单卡可见。当多卡同时可见时，Gint 与 LibDDLA 0.0.7 使用相同的节点内进程序号选卡。真实设备验收覆盖同节点单卡。[GPU 验收](HSE_FORCE.md)
 
@@ -97,10 +97,10 @@ mpiexec -n 4 .venv/bin/python -m lr.hse_force . "$ks" --distributed \
 
 `generate_ri_integrals(..., partition=(rank, size))` 按第一原子划分 $C,V,dC,dV$，每个 rank 将自己的块交给 `RIExchange(..., comm=comm, partitioned=True)`。使用旧的 Cs/Vs 文本输入时仍由根进程读完整文件。内存路径保留每进程的径向表，LibRI 在收缩前会再按数据依赖通信。CUDA Gint 与 LibRI 的设备可分别指定。一张 GPU 同时供多个分片使用时可运行 `--distributed --device cuda --exchange-device cpu`。LibRI 的多 rank CUDA 交换要求节点上有足够可见设备。
 
-调用 Gint 的程序可以直接使用 `DistributedGridIntegrator`。构造时给 MPI 通信器、二维进程网格及 AO 块宽。此后 `density(dm_local)` 和 `local_matrix(v_local)` 直接接受或返回当前进程的 Γ 点 AO 子矩阵，`density_from_blocks` 与 `local_blocks` 对应带平移的 $D(\mathbf R),h(\mathbf R)$。只有直接访问网格数组时才需用 `grid_slice` 定位。原生 Gint 负责积分，pyabacus 缓存重分布索引，数据通过 mpi4py 的数值缓冲区搬运。分布式 LR 在 Gint 和 pylri 上选择相同的 AO 进程网格及块宽。本地构造有向密度，直接投影两个积分器返回的 AO 片段，归约 MO 结果。LDA/HSE 力按同一组行列计算 $dS,dT,dV_\mathrm{NL}$，与本地密度收缩后归约原子力。当前 KS 系数、试探向量和力工作流中的 MO 矩阵仍在每个 rank 保存。[分块交换接口](../pylri/README.md#二维块循环-ao-输入输出) · [双中心导数](src/lda_force.py)
+调用 Gint 的程序可以直接使用 `DistributedGridIntegrator`。构造时给 MPI 通信器、二维进程网格及 AO 块宽。此后 `density(dm_local)` 和 `local_matrix(v_local)` 直接接受或返回当前进程的 Γ 点 AO 子矩阵，`density_from_blocks` 与 `local_blocks` 对应带平移的 $D(\mathbf R),h(\mathbf R)$。只有直接访问网格数组时才需用 `grid_slice` 定位。原生 Gint 负责积分，pyabacus 缓存重分布索引，数据通过 mpi4py 的数值缓冲区搬运。分布式 LR 在 Gint 和 pylri 上选择相同的 AO 进程网格及块宽。本地构造有向密度，直接投影两个积分器返回的 AO 片段，归约 MO 结果。LDA/HSE 力按同一组行列计算 $dS,dT,dV_\mathrm{NL}$，与本地密度收缩后归约原子力。当前 KS 系数、试探向量和力工作流中的 MO 矩阵仍在每个 rank 保存。[分块交换接口](../pybind11/README.md#二维块循环-ao-输入输出) · [双中心导数](src/lda_force.py)
 
 H₂O 的 $80^3$ 网格在四个 rank 上的实空间数组各为 $20\times80\times80$，倒空间为 $80\times20\times80$。23 个 AO 取块宽 8，二维进程网格中四块的形状为 $(15,15),(15,8),(8,15),(8,8)$。四个 rank 分别生成 3、3、3、0 个 $C$ 块。空分片也参加随后的集体收缩。
 
 H₂O 的四进程、每进程两线程 CPU 回归中，分布式 LDA 与 HSE 总力对单进程基准的最大绝对差分别为 $1.18\times10^{-12}$ 与 $3.52\times10^{-8}$ eV/Å。Fisherd 作业 2420 的四进程 CUDA Gint 回归核对了有向密度、Γ 折叠矩阵以及保留平移的块。两进程的完整 HSE 力使用 CUDA Gint、CPU 分布式 LibRI，共用一张 RTX 3090，对单进程 CUDA 基准总力最大差为 $1.96\times10^{-8}$ eV/Å。
 
-分块交换和 AO 导数接通后，CPU 四进程、每进程两线程的 H₂O 测试逐项比较了 LDA、HSE 的两个激发态及其力。HF（读文件）和 HSE（内存拟合）的双进程 TDA 矩阵对原生八维矩阵的最大误差分别为 $6.91\times10^{-9}$、$6.09\times10^{-9}$ Ry。pylri 测试覆盖非对称 AO 密度、空 AO 分片、反序子通信器、局部异常和两种交换力密度。[交换回归](../pylri/tests/test_exchange.py) · [力分项对照](test/verify_mpi.py)
+分块交换和 AO 导数接通后，CPU 四进程、每进程两线程的 H₂O 测试逐项比较了 LDA、HSE 的两个激发态及其力。HF（读文件）和 HSE（内存拟合）的双进程 TDA 矩阵对原生八维矩阵的最大误差分别为 $6.91\times10^{-9}$、$6.09\times10^{-9}$ Ry。pylri 测试覆盖非对称 AO 密度、空 AO 分片、反序子通信器、局部异常和两种交换力密度。[交换回归](../pybind11/test/test_exchange.py) · [力分项对照](test/verify_mpi.py)

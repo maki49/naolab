@@ -4,7 +4,7 @@
 
 ## 运行
 
-按 [积分库安装说明](../ao/README.md#安装) 启用 RI，并安装 [pylri](../pylri/README.md)。从 naolab 根目录运行，传入 `.` 读取仓库中的水分子模板和轨道。
+按 [积分库安装说明](../ao/README.md#安装) 启用 RI，并安装 [pylri](../pybind11/README.md)。从 naolab 根目录运行，传入 `.` 读取仓库中的水分子模板和轨道。
 
 基态选择 `dft_functional hse`、`nspin 1`、`gamma_only 1`、`out_wfc_lcao 1`、`nbands 23`、`cal_force 0`、`out_mat_dh_vl 0`、`out_ri_cv 0`。局域离子势使用直接求和的结构因子，对应 ABACUS 默认的 `nbspline -1`。入口对正的 B-spline 阶数给出诊断。23 个基态轨道覆盖完整 $4\times19$ 的轨道响应空间。Python 参数 `nvirt=2` 将 TDA 截断为原水算例的 $4\times2$ 活性窗口。已验证算例使用无 NLCC 的 UPF2 模守恒赝势、HSE06 的 $\alpha=0.25$、$\omega=0.11$ Bohr$^{-1}$、`exx_ccp_rmesh_times 1`、28 Bohr 立方盒、`ecutwfc 20` Ry、`ecutrho 80` Ry、$80^3$ 电荷网格和 `scf_thr 1e-12`。
 
@@ -21,7 +21,7 @@ run_dir=$(mktemp -d)
 
 返回的 `excitation_force` 是 $-\partial\Omega_s/\partial R$，`total_force` 是 $-\partial(E_0+\Omega_s)/\partial R$，两者单位 eV/Å。`--device cuda` 传给 pyabacus 的格点积分器和 pylri 的交换上下文，要求二者均已启用 GPU。FFT 当前使用 NumPy，TDA 对角化与 Z 线性方程使用 SciPy，半局域泛函调用启用 KXC 的 Libxc。显式构建两粒子矩阵的内存随 $(n_on_v)^2$ 增长。当前实现限实 $\Gamma$、闭壳层单重态、完整占据窗口及固定晶胞。
 
-默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pylri/LIBGDLA.md)
+默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pybind11/LIBGDLA.md)
 
 ### MPI 与 OpenMP
 
@@ -49,7 +49,7 @@ mpiexec -n 2 .venv/bin/python -m lr.hse_force . "$run_dir/ks" \
 
 ## HSE06 增加的响应项
 
-沿用 LDA 的 $T,D,G$、重叠导数及基组力定义，令 $O=\mathrm{diag}(2,\ldots,2,0,\ldots)$。对 $X_{ia}$ 定义**有方向**的 AO 跃迁密度 $P=C_o X C_v^T$。PyLRI 的 $H_x[P]$ 使用单位权重的短程 $\operatorname{erfc}(\omega r)/r$ 核，包含交换负号以及 Ha 转 Ry 的系数 2。$P$ 直接进入交换，只在对称局域势的 AO 梯度收缩中使用 $(P+P^T)/2$。[LDA 的 Z、Pulay 和截断窗口公式](LDA_FORCE.md) · [交换算子的归一化](../pylri/README.md)
+沿用 LDA 的 $T,D,G$、重叠导数及基组力定义，令 $O=\mathrm{diag}(2,\ldots,2,0,\ldots)$。对 $X_{ia}$ 定义**有方向**的 AO 跃迁密度 $P=C_o X C_v^T$。PyLRI 的 $H_x[P]$ 使用单位权重的短程 $\operatorname{erfc}(\omega r)/r$ 核，包含交换负号以及 Ha 转 Ry 的系数 2。$P$ 直接进入交换，只在对称局域势的 AO 梯度收缩中使用 $(P+P^T)/2$。[LDA 的 Z、Pulay 和截断窗口公式](LDA_FORCE.md) · [交换算子的归一化](../pybind11/README.md)
 
 记 $p_{ia}=C_iC_a^T$。TDA 算子的非局域部分为 $\alpha[C^TH_x[p_{jb}]C]_{ia}$。基态 Fock 矩阵对自旋求和密度的响应为 $\alpha H_x[\delta D_0]/2$。因此在求 Z 的占据—空轨道 Hessian 中，交换贡献为
 
@@ -129,7 +129,7 @@ work="$(mktemp -d)/water"
 
 可给第二条命令增加 `--ground-state "$ks_work"`，向解析力算法单独提供相同结构的纯 `ksdft` 基态。该路径使用基态结构、赝势与轨道、`INPUT.info`、`running_scf.log` 和 `wf_nao.txt`。独立校验器才读取 `$work` 中的原生激发能、力和位移结果。
 
-Python 的 `device="cuda"` 同时选择原生 Gint 的密度、局域势和 AO 梯度收缩，以及 pylri 对交换势和交换力的 DDLA 收缩。CUPTI 记录到了 `ModuleGint::set_phi_dphi_kernel`、`ModuleGint::phi_dot_dphi_kernel` 和 DDLA 的 `gemm_template_vbatched_{nt,tn,tt}_kernel`。双中心表、RI 的 $C,V,dC,dV$ 拟合、Libxc 的各阶导数、NumPy FFT 与 SciPy 的 TDA 和 Z 求解仍在 CPU 执行。[pylri 设备选取](../pylri/src/exchange.cpp) · [独立 HSE 力](src/hse_force.py)
+Python 的 `device="cuda"` 同时选择原生 Gint 的密度、局域势和 AO 梯度收缩，以及 pylri 对交换势和交换力的 DDLA 收缩。CUPTI 记录到了 `ModuleGint::set_phi_dphi_kernel`、`ModuleGint::phi_dot_dphi_kernel` 和 DDLA 的 `gemm_template_vbatched_{nt,tn,tt}_kernel`。双中心表、RI 的 $C,V,dC,dV$ 拟合、Libxc 的各阶导数、NumPy FFT 与 SciPy 的 TDA 和 Z 求解仍在 CPU 执行。[pylri 设备选取](../pybind11/libri/exchange.cpp) · [独立 HSE 力](src/hse_force.py)
 
 原生可执行的 `device` 与 `device_exx` 各自配置。首次对照（Fisherd 作业 2386）使用 GPU 格点和 cuSOLVER，`device_exx` 取默认的 `cpu`。显式指定 `device_exx gpu` 后，KS 的 EXX 工作区选择 GPU。该提交的 LR 计算另建交换工作区，在其中共享已拟合的几何张量，但 `make_lr_workspace` 未传递 LibRI 的 `cal_mode`，新工作区沿用 CPU 默认值。此处适用于原生参考的 LR 交换，独立 Python 直接给其 LR 交换工作区设置设备。[原生 KS 的设备设置](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/setup_exx.cpp#L78) · [原生 LR 工作区](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_ri/exx_workspace.cpp#L66)
 

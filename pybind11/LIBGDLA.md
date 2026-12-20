@@ -1,6 +1,6 @@
 # LibGDLA 交换、LR 力和基态交换应力
 
-`RIExchange` 和 `PeriodicRIExchange` 通过 `backend="gdla"` 选择 [LibGDLA 的 PeriodicEXX](https://github.com/maki49/LibGDLA/blob/5b2187aae0be168c8bc49b50113e396d262252b0/include/gdla/contractions/periodic_exx.hpp)。默认 `backend="libri"`。两者共用 [AO 分块、MPI 输入检查和单位换算](src/exchange.cpp)。LibGDLA 使用 LibRI 的张量类型，需要从 $C,V$ 中确定每个原子的辅助基维数。根进程提供输入和按第一原子分区两种方式均可用。
+`RIExchange` 和 `PeriodicRIExchange` 通过 `backend="gdla"` 选择 [LibGDLA 的 PeriodicEXX](https://github.com/maki49/LibGDLA/blob/5b2187aae0be168c8bc49b50113e396d262252b0/include/gdla/contractions/periodic_exx.hpp)。默认 `backend="libri"`。两者共用 [AO 分块、MPI 输入检查和单位换算](libri/exchange.cpp)。LibGDLA 使用 LibRI 的张量类型，需要从 $C,V$ 中确定每个原子的辅助基维数。根进程提供输入和按第一原子分区两种方式均可用。
 
 ## 版本和构建
 
@@ -29,7 +29,7 @@ cmake --build "$deps/gdla-build" -j 4
 cmake --install "$deps/gdla-build"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 .venv/bin/python -m pip install -Ccmake.define.BLA_VENDOR=OpenBLAS \
-  -Ccmake.define.PYLRI_GDLA=ON ./pylri
+  -Ccmake.define.PYLRI_GDLA=ON ./pybind11
 .venv/bin/python -c 'import pylri; print(pylri.gdla_compiled, pylri.cuda_compiled)'
 ```
 
@@ -65,7 +65,7 @@ $$
 
 [基态输入与轨道](../lr/HSE_FORCE.md#运行)使用 28 Bohr 立方盒、HSE06、实 $\Gamma$ 点、23 个 AO、9 个 $C$ 块和 9 个 $V$ 块。CPU 为 Core Ultra 9 285H、Intel MPI 和 OpenBLAS。两个 BLAS 线程变量均为 1。GPU 数字来自 Fisherd 作业 3246，单卡、单进程、一个 OpenMP 线程。
 
-[计时脚本](benchmark_exchange.py)使用同一组双精度 RI 积分，关闭块筛选。矩阵与同密度力使用 HOMO 到 LUMO 的有向密度，混合力的另一端为单自旋基态密度。每个操作先预热 2 次，再交替执行两后端各 31 次。每次取最慢 rank 从进入 Python 接口到返回主机数组的耗时，再取中位数。耗时包括密度传入、通信、收缩和结果归并。积分拟合、构造、导数设置及正确性检查单独执行。表内为 **LibRI → LibGDLA，单位 ms**，括号为耗时比 $t_{\rm RI}/t_{\rm GDLA}$。
+[计时脚本](test/benchmark_exchange.py)使用同一组双精度 RI 积分，关闭块筛选。矩阵与同密度力使用 HOMO 到 LUMO 的有向密度，混合力的另一端为单自旋基态密度。每个操作先预热 2 次，再交替执行两后端各 31 次。每次取最慢 rank 从进入 Python 接口到返回主机数组的耗时，再取中位数。耗时包括密度传入、通信、收缩和结果归并。积分拟合、构造、导数设置及正确性检查单独执行。表内为 **LibRI → LibGDLA，单位 ms**，括号为耗时比 $t_{\rm RI}/t_{\rm GDLA}$。
 
 | 配置 | 交换矩阵 | 同密度力 | 双密度力 | 交换应力 |
 |---|---:|---:|---:|---:|
@@ -81,7 +81,7 @@ $$
 ### 正确性
 
 - [上游 EXX 测试](https://github.com/maki49/LibGDLA/blob/5b2187aae0be168c8bc49b50113e396d262252b0/tests/periodic_exx.cpp)覆盖实数、复数、稀疏周期块、双密度力、复用原密度的力和应力及增量更新。CPU 1、4 进程和 2×2 混合并行通过，Fisherd 单卡作业 3241 通过。
-- [pylri 回归](tests/test_exchange.py)在 2×2、4×2 下各 rank 的 24 项均通过。单进程 CPU 和单卡各通过 20 项，4 项需多进程。关闭 LibGDLA 后，双进程 LibRI 的 12 项均通过。
+- [pylri 回归](test/test_exchange.py)在 2×2、4×2 下各 rank 的 24 项均通过。单进程 CPU 和单卡各通过 20 项，4 项需多进程。关闭 LibGDLA 后，双进程 LibRI 的 12 项均通过。
 - 四种配置每次收缩都对照进程内 CPU LibRI。矩阵最大差 $3.331\times10^{-16}$ Ry，力最大差 $4.441\times10^{-16}$ Ry/Bohr，应力最大差 $2.033\times10^{-20}$ Ry/Bohr³。另将晶胞和原子同时施加 $\pm10^{-4}$ 应变，固定单自旋 AO 密度，在 18 组几何重新拟合 $C,V$，用 LibRI 交换能中心差分核对 LibGDLA 的 9 个应力分量。最大绝对差 $1.10\times10^{-11}$ Ry/Bohr³。
 - 完整 LR 使用相同的 23 条 KS 轨道，TDA 窗口为 4 个占据和 2 个空轨道，求前两根。CPU 2×2 分布式 LibGDLA 对单线程 LibRI 的激发能最大差 $3.18\times10^{-13}$ Ry，总力最大差 $3.52\times10^{-8}$ eV/Å。固定并行布局、只换后端时，CPU 2×2 和单卡总力最大差分别为 $3.28\times10^{-13}$ 和 $2.31\times10^{-13}$ eV/Å，松弛密度交换力最大差分别为 $9.88\times10^{-15}$ 和 $1.44\times10^{-14}$ eV/Å。
 - 复用 [ABACUS 原生力与 18 个位移](../lr/HSE_FORCE.md) 核对两根全部分量。CPU 2×2 和单卡 LibGDLA 总力相对原生解析力的最大差分别为 $4.61\times10^{-7}$ 和 $4.74\times10^{-7}$ eV/Å，相对总能中心差分的最大差分别为 $1.44\times10^{-5}$ 和 $1.45\times10^{-5}$ eV/Å。位移半步为 $10^{-5}$ Bohr。
@@ -97,9 +97,9 @@ py=.venv/bin/python
 ks=build/pylri-gdla/ks-gpu-only
 ref=build/pylri-gdla/reference-exx
 xc_lib="$HOME/soft/libxc-5.2.3-kxc/lib/libxc.so"
-mpiexec -n 2 "$py" -m unittest discover -s pylri/tests
-mpiexec -n 2 "$py" pylri/benchmark_exchange.py "$ks" --repeat 31
-"$py" pylri/benchmark_exchange.py "$ks" --repeat 1 --fd-step 1e-4
+mpiexec -n 2 "$py" -m unittest discover -s pybind11/test
+mpiexec -n 2 "$py" pybind11/test/benchmark_exchange.py "$ks" --repeat 31
+"$py" pybind11/test/benchmark_exchange.py "$ks" --repeat 1 --fd-step 1e-4
 mpiexec -n 2 "$py" -m lr.test.verify_hse_force . "$ref" --reuse \
   --ground-state "$ks" --libxc "$xc_lib" --exchange-backend gdla --distributed
 OMP_NUM_THREADS=1 "$py" -m lr.test.verify_mpi hse-force . "$ks" \
@@ -112,8 +112,8 @@ mpiexec -n 2 "$py" -m lr.test.verify_mpi hse-force . "$ks" --nvirt 2 \
 
 ```bash
 export OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=0
-PYLRI_TEST_DEVICE=cuda "$py" -m unittest discover -s pylri/tests
-"$py" pylri/benchmark_exchange.py "$ks" --device cuda --repeat 31
+PYLRI_TEST_DEVICE=cuda "$py" -m unittest discover -s pybind11/test
+"$py" pybind11/test/benchmark_exchange.py "$ks" --device cuda --repeat 31
 "$py" -m lr.test.verify_hse_force . "$ref" --reuse --ground-state "$ks" \
   --device cuda --libxc "$xc_lib" --exchange-backend gdla
 ```

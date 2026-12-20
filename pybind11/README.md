@@ -17,7 +17,7 @@ ri = PeriodicRIExchange(lattice, sites, nao_per_atom, Cs, Vs, period=(3, 1, 1))
 exchange_blocks = ri.apply_exchange(density_blocks)
 ```
 
-传入 `comm` 和 `partitioned=True` 时，$C,V$、密度和返回结果都按第一个原子指标连续分区，分区规则与 pyabacus 的 `partition=(rank, size)` 相同。默认由 rank 0 提供输入，各 rank 收到完整结果。此接口只处理实数周期密度。有限 $q$ 的复跃迁密度沿用显式超胞的 `RIExchange` 路径。[调用示例](../lr/src/periodic_exchange.py) · [独立三胞收缩对照](tests/test_exchange.py)
+传入 `comm` 和 `partitioned=True` 时，$C,V$、密度和返回结果都按第一个原子指标连续分区，分区规则与 pyabacus 的 `partition=(rank, size)` 相同。默认由 rank 0 提供输入，各 rank 收到完整结果。此接口只处理实数周期密度。有限 $q$ 的复跃迁密度沿用显式超胞的 `RIExchange` 路径。[调用示例](../lr/src/periodic_exchange.py) · [独立三胞收缩对照](test/test_exchange.py)
 
 ## 编译和验证
 
@@ -25,16 +25,16 @@ exchange_blocks = ri.apply_exchange(density_blocks)
 
 ```sh
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" \
-  .venv/bin/python -m pip install -Ccmake.define.BLA_VENDOR=OpenBLAS ./pylri
+  .venv/bin/python -m pip install -Ccmake.define.BLA_VENDOR=OpenBLAS ./pybind11
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  .venv/bin/python -m unittest discover -v -s pylri/tests
+  .venv/bin/python -m unittest discover -v -s pybind11/test
 ```
 
 两个环境变量指向含 `include/` 的根目录。cereal 在非标准位置时，可通过 `-Ccmake.define.CEREAL_INCLUDE_DIR=/path/to/include` 指定。LibRI 的交换实现是 C++ 模板，直接编译进扩展。[LibRI 源码](https://github.com/abacusmodeling/LibRI)
 
 ### MPI 和 OpenMP
 
-LibComm 会从多个工作线程同时调用 MPI，单 rank 的交换力也会走这条通信路径。pylri 在进入原生收缩前检查 MPI 实际提供的线程级别。mpi4py 默认在初始化时请求 `MPI_THREAD_MULTIPLE`。由宿主程序初始化 MPI 时，应由宿主通过 `MPI_Init_thread` 请求这个级别。[绑定层检查](src/pylri/__init__.py)
+LibComm 会从多个工作线程同时调用 MPI，单 rank 的交换力也会走这条通信路径。pylri 在进入原生收缩前检查 MPI 实际提供的线程级别。mpi4py 默认在初始化时请求 `MPI_THREAD_MULTIPLE`。由宿主程序初始化 MPI 时，应由宿主通过 `MPI_Init_thread` 请求这个级别。[绑定层检查](libri/pylri/__init__.py)
 
 `RIExchange(..., comm=None)` 的缺省通信域是 `MPI.COMM_SELF`。在 `mpiexec` 下，各 rank 可以独立求不同的试探向量、响应列或激发态。每个参与任务的进程应持有该几何的完整 RI 数据。独立 LR 的默认模式采用这种分工。
 
@@ -57,7 +57,7 @@ OpenMP 线程数按 MPI 进程设置。下面的测试覆盖独立通信域、�
 
 ```sh
 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-  mpiexec -n 2 .venv/bin/python -m unittest discover -v -s pylri/tests
+  mpiexec -n 2 .venv/bin/python -m unittest discover -v -s pybind11/test
 ```
 
 本机使用 Intel MPI 2021.18、GNU OpenMP 和单线程 OpenBLAS，验证了 $2\times2$、$2\times4$ 和 $4\times1$（rank 数乘每 rank 的 OpenMP 线程数）。H₂O HSE 的 23 AO 定向密度测试中，$2\times2$ 和 $2\times4$ 的交换势对 $1\times1$ 最大绝对差为 $8.89\times10^{-16}$ Ry，交换力最大绝对差为 $9.78\times10^{-15}$ Ry/Bohr。
@@ -80,7 +80,7 @@ ex.set_derivatives(dCs_local, dVs_local)
 force = ex.exchange_force(P_local, P_local)
 ```
 
-`partitioned` 指定几何积分的归属，AO 布局可与根进程读文件或分区生成的几何积分搭配。绑定层缓存 AO 片段与完整原子对之间的索引，内部重排数值缓冲区。LibRI 合并指向同一原子对的交换贡献，绑定层再返回本地 AO 片段。力接口的两个密度都遵从所选布局，各 rank 收到相同的原子力。LibRI 的工作内存还取决于单个原子块和收缩所需的数据。[数值重分布](src/pylri/_layout.py) · [LibRI 收缩](src/exchange.cpp)
+`partitioned` 指定几何积分的归属，AO 布局可与根进程读文件或分区生成的几何积分搭配。绑定层缓存 AO 片段与完整原子对之间的索引，内部重排数值缓冲区。LibRI 合并指向同一原子对的交换贡献，绑定层再返回本地 AO 片段。力接口的两个密度都遵从所选布局，各 rank 收到相同的原子力。LibRI 的工作内存还取决于单个原子块和收缩所需的数据。[数值重分布](libri/pylri/_layout.py) · [LibRI 收缩](libri/exchange.cpp)
 
 ### CUDA 版
 
@@ -89,10 +89,10 @@ CUDA 构建需要带 GPU 支持的 LibDDLA 0.0.7 以上版本，并使用支持 
 ```sh
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" \
   .venv/bin/python -m pip install -Ccmake.define.PYLRI_CUDA=ON \
-  -Ccmake.define.DDLA_ROOT=/path/to/ddla-install ./pylri
+  -Ccmake.define.DDLA_ROOT=/path/to/ddla-install ./pybind11
 # 在有可用 CUDA 设备的计算节点运行
 PYLRI_TEST_DEVICE=cuda OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  .venv/bin/python -m unittest discover -v -s pylri/tests
+  .venv/bin/python -m unittest discover -v -s pybind11/test
 ```
 
 若 LibDDLA 安装在非标准目录，运行时需通过系统动态库搜索路径加载同一版本的 `libddla.so`。从 Python 调用时，`RIExchange(..., device="cuda")` 和 `RIExchange.from_files(..., device="cuda")` 将该上下文的 `cal_loop3` 设为 LibRI GPU 模式。交换矩阵与解析力共用这一选择。RI 拟合积分和导数生成、NumPy 数据复制、原子分块与最终 AO 点乘/力的归并在 CPU 完成。默认 `device="cpu"`，普通 CPU wheel 不需要 LibDDLA。`pylri.cuda_compiled` 表示安装的扩展是否编入这个后端，运行 CUDA 测试还需要可见的 NVIDIA 设备。
