@@ -5,16 +5,20 @@
 
 namespace mbpt {
 
-static Array<Complex> static_wq(const py::dict& data, const py::dict& cs, py::array vq,
-                                int nfreq, double minimax_emax) {
-    Input in(data, cs);
+static Array<Complex> static_wq(Input& in, int nfreq, double minimax_emax) {
     const int n = in.naux();
-    auto v = checked<Complex>(vq, {in.nk, n, n}, "V(q)");
-    auto opts = in.configure_screening(v, nfreq, minimax_emax);
+    auto opts = in.options(nfreq, minimax_emax);
     auto ds = librpa_int::api::get_dataset_instance(in.handler.get());
-    librpa_int::initialize_ds_global_ddla(*ds, opts);
-    librpa_int::initialize_ds_tfgrids(*ds, opts);
-    librpa_int::initialize_ds_atpairs_local(*ds, opts.parallel_routing);
+    if (!in.grid_nfreq) {
+        librpa_int::initialize_ds_global_ddla(*ds, opts);
+        librpa_int::initialize_ds_atpairs_local(*ds, opts.parallel_routing);
+    }
+    if (in.grid_nfreq != nfreq || in.grid_emax != opts.minimax_emax) {
+        in.grid_nfreq = 0;
+        librpa_int::initialize_ds_tfgrids(*ds, opts);
+        in.grid_nfreq = nfreq;
+        in.grid_emax = opts.minimax_emax;
+    }
 
     // Use LibRPA's static time integral, as in output_chi0_static, without
     // going through its export, file reader or dynamic self-energy path.
@@ -45,7 +49,6 @@ static Array<Complex> static_wq(const py::dict& data, const py::dict& cs, py::ar
         opts.sqrt_coulomb_threshold, false, opts.option_dielect_func, {}, nullptr,
         ds->blacs_h, ds->desc_abf);
     Array<Complex> w({in.nk, n, n});
-    const auto bare = v.unchecked<3>();
     auto out = w.mutable_unchecked<3>();
     const auto restore = [&](const auto& blocks) {
         const auto& at_zero = blocks.at(0.);
@@ -53,16 +56,37 @@ static Array<Complex> static_wq(const py::dict& data, const py::dict& cs, py::ar
             const auto& tile = at_zero.at(ds->pbc.klist.at(k));
             for (int i = 0; i < n; ++i)
                 for (int j = 0; j < n; ++j)
-                    out(k, i, j) = bare(k, i, j) + tile(i, j);
+                    out(k, i, j) = tile(i, j);
         }
     };
     if (!wc.real_q.empty()) restore(wc.real_q);
     else restore(wc.complex_q);
+    // Restore V from the same owned blocks used for screening. No Python
+    // buffer is borrowed, and callers may discard the original dense V(q).
+    int row = 0;
+    for (size_t a = 0; a < in.aux.size(); ++a) {
+        int col = 0;
+        for (size_t b = 0; b < in.aux.size(); ++b) {
+            const auto& bare = ds->vq_cut.at(a).at(b);
+            for (int k : in.indices) {
+                const auto& block = *bare.at(ds->pbc.klist.at(k));
+                for (int i = 0; i < in.aux[a]; ++i)
+                    for (int j = 0; j < in.aux[b]; ++j)
+                        out(k, row + i, col + j) += block(i, j);
+            }
+            col += in.aux[b];
+        }
+        row += in.aux[a];
+    }
     return w;
 }
 
-void bind_screening(py::module_& m) {
-    m.def("static_wq", &static_wq, py::arg("data"), py::arg("cs"), py::arg("vq"),
+void bind_screening(py::module_& m, DatasetClass& dataset) {
+    dataset.def("static_wq", &static_wq, py::arg("nfreq")=16, py::arg("minimax_emax")=-1.);
+    m.def("static_wq", [](const py::dict& data, const py::dict& cs, py::array vq, int nfreq, double emax) {
+        Input in(data, cs, vq);
+        return static_wq(in, nfreq, emax);
+    }, py::arg("data"), py::arg("cs"), py::arg("vq"),
           py::arg("nfreq")=16, py::arg("minimax_emax")=-1.,
           "Static W(q,0)=V(q)+Wc(q,0) in Ha, shape (nq,naux,naux) in input mesh order. "
           "nfreq sets the minimax quadrature size for the zero-frequency time integral.");

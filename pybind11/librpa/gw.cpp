@@ -1,4 +1,5 @@
 #include "input.h"
+#include <api/instance_manager.h>
 
 namespace mbpt {
 using namespace pybind11::literals;
@@ -91,9 +92,8 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     }
 }
 
-LibrpaOptions Input::configure_screening(const Array<Complex>& v, int nfreq, double minimax_emax) {
-    if (nfreq < 6 || nfreq > 34 || nfreq % 2)
-        throw py::value_error("Expected an even minimax grid size from 6 to 34");
+Input::Input(const py::dict& data, const py::dict& cs, py::array vq) : Input(data, cs) {
+    const auto v = checked<Complex>(vq, {nk, naux(), naux()}, "V(q)");
     auto* h = handler.get();
     for (int k : indices) {
         int row = 0;
@@ -111,6 +111,11 @@ LibrpaOptions Input::configure_screening(const Array<Complex>& v, int nfreq, dou
             row += aux[i];
         }
     }
+}
+
+LibrpaOptions Input::options(int nfreq, double minimax_emax) const {
+    if (nfreq < 6 || nfreq > 34 || nfreq % 2)
+        throw py::value_error("Expected an even minimax grid size from 6 to 34");
     LibrpaOptions opts;
     librpa_init_options(&opts);
     opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
@@ -126,32 +131,44 @@ LibrpaOptions Input::configure_screening(const Array<Complex>& v, int nfreq, dou
     return opts;
 }
 
-static py::dict g0w0(const py::dict& data, const py::dict& cs, py::array vq, py::array vxc,
-                     int nfreq, double minimax_emax) {
-    Input in(data, cs);
+static py::dict g0w0(Input& in, py::array vxc, int nfreq, double minimax_emax) {
     auto* h = in.handler.get();
     const int nk = in.nk, nb = in.nb;
-    const int naux = in.naux();
-    auto v = checked<Complex>(vq, {nk, naux, naux}, "V(q)");
     auto xc = checked<double>(vxc, {nk, nb}, "vxc");
-    auto opts = in.configure_screening(v, nfreq, minimax_emax);
+    auto opts = in.options(nfreq, minimax_emax);
     opts.n_params_anacon = nfreq;
     opts.qpe_solver_thres = 1.e-9;
     Array<double> exx({nk, nb}), re({nk, nb}), im({nk, nb}), qp({nk, nb});
+    // Dynamic response and self-energy objects borrow the grid. Release them
+    // before the next (possibly different) grid, even on a failed GW solve.
+    struct Cleanup {
+        librpa_int::Dataset& ds;
+        ~Cleanup() { ds.invalidate_compute_objects(); }
+    } cleanup{*librpa_int::api::get_dataset_instance(h)};
+    in.grid_nfreq = 0;
     librpa_build_exx(h, &opts);
     librpa_get_exx_pot_kgrid(h, &opts, 1, nk, in.indices.data(), 0, nb, exx.mutable_data());
     librpa_build_g0w0_sigma(h, &opts);
     librpa_get_g0w0_qpe_kgrid(h, &opts, 1, nk, in.indices.data(), 0, nb, xc.data(), exx.data(),
                                re.mutable_data(), im.mutable_data(), qp.mutable_data());
+    in.grid_nfreq = nfreq;
+    in.grid_emax = opts.minimax_emax;
     return py::dict("exx"_a=exx, "sigc_re"_a=re, "sigc_im"_a=im, "qp"_a=qp);
 }
 
 PYBIND11_MODULE(mbpt, m) {
-    bind_screening(m);
-    m.def("g0w0", &g0w0, "data"_a, "cs"_a, "vq"_a, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.,
+    DatasetClass dataset(m, "Dataset", "Fixed KS, RI and Coulomb input shared by GW, screening and BSE.");
+    dataset.def(py::init<const py::dict&, const py::dict&, py::array>(), "data"_a, "cs"_a, "vq"_a)
+           .def("g0w0", &g0w0, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.);
+    bind_screening(m, dataset);
+    m.def("g0w0", [](const py::dict& data, const py::dict& cs, py::array vq, py::array vxc,
+                      int nfreq, double emax) {
+        Input in(data, cs, vq);
+        return g0w0(in, vxc, nfreq, emax);
+    }, "data"_a, "cs"_a, "vq"_a, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.,
           "Diagonal one-shot GW on a full mesh. All energies in Hartree.");
 #ifdef PYLRI_BSE
-    bind_bse(m);
+    bind_bse(m, dataset);
 #endif
 }
 } // namespace mbpt

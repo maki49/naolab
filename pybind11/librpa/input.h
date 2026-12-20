@@ -26,20 +26,25 @@ Array<T> checked(py::handle obj, const std::vector<py::ssize_t>& shape, const ch
     return a;
 }
 
-// One fresh dataset per operation. The global MPI environment belongs to mpi4py.
+// The handler owns a fixed KS + RI snapshot. mpi4py owns the MPI session.
 struct Input {
     std::unique_ptr<LibrpaHandler, decltype(&librpa_destroy_handler)> handler{nullptr, librpa_destroy_handler};
     std::vector<int> ao, aux, indices;
     int nk, nb, no;
     double gap, span;
     int naux() const { return std::accumulate(aux.begin(), aux.end(), 0); }
-    LibrpaOptions configure_screening(const Array<Complex>& v, int nfreq, double minimax_emax);
+    // Only the quadrature and atom distribution survive a GW calculation.
+    int grid_nfreq = 0;
+    double grid_emax = 0.;
+    LibrpaOptions options(int nfreq, double minimax_emax) const;
+    Input(const py::dict& data, const py::dict& cs, py::array vq);
     explicit Input(const py::dict& data, const py::dict& cs);
 };
 
-void bind_screening(py::module_& module);
+using DatasetClass = py::class_<Input, std::shared_ptr<Input>>;
+void bind_screening(py::module_& module, DatasetClass& dataset);
 
 #ifdef PYLRI_BSE
-void bind_bse(py::module_& module);
+void bind_bse(py::module_& module, DatasetClass& dataset);
 #endif
 } // namespace mbpt

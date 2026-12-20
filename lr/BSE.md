@@ -54,9 +54,11 @@ for q in ([0, 0, 0], [1/3, 0, 0]):
 
 ## 积分与屏蔽
 
+首次调用时，`model.dataset` 建立一个 `pylri.mbpt.Dataset(model.data, model.cs, model.vq)`。同一模型的 `dataset.g0w0(vxc, nfreq)`、`dataset.static_wq(nfreq)` 和 `dataset.bse_kernels(vs, ws, q=Q)` 共用一次 KS、RI 系数和库仑块的装载。输入按构造时的值保存。变更基态、基组或积分时请新建模型。GW 返回数组后释放动态响应和自能，静态计算可复用原子对分配和相同参数的求积网格。下列模块级函数仍可独立调用，每次创建临时 Dataset。
+
 1. `GWScreening` 默认调用 `pyabacus.ModuleRI.RIIntegrator`。Spencer 球形截断半径由整个 Born–von Kármán 超胞体积决定。也可用 `integrals=(Cs, Vs)` 传入相同约定的完整原胞块。键为 `(i,j,R)`，两种张量的轴分别为 `(aux_i,ao_i,ao_j)` 和 `(aux_i,aux_j)`。传入多点数据时应保留原子对及其平移标签。
 2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，计算交换、动态相关自能并解准粒子方程。占据数传入 2 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
-3. `model.wq` 默认调用 `pylri.mbpt.static_wq(model.data, model.cs, model.vq, nfreq=16, minimax_emax=-1.)`。输入只需要 KS 数据、三中心 RI 系数和截断裸库仑矩阵，独立于 `g0w0` 和 `vxc`。输出是完整的 $W(q,0)$，以 Ha 计，形状为 `(nq, naux, naux)`，类型为 `complex128`，按输入网格顺序排列。静态屏蔽与动态 GW 分别计算，整个过程在内存中进行。
+3. 静态屏蔽的独立接口是 `pylri.mbpt.static_wq(model.data, model.cs, model.vq, nfreq=16, minimax_emax=-1.)`。输入只需要 KS 数据、三中心 RI 系数和截断裸库仑矩阵，独立于 `g0w0` 和 `vxc`。输出是完整的 $W(q,0)$，以 Ha 计，形状为 `(nq, naux, naux)`，类型为 `complex128`，按输入网格顺序排列。静态屏蔽与动态 GW 分别计算，整个过程在内存中进行。
 
 LibRPA 的 `TFGrids::generate_static_export` 使用 minimax 虚时间求积计算零频响应 $\chi^0(q,0)=2\int_0^\infty \chi^0(q,\tau)\,d\tau$。该路径适用于这里的时间反演对称闭壳层体系。绑定在构造响应后只保留零频分量，调用 `compute_Wc_freq_q`，再补回 $V(q)$。这里的频率严格为零，数值误差来自有限求积。构造模型时的 `nfreq` 和 `minimax_emax` 控制动态 GW 和静态求积，单次传给 `g0w0` 的参数只覆盖该次 GW。默认静态路径避免构造 Python 轨道乘积大张量。LibRPA 在构造响应期间仍会分配与求积节点有关的工作空间。
 

@@ -133,6 +133,25 @@ class TestGW(unittest.TestCase):
         actual = mbpt.static_wq(data, m.cs, m.vq[order], nfreq=20)
         np.testing.assert_allclose(actual, m.dense_wq[order], atol=1e-10, rtol=0.)
 
+    def test_shared_dataset(self):
+        m = self.model
+        v = m.vq.copy()
+        ds = mbpt.Dataset(m.data, m.cs, v)
+        v.fill(0)
+        np.testing.assert_allclose(ds.static_wq(20), m.dense_wq, atol=1e-10, rtol=0.)
+        for nfreq in (16, 14):
+            gw = ds.g0w0(m.vxc, nfreq)
+            fresh = mbpt.g0w0(m.data, m.cs, m.vq, m.vxc, nfreq)
+            for name in gw:
+                np.testing.assert_allclose(gw[name], fresh[name], atol=2e-6, rtol=0.)
+            np.testing.assert_allclose(ds.static_wq(), m.wq, atol=1e-11, rtol=0.)
+            if getattr(mbpt, "finite_q", False):
+                q = m.g.k[1]
+                kernels = ds.bse_kernels(m.vs, m.real_space(m.wq), q=q)
+                np.testing.assert_allclose(kernels, m.dense_kernels(q), atol=1e-11, rtol=0.)
+        self.assertIs(m.dataset, m.dataset)
+        np.testing.assert_allclose(ds.static_wq(20), m.dense_wq, atol=1e-10, rtol=0.)
+
     def test_invalid_inputs(self):
         m = self.model
         with self.assertRaisesRegex(ValueError, "k mesh"):

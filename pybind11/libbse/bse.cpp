@@ -26,15 +26,16 @@ static libbse::TensorMap<Complex> interaction(const py::dict& blocks, const std:
     return result;
 }
 
-static py::tuple kernels(const py::dict& data, const py::dict& cs, const py::dict& vs,
+static py::tuple kernels(Input& in, const py::dict& vs,
                          const py::dict& ws, const std::string& log_dir,
                          std::array<double, 3> q, std::optional<Cell> w_mesh) {
-    Input in(data, cs);
     // This is the same Dataset and SCF-as-band layout used by LibRPA's
     // file_reader.hpp. The C API alone does not expose it to MolecularLri.
     auto ds = librpa_int::api::get_dataset_instance(in.handler.get());
-    ds->kfrac_band_list = ds->pbc.kfrac_list;
-    ds->mf_band = ds->mf;
+    if (ds->kfrac_band_list.empty()) {
+        ds->mf_band = ds->mf;
+        ds->kfrac_band_list = ds->pbc.kfrac_list;
+    }
     libbse::InputParameters opts;
     opts.nocc = in.no;
     opts.nvirt = in.nb - in.no;
@@ -95,13 +96,20 @@ static py::tuple kernels(const py::dict& data, const py::dict& cs, const py::dic
     return py::make_tuple(xa, da, xb, db);
 }
 
-void bind_bse(py::module_& m) {
+void bind_bse(py::module_& m, DatasetClass& dataset) {
 #if __has_include(<bse/exciton_momentum.h>)
     m.attr("finite_q") = true;
 #else
     m.attr("finite_q") = false;
 #endif
-    m.def("bse_kernels", &kernels, py::arg("data"), py::arg("cs"), py::arg("vs"),
+    dataset.def("bse_kernels", &kernels, py::arg("vs"), py::arg("ws"), py::arg("log_dir")="",
+                py::arg("q")=std::array<double, 3>{}, py::arg("w_mesh")=py::none());
+    m.def("bse_kernels", [](const py::dict& data, const py::dict& cs, const py::dict& vs,
+                            const py::dict& ws, const std::string& log, std::array<double, 3> q,
+                            std::optional<Cell> mesh) {
+        Input in(data, cs);
+        return kernels(in, vs, ws, log, q, mesh);
+    }, py::arg("data"), py::arg("cs"), py::arg("vs"),
           py::arg("ws"), py::arg("log_dir") = "", py::arg("q") = std::array<double, 3>{},
           py::arg("w_mesh") = py::none(),
           "LibBSE (exchange A, direct A, exchange B, direct B) in Hartree, indexed by (k,v,c). "

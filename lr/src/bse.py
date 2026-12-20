@@ -108,15 +108,26 @@ class GWScreening:
     def _phase(self, r):
         return np.exp(2j*np.pi*(self.g.k @ r))
 
+    @cached_property
+    def dataset(self):
+        """One native snapshot per model, or None for legacy bindings."""
+        mbpt = _optional_mbpt()
+        if hasattr(mbpt, "Dataset"):
+            return mbpt.Dataset(self.data, self.cs, self.vq)
+        return None
+
     def g0w0(self, nfreq=None, *, minimax_emax=None):
         """Return diagonal GW results. Grid overrides apply only to this GW call."""
         from pylri import mbpt
 
         if self.vxc is None or self.vxc.shape != self.e.shape or not np.isfinite(self.vxc).all():
             raise ValueError("GW needs vxc_Ry from run_scf(..., project_vxc=True)")
-        result = mbpt.g0w0(self.data, self.cs, self.vq, self.vxc,
-                           self.nfreq if nfreq is None else nfreq,
-                           self.minimax_emax if minimax_emax is None else minimax_emax)
+        nfreq = self.nfreq if nfreq is None else nfreq
+        emax = self.minimax_emax if minimax_emax is None else minimax_emax
+        if self.dataset is not None:
+            result = self.dataset.g0w0(self.vxc, nfreq, emax)
+        else:
+            result = mbpt.g0w0(self.data, self.cs, self.vq, self.vxc, nfreq, emax)
         if not all(np.isfinite(a).all() for a in result.values()):
             raise RuntimeError("LibRPA failed to find finite quasiparticle energies or self-energies")
         return result
@@ -158,7 +169,10 @@ class GWScreening:
         mbpt = _optional_mbpt()
         if not hasattr(mbpt, "static_wq"):
             return self.dense_wq
-        w = mbpt.static_wq(self.data, self.cs, self.vq, self.nfreq, self.minimax_emax)
+        if self.dataset is not None:
+            w = self.dataset.static_wq(self.nfreq, self.minimax_emax)
+        else:
+            w = mbpt.static_wq(self.data, self.cs, self.vq, self.nfreq, self.minimax_emax)
         return _hermitian(w, "LibRPA W(q,0)")
 
     def real_space(self, matrices):
@@ -185,6 +199,8 @@ class GWScreening:
         iq = self._momentum(q)
         if getattr(mbpt, "finite_q", False):
             mesh, blocks = (None, self.real_space(self.wq)) if screened is None else screened
+            if self.dataset is not None:
+                return self.dataset.bse_kernels(self.vs, blocks, q=self.g.k[iq], w_mesh=mesh)
             return mbpt.bse_kernels(self.data, self.cs, self.vs, blocks, q=self.g.k[iq], w_mesh=mesh)
         if screened is not None:
             raise RuntimeError("Coarse W requires the finite-Q LibBSE binding")
@@ -192,7 +208,10 @@ class GWScreening:
             raise RuntimeError("This LibBSE build lacks finite-Q kernels")
         # Upstream LibBSE always opens a per-rank diagnostic log.
         with TemporaryDirectory() as log:
-            return mbpt.bse_kernels(self.data, self.cs, self.vs, self.real_space(self.wq), log)
+            blocks = self.real_space(self.wq)
+            if self.dataset is not None:
+                return self.dataset.bse_kernels(self.vs, blocks, log)
+            return mbpt.bse_kernels(self.data, self.cs, self.vs, blocks, log)
 
     def _momentum(self, q):
         q = np.asarray(q, float)
