@@ -25,6 +25,19 @@ namespace py = pybind11;
 
 struct LibriContraction final : NativeContraction<RI::Exx<int, int, 3, double>>
 {
+    const Blocks& apply(const Blocks& dm) override
+    {
+        if (sectors.empty())
+            return NativeContraction::apply(dm);
+        solver.set_symmetry(true, sectors);
+        // The density and all derivatives still use the full BvK mesh.
+        struct RestoreFilter {
+            LibriContraction& owner;
+            ~RestoreFilter() { owner.solver.set_symmetry(false, owner.sectors); }
+        } restore{*this};
+        return NativeContraction::apply(dm);
+    }
+
     const Forces& force(const Blocks& outer, const Blocks& inner) override
     {
         solver.set_Ds(inner, 0.);
@@ -72,7 +85,8 @@ public:
     Exchange(const std::array<Position, 3>& lattice, const std::vector<Position>& positions,
              const std::vector<int>& counts, const py::object& cs, const py::object& vs,
              double c_threshold, double v_threshold, const std::string& device, MPI_Fint handle,
-             bool partitioned, const std::array<int, 2>& grid, const Cell& period, const std::string& backend)
+             bool partitioned, const std::array<int, 2>& grid, const Cell& period, const std::string& backend,
+             const std::vector<std::tuple<int, int, Cell>>& sectors)
         : partitioned_(partitioned), lattice_(lattice), period_(period), counts_(counts)
     {
         if (device != "cpu" && device != "cuda")
@@ -149,13 +163,20 @@ public:
         else if (backend == "gdla")
         {
 #ifdef PYLRI_GDLA
-            contraction_ = make_gdla(counts_, auxiliary_, device == "cuda");
+            contraction_ = make_gdla(counts_, auxiliary_, device == "cuda", !sectors.empty());
 #else
             throw std::invalid_argument("LibGDLA exchange requires a wheel built with PYLRI_GDLA=ON");
 #endif
         }
         else
             throw std::invalid_argument("backend must be libri or gdla");
+        using namespace RI::Array_Operator;
+        for (const auto& [i, j, r] : sectors)
+        {
+            check_indices(i, j);
+            if (!contraction_->sectors[{i, j}].insert(r % period).second)
+                throw std::invalid_argument("Duplicate output sector modulo the BvK period");
+        }
         contraction_->setup(comm_, atoms_, lattice_, period_, c, v, c_threshold, v_threshold);
     }
 
@@ -222,7 +243,17 @@ public:
         const auto& p = period_;
         std::set<int> rows;
         std::set<std::pair<int,Cell>> cols;
-        for (int i : row_atoms_)
+        if (!contraction_->sectors.empty())
+        {
+            for (const auto& [ij, cells] : contraction_->sectors)
+                if (owns_row(ij.first))
+                {
+                    rows.insert(ij.first);
+                    for (const auto& r : cells)
+                        cols.emplace(ij.second, r);
+                }
+        }
+        else for (int i : row_atoms_)
         {
             if (owns_row(i)) rows.insert(i);
             for (int x = 0; x < p[0]; ++x)
@@ -435,10 +466,15 @@ private:
         return i >= begin && i < begin + nat / size_ + (rank_ < nat % size_);
     }
 
-    void check_pair(int i, int j) const
+    void check_indices(int i, int j) const
     {
         if (i < 0 || j < 0 || size_t(i) >= counts_.size() || size_t(j) >= counts_.size())
             throw std::invalid_argument("Atom index outside RI geometry");
+    }
+
+    void check_pair(int i, int j) const
+    {
+        check_indices(i, j);
         if (!owns_row(i))
             throw std::invalid_argument("RI block outside this rank's first-atom partition");
     }
@@ -520,7 +556,7 @@ PYBIND11_MODULE(_exchange, m)
         .def(py::init<const std::array<Position, 3>&, const std::vector<Position>&,
                       const std::vector<int>&, const py::object&, const py::object&, double, double,
                       const std::string&, MPI_Fint, bool, const std::array<int, 2>&, const Cell&,
-                      const std::string&>())
+                      const std::string&, const std::vector<std::tuple<int, int, Cell>>&>())
         .def("apply", &Exchange::apply)
         .def("apply_periodic", &Exchange::apply_periodic)
         .def("set_derivatives", &Exchange::set_derivatives)

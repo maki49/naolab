@@ -4,6 +4,7 @@ import numpy as np
 from ao import fold_blocks
 from ao.ri import atom_rows, density_blocks, fit_periodic, product_mesh
 from .density import pauli_components
+from .exchange_stars import ExchangeStars
 
 
 def expectation(matrices, density, weights):
@@ -24,11 +25,16 @@ class Fock:
         self.k = mesh.k
         repeat, shift = product_mesh(mesh.k, mesh.weights)
         self.period = repeat*(1+shift)
+        self.stars = None
+        options = {}
+        if g.exx_symmetry_realspace:
+            self.stars = ExchangeStars(self.sym, self.period, orbitals.comm, g.nspin)
+            options["sectors"] = self.stars.sectors
         cs, vs, dc, dv = fit_periodic(g.lattice, g.sites, g.species, g.orbitals, repeat,
                                        g.ri, orbitals.comm, derivatives=g.cal_force)
         self.ri = PeriodicRIExchange(g.lattice, g.sites, np.diff(self.offsets), cs, vs, self.period,
                                      comm=orbitals.comm, partitioned=True, backend=backend,
-                                     device=device if cuda_compiled else "cpu", **g.thresholds)
+                                     device=device if cuda_compiled else "cpu", **options, **g.thresholds)
         if g.cal_force:
             self.ri.set_derivatives(dc, dv, **g.thresholds)
         self.gamma = orbitals.gamma
@@ -53,12 +59,26 @@ class Fock:
             for channel in dm:
                 yield channel/self.g.degeneracy, self.g.degeneracy
 
+    def blocks(self, dm):
+        """Local signed exchange blocks, before hybrid scaling and k folding."""
+        channels = []
+        for component, _ in self._components(dm):
+            values = {}
+            for factor, blocks in self._blocks(component):
+                part = self.ri.apply_exchange(blocks)
+                if factor == 1.:
+                    values = part
+                else:
+                    for key, x in part.items():
+                        values[key] = values.get(key, 0.) + factor*x
+            channels.append(values)
+        return self.stars.restore(channels) if self.stars else channels
+
     def matrix(self, dm):
         g = self.g
         fields = []
-        for component, _ in self._components(dm):
-            local = sum(factor*fold_blocks(self.ri.apply_exchange(blocks), g.lattice, g.k, self.offsets)
-                        for factor, blocks in self._blocks(component))
+        for blocks in self.blocks(dm):
+            local = fold_blocks(blocks, g.lattice, g.k, self.offsets)
             k = self.domain.sum(local)
             fields.append(.5*g.alpha*(k+k.conj().swapaxes(-1, -2)))
         if g.spinor:

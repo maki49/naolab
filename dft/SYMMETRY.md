@@ -37,3 +37,67 @@ $*a$ 表示只在 $a=1$ 时取复共轭。[EXX](src/exchange.py) 先对代表点
 - 纯时间反演在磁性旋量中一般不成立。`symmetry 0` 在有初始磁矩的旋量计算中保留完整网格。反幺正操作与空间操作的组合由 `symmetry 1` 检查。
 
 [回归测试](test/test_symmetry.py)包括半胞平移互换自旋的反铁磁链、固定磁矩的共线 H₃、沿 $y$ 轴磁化的旋量 H₃ 和全相对论 Si。HSE 格点势按 ABACUS 的 `cal_sgn_vxc` 在密度或梯度太小时屏蔽梯度项，避免驻点处的舍入误差被放大。
+
+## 实空间交换约化
+
+使用本分支重新编译的 [pylri](../pybind11/README.md)。在 HF、PBE0 或 HSE 的 `INPUT` 中加上以下两行，或在 Python 中传入相应关键字。实空间约化默认关闭，可以单独检查 $k$ 点约化。
+
+```text
+symmetry 1
+exx_symmetry_realspace 1
+```
+
+```python
+from dft import run_scf
+
+state = run_scf(case, symmetry=1, exx_symmetry_realspace=True, exx_backend="gdla")
+print(state["irreducible_exchange_blocks"], state["exchange_blocks"])
+```
+
+[ExchangeStars](src/exchange_stars.py) 对**有向**原子对和晶胞平移取轨道。令 $B$ 为各方向原生 Born–von Kármán 周期组成的对角矩阵。只有 $B^{-1}WB$ 为整数矩阵的操作能置换这套剩余类。对半步偏移的轴，$B$ 取实际采样数的两倍，密度矩阵的反周期符号已含在傅里叶变换里。
+
+$$
+P_{ij}(R)=\sum_k w_k e^{-2\pi i k\cdot R}P_{ij}(k),\qquad
+(i,j,R)\mapsto(p_i,p_j,R'),\quad R'=WR+n_j-n_i\pmod{B\mathbb Z^3}.
+$$
+
+对每个轨道仅把一个代表交给原生后端做输出筛选。输入仍包含所有必要的 $C,V,P(R)$。原生收缩得到的 $K$ 先恢复为复矩阵，再联合变换自旋分量
+
+$$
+K^{u}_{p_i p_j}(R')=\sum_v M_{uv}(g)\,O_i(Q)
+     [K^v_{ij}(R)]^{*a} O_j(Q)^T.
+$$
+
+标量 $M=1$，共线时 $M$ 选择保持或交换通道，旋量时 $M=\operatorname{diag}(1,(-1)^a A_g)$ 作用在电荷和三个 Pauli 分量上。MPI 只把代表块发给需要它的第一原子行所属进程。每个进程恢复本地行，再按 $e^{2\pi i k\cdot R}$ 折回代表 $k$ 点。这个映射用于采样网格上的 $K(k)$，不提供速度对易子所需的最近镜像力臂。
+
+- [LibRI](../pybind11/libri/exchange.cpp) 在 `cal_Hs` 期间用 `set_symmetry`，调用结束恢复原过滤条件。
+- [LibGDLA](../pybind11/libgdla/gdla.cpp) 的完整收缩用 `PeriodicEXX`。当前版本 5b2187a 通过 `PeriodicGW` 开放输出筛选。两者的底层 `PeriodicLoop3` 都收缩 $C_a V_{a_0 b_0} C_b P_{a_i b_j}$，$i,j\in\{1,2\}$。筛选路径设置 $W=V$、$G=P$，无需频率积分。交换负号、单位和自旋因子由两条路径共用。
+- 约化只作用于交换矩阵。固定密度矩阵下的交换力及绑定中的交换应力仍做完整收缩。LibGDLA 在装入几何导数时才初始化独立的 `PeriodicEXX` 导数计算，保留了指向原始 $C,V$ 存储的引用。当前 SCF 仍在每个进程恢复全网格 $P(k)$，输出也会汇集所有能带和轨道。这里节省的是对角化与交换收缩工作量。
+
+### 验证与计时
+
+[回归测试](test/test_symmetry.py)用全网格 SCF 检验实空间约化，另用任意对称投影后的旋量矩阵逐块检验恢复。偏移 $2^3$ 的 Si 中，$k$ 点从 8 个减到 2 个，原生周期为 $4^3$，256 个有向块只收缩 40 个。在 Fisherd，CPU 全网格 LibRI 和单卡两种约化后端的 SZ 基组 HSE 自洽均用 9 步。相对 CPU 参考，总能绝对差小于 $1.1\times10^{-12}$ Ry，最大力分量差小于 $9\times10^{-14}$ Ry/Bohr。
+
+[计时脚本](test/benchmark_exchange.py)固定同一份收敛的 Si PBE 单自旋密度，使用 HSE 的 $C,V$，将两项几何筛选阈值设为零。表内是从本地 $P(R)$ 到代表点 $K(k)$ 的墙钟时间中位数，单位 ms。包括绑定转换、原生收缩、块通信、按需恢复、折叠和 MPI 归并。制备密度、拟合、初始化、$P(k)$ 变换和求力都在计时之外。每个配置预热两次，轮换顺序运行 11 次，MPI 每步取最慢进程。最后一列为约化后 LibRI 时间除以 LibGDLA 时间。
+
+| 设备和 MPI × OMP | 基组 | Γ 中心网格 | LibRI 全块 | LibRI 约化 | LibGDLA 全块 | LibGDLA 约化 | 约化后加速比 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CPU 1 × 1 | SZ | $3^3$ | 38.87 | 9.81 | 23.46 | 9.26 | 1.06 |
+| CPU 1 × 1 | SZ | $4^3$ | 105.04 | 24.41 | 51.91 | 18.90 | 1.29 |
+| CPU 2 × 2 | SZ | $3^3$ | 29.48 | 7.50 | 34.29 | 12.25 | 0.61 |
+| CPU 2 × 2 | SZ | $4^3$ | 74.16 | 15.66 | 78.07 | 27.26 | 0.57 |
+| CPU 1 × 1 | DZP | $3^3$ | 2670.20 | 433.94 | 766.90 | 250.37 | 1.73 |
+| CPU 2 × 2 | DZP | $3^3$ | 818.48 | 146.07 | 447.13 | 110.69 | 1.32 |
+| RTX 3090 1 × 4 | SZ | $3^3$ | 13.81 | 12.63 | 18.24 | 8.36 | 1.51 |
+| RTX 3090 1 × 4 | SZ | $4^3$ | 25.58 | 23.76 | 37.42 | 17.14 | 1.39 |
+| RTX 3090 1 × 4 | DZP | $3^3$ | 245.74 | 97.81 | 196.76 | 59.39 | 1.65 |
+| RTX 3090 1 × 4 | DZP | $4^3$ | 494.17 | 185.60 | 417.14 | 118.10 | 1.57 |
+
+本地 CPU 为 Core Ultra 9 285H，使用 OpenBLAS。单卡为 Fisherd 的 RTX 3090，使用 CUDA 12.4 和 MKL。BLAS 均为单线程。$3^3$ 和 $4^3$ 分别保留 10/108 和 18/256 个实空间块。所有计时配置中 $K(R)$、$K(k)$ 和交换能相对完整 LibRI 参考的最大差均小于 $4\times10^{-13}$ Ry。SZ 小体系双进程下 LibRI 更快。DZP 的单卡 $4^3$ 约化中，LibGDLA 原生调用占 109.15 ms，恢复占 4.29 ms。更换体系或并行布局需要重新计时。
+
+```bash
+export MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 I_MPI_PIN=0
+OMP_NUM_THREADS=1 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --basis dzp --repeats 11
+OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --basis dzp --repeats 11
+OMP_NUM_THREADS=4 .venv/bin/python -m dft.test.benchmark_exchange --size 4 --basis dzp --device cuda --repeats 11
+```

@@ -15,11 +15,14 @@ def main():
     parser.add_argument("--libxc", type=Path)
     parser.add_argument("--exx-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--symmetry", type=int, choices=(-1, 0, 1), help="override symmetry in INPUT")
+    parser.add_argument("--exx-symmetry-realspace", action=argparse.BooleanOptionalAction,
+                        help="select symmetry-inequivalent native exchange blocks")
     parser.add_argument("--forces", action=argparse.BooleanOptionalAction, help="override cal_force in INPUT")
     args = parser.parse_args()
     comm = get_comm()
     result = run_scf(args.case, comm=comm, device=args.device, libxc=args.libxc, verbose=True,
-                     forces=args.forces, exx_backend=args.exx_backend, symmetry=args.symmetry)
+                     forces=args.forces, exx_backend=args.exx_backend, symmetry=args.symmetry,
+                     exx_symmetry_realspace=args.exx_symmetry_realspace)
     if not comm.rank:
         save_result(args.output, result)
         print("Converged" if result["converged"] else "Unconverged", args.output)
