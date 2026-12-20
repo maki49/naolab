@@ -4,7 +4,7 @@
 
 比较对象是本仓库的 `dft.run_scf` 与 ABACUS 的 LCAO 基态路径。源码链接固定在本次核对的 `develop` 快照 `09b6f95e2`，与仓库测试数据一致。已有积分和响应工具能复用的部分在表中单列说明。排序先看缺失时会排除哪些常用体系、能否得到可信的能量和导数，再看能减少多少主要计算和存储。
 
-下表保留初始优先级，已接入的能力标为已实现。性能方面可独立试做非磁不可约 $k$ 点，保留完整网格作为数值基准。
+下表保留初始优先级，已接入的能力标为已实现。[对称性实现与验证](SYMMETRY.md)保留完整网格作为数值基准。
 
 ## 基本功能与正确性
 
@@ -26,7 +26,7 @@
 
 | 顺序 | 优先工作 | 当前代价及验收 | ABACUS 参考 |
 |---:|---|---|---|
-| 10 | **非磁不可约 $k$ 点与密度恢复** | 保留与偏移网格相容的空间群操作，满足条件时加入时间反演。可把对角化次数从 $N_k$ 降到不可约点数。先核对恢复后的整张密度、势和总能，再比较力。下方有 Si 检查。 | [约化](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/klist.cpp#L100) · [密度对称化](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_estate/module_charge/chg_symm.cpp#L15) · [恢复 $P(k)$](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/module_symmetry/symm_rotation_k.cpp#L135) |
+| 10 | **已实现非磁不可约 $k$ 点与密度恢复** | 保留与偏移网格相容的空间群操作，满足条件时加入时间反演。可把对角化次数从 $N_k$ 降到不可约点数。先核对恢复后的整张密度、势和总能，再比较力。下方有 Si 检查。 | [约化](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/klist.cpp#L100) · [密度对称化](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_estate/module_charge/chg_symm.cpp#L15) · [恢复 $P(k)$](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/module_symmetry/symm_rotation_k.cpp#L135) |
 | 11 | **分布式 AO 与本征求解** | 目前每个进程保存 $O(N_k N_{\rm AO}^2)$ 的矩阵，每步稠密求解总成本约 $O(N_k N_{\rm AO}^3)$。先按 $k$ 点分组，局部构造 $P(R)$ 后归约。大矩阵再用二维块循环、ELPA 或 ScaLAPACK，减少全量收集。记录峰值内存、通信量和每步时间。 | [二维并行](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_hsolver/parallel_k2d.cpp) · [AO 布局](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_basis/module_ao/parallel_orbitals.cpp) · [ELPA](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_hsolver/diago_elpa.cpp) |
 | 12 | **磁群及反幺正操作** | 只保留与磁结构相容的操作。考虑磁矩的轴矢量变换、时间反演、旋量旋转和复共轭。对铁磁、反铁磁和含 SOC 的体系逐项核对完整网格的电荷、磁化、能带与力。依赖第 3、6、10 项的相应表示。 | [磁群](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/module_symmetry/symm_magnetic.cpp#L10) · [自旋旋转](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/module_symmetry/symm_rot_spin.cpp#L17) · [磁化恢复](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_estate/module_charge/chg_symm.cpp#L22) |
 | 13 | **EXX 实空间约化与筛选** | 在兼容 Born–von Kármán 周期的原子对和平移轨道上选代表，交给 LibRI 筛选和收缩，再恢复全部 $K(R)$。比较每个块、$K(k)$、交换能和力，同时统计保留块数及实际收缩时间。依赖第 8 项。 | [超胞群](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_cell/module_symmetry/irred_sec_bvk.cpp#L59) · [`set_symmetry`](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_ri/exx_lri.hpp#L923) · [`restore_HR`](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_ri/module_exx_symmetry/symm_rotation_r.hpp#L79) |
@@ -36,7 +36,7 @@
 
 [spglib 的网格接口](https://spglib.readthedocs.io/en/stable/api/autodoc/spglib.kpoints.html)可给出偏移网格的不可约点映射。[磁对称接口](https://spglib.readthedocs.io/en/stable/api/autodoc/spglib.msg.html)可给出旋转、平移和时间反演标记。接入时还要在具体表示中恢复物理量。
 
-**标量电荷。** 在完整网格 SCF 已收敛的同一个势上，用 [Si 检查脚本](test/probe_symmetry.py) 取代表点的占据轨道重建密度。8 个点分为大小为 2 和 6 的两个星。仅乘星权重就能保持电子数，但归一化误差 $\int|\rho_{\rm rep}-\rho_{\rm full}|\,d^3r/N_e$ 达到 0.08746。晶体的 48 个操作中有 12 个保持这一偏移网格，按这 12 个操作及其分数平移对格点密度取平均，误差约为 $3.25\times10^{-15}$。这个检查验证固定势下的恢复，SCF 主循环仍用完整网格。
+**标量电荷。** 在完整网格 SCF 已收敛的同一个势上，用 [Si 检查脚本](test/probe_symmetry.py) 取代表点的占据轨道重建密度。8 个点分为大小为 2 和 6 的两个星。仅乘星权重就能保持电子数，但归一化误差 $\int|\rho_{\rm rep}-\rho_{\rm full}|\,d^3r/N_e$ 达到 0.08746。晶体的 48 个操作中有 12 个保持这一偏移网格，按这 12 个操作及其分数平移对格点密度取平均，误差约为 $3.25\times10^{-15}$。这个检查验证固定势下的恢复，[自洽测试](test/test_symmetry.py)再对照独立的全网格 SCF。
 
 ```bash
 .venv/bin/python -m pip install spglib

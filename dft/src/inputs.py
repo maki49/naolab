@@ -72,6 +72,7 @@ class System:
             raise ValueError("Expected calculation scf and basis_type lcao")
         off = ("0", "f", "false", ".false.")
         self.cal_force = inp.get("cal_force", "0").lower() not in off
+        self.symmetry = int(inp.get("symmetry", -1))
         for key in ("dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
                     "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
             if inp.get(key, "0").lower() not in off:
