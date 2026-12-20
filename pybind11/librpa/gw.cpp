@@ -1,16 +1,16 @@
 #include "input.h"
 #include <api/instance_manager.h>
+#include <mpi/base_mpi.h>
+#include <limits>
 
 namespace mbpt {
 using namespace pybind11::literals;
 
 static void initialize() {
-    int initialized, finalized, size;
+    int initialized, finalized;
     MPI_Initialized(&initialized);
     MPI_Finalized(&finalized);
     if (!initialized || finalized) throw std::runtime_error("An active MPI session is required");
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
-    if (size != 1) throw std::runtime_error("The dense GW/BSE bindings require one MPI rank");
     int threading;
     MPI_Query_thread(&threading);
     if (threading < MPI_THREAD_MULTIPLE)
@@ -29,6 +29,10 @@ static void initialize() {
 }
 
 Input::Input(const py::dict& data, const py::dict& cs) {
+    initialize();
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    partitioned = data.contains("partitioned") && data["partitioned"].cast<bool>();
     ao = data["ao"].cast<std::vector<int>>();
     aux = data["aux"].cast<std::vector<int>>();
     const int nat = ao.size();
@@ -36,7 +40,7 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     const auto energies = data["energies"].cast<Array<double>>();
     no = data["nocc"].cast<int>();
     if (energies.ndim() != 2 || no < 1 || no >= energies.shape(1)
-        || nat == 0 || ao.size() != aux.size() || cs.empty()
+        || nat == 0 || ao.size() != aux.size()
         || *std::min_element(ao.begin(), ao.end()) < 1
         || *std::min_element(aux.begin(), aux.end()) < 1)
         throw py::value_error("Invalid occupied, band, AO or auxiliary sizes");
@@ -69,7 +73,8 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     span = *bounds.second - *bounds.first;
     gap = lumo - homo;
     if (!(gap > 0) || !std::isfinite(span)) throw py::value_error("LibRPA needs insulating bands");
-    initialize();
+    aux_offsets.resize(nat + 1);
+    std::partial_sum(aux.begin(), aux.end(), aux_offsets.begin() + 1);
     handler.reset(librpa_create_handler(MPI_COMM_WORLD));
     auto* h = handler.get();
     librpa_set_scf_dimension(h, 1, nk, nb, nao);
@@ -83,33 +88,51 @@ Input::Input(const py::dict& data, const py::dict& cs) {
     librpa_set_ao_basis_aux(h, nat, naux_i.data());
     for (int ik : indices)
         librpa_set_wfc_packed(h, 0, ik, nb, nao, reinterpret_cast<const double*>(wfc.data(ik)));
-    for (auto item : cs) {
-        auto [i, j, cell] = item.first.cast<Key>();
-        const auto c = checked<double>(item.second, {aux.at(i), ao.at(i), ao.at(j)}, "C");
-        // pyabacus stores (mu,i,j), LibRPA's C input expects (i,j,mu).
-        const auto ijm = c.attr("transpose")(1, 2, 0).cast<Array<double>>();
-        librpa_set_lri_coeff(h, LIBRPA_ROUTING_LIBRI, i, j, ao[i], ao[j], aux[i], cell.data(), ijm.data());
-    }
+    read_blocks([&] {
+        if (cs.empty() && (!partitioned || size == 1))
+            throw py::value_error("Missing RI coefficients");
+        for (auto item : cs) {
+            auto [i, j, cell] = item.first.cast<Key>();
+            const auto c = checked<double>(item.second, {aux.at(i), ao.at(i), ao.at(j)}, "C");
+            // LibRI redistributes uniquely owned C blocks to each contraction.
+            if (!partitioned && i % size != rank) continue;
+            // pyabacus stores (mu,i,j), LibRPA's C input expects (i,j,mu).
+            const auto ijm = c.attr("transpose")(1, 2, 0).cast<Array<double>>();
+            librpa_set_lri_coeff(h, LIBRPA_ROUTING_LIBRI, i, j, ao[i], ao[j], aux[i], cell.data(), ijm.data());
+        }
+    });
 }
 
 Input::Input(const py::dict& data, const py::dict& cs, py::array vq) : Input(data, cs) {
     const auto v = checked<Complex>(vq, {nk, naux(), naux()}, "V(q)");
     auto* h = handler.get();
-    for (int k : indices) {
-        int row = 0;
-        for (size_t i = 0; i < aux.size(); ++i) {
-            int col = 0;
-            for (size_t j = 0; j < aux.size(); ++j) {
-                const int m = aux[i], n = aux[j];
-                std::vector<Complex> block(size_t(m) * n);
-                for (int a = 0; a < m; ++a)
-                    std::copy_n(v.data(k, row + a, col), n, block.data() + size_t(a) * n);
-                librpa_set_aux_cut_coulomb_k_atom_pair_packed(h, k, i, j, m, n,
-                    reinterpret_cast<const double*>(block.data()), 0.);
-                col += n;
-            }
-            row += aux[i];
+    auto ds = librpa_int::api::get_dataset_instance(h);
+    // Use LibRPA's own upper-triangle distribution. Each atom pair owns
+    // every q so that the EXX Fourier transform can be done locally.
+    // Query the local pairs without the all-rank metadata exchange:
+    // GW (or static screening if called first) initializes that table.
+    const auto& grid = ds->blacs_h;
+    const auto pairs = librpa_int::dispatch_upper_triangular_tasks(
+        static_cast<int>(aux.size()), grid.myid, grid.nprows, grid.npcols, grid.myprow, grid.mypcol);
+    for (const auto& [i, j] : pairs) {
+        const int m = aux[i], n = aux[j];
+        std::vector<Complex> block(size_t(m) * n);
+        for (int k : indices) {
+            for (int a = 0; a < m; ++a)
+                std::copy_n(v.data(k, aux_offsets[i] + a, aux_offsets[j]), n, block.data() + size_t(a) * n);
+            librpa_set_aux_cut_coulomb_k_atom_pair_packed(h, k, i, j, m, n,
+                reinterpret_cast<const double*>(block.data()), 0.);
         }
+    }
+}
+
+void Input::sum_tiles(Array<Complex>& array) const {
+    if (size == 1) return;
+    auto* data = array.mutable_data();
+    for (py::ssize_t offset = 0; offset < array.size();) {
+        const int count = std::min<py::ssize_t>(INT_MAX, array.size() - offset);
+        MPI_Allreduce(MPI_IN_PLACE, data + offset, count, MPI_C_DOUBLE_COMPLEX, MPI_SUM, MPI_COMM_WORLD);
+        offset += count;
     }
 }
 
@@ -146,17 +169,35 @@ static py::dict g0w0(Input& in, py::array vxc, int nfreq, double minimax_emax) {
         ~Cleanup() { ds.invalidate_compute_objects(); }
     } cleanup{*librpa_int::api::get_dataset_instance(h)};
     in.grid_nfreq = 0;
-    librpa_build_exx(h, &opts);
-    librpa_get_exx_pot_kgrid(h, &opts, 1, nk, in.indices.data(), 0, nb, exx.mutable_data());
+    // The native GW builder also prepares exchange. Starting with a
+    // separate EXX build would repeat the atom-pair setup and collectives.
     librpa_build_g0w0_sigma(h, &opts);
-    librpa_get_g0w0_qpe_kgrid(h, &opts, 1, nk, in.indices.data(), 0, nb, xc.data(), exx.data(),
-                               re.mutable_data(), im.mutable_data(), qp.mutable_data());
+    // The getters accept a local k list. Do the analytic continuation and
+    // quasiparticle iteration only once per state, including when size > nk.
+    std::vector<int> counts(in.size), offsets(in.size);
+    for (int r = 0; r < in.size; ++r) {
+        counts[r] = nb * (nk / in.size + (r < nk % in.size));
+        offsets[r] = nb * ((nk / in.size) * r + std::min(r, nk % in.size));
+    }
+    const int start = offsets[in.rank], local = counts[in.rank] / nb;
+    const auto* iks = in.indices.data() + start / nb;
+    auto arrays = {&exx, &re, &im, &qp};
+    for (auto* a : arrays)
+        std::fill_n(a->mutable_data() + start, counts[in.rank], std::numeric_limits<double>::quiet_NaN());
+    librpa_get_exx_pot_kgrid(h, &opts, 1, local, iks, 0, nb, exx.mutable_data() + start);
+    librpa_get_g0w0_qpe_kgrid(h, &opts, 1, local, iks, 0, nb, xc.data() + start, exx.data() + start,
+                             re.mutable_data() + start, im.mutable_data() + start, qp.mutable_data() + start);
+    if (in.size > 1)
+        for (auto* a : arrays)
+            MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DOUBLE, a->mutable_data(), counts.data(), offsets.data(),
+                           MPI_DOUBLE, MPI_COMM_WORLD);
     in.grid_nfreq = nfreq;
     in.grid_emax = opts.minimax_emax;
     return py::dict("exx"_a=exx, "sigc_re"_a=re, "sigc_im"_a=im, "qp"_a=qp);
 }
 
 PYBIND11_MODULE(mbpt, m) {
+    m.attr("mpi") = true;
     DatasetClass dataset(m, "Dataset", "Fixed KS, RI and Coulomb input shared by GW, screening and BSE.");
     dataset.def(py::init<const py::dict&, const py::dict&, py::array>(), "data"_a, "cs"_a, "vq"_a)
            .def("g0w0", &g0w0, "vxc"_a, "nfreq"_a=16, "minimax_emax"_a=-1.);

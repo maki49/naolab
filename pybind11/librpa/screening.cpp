@@ -49,35 +49,35 @@ static Array<Complex> static_wq(Input& in, int nfreq, double minimax_emax) {
         opts.sqrt_coulomb_threshold, false, opts.option_dielect_func, {}, nullptr,
         ds->blacs_h, ds->desc_abf);
     Array<Complex> w({in.nk, n, n});
+    std::fill_n(w.mutable_data(), w.size(), Complex{});
     auto out = w.mutable_unchecked<3>();
+    const auto& desc = ds->desc_abf;
     const auto restore = [&](const auto& blocks) {
         const auto& at_zero = blocks.at(0.);
         for (int k : in.indices) {
             const auto& tile = at_zero.at(ds->pbc.klist.at(k));
-            for (int i = 0; i < n; ++i)
-                for (int j = 0; j < n; ++j)
-                    out(k, i, j) = tile(i, j);
+            for (int j = 0; j < desc.n_loc(); ++j)
+                for (int i = 0; i < desc.m_loc(); ++i)
+                    out(k, desc.indx_l2g_r(i), desc.indx_l2g_c(j)) = tile(i, j);
         }
     };
     if (!wc.real_q.empty()) restore(wc.real_q);
     else restore(wc.complex_q);
     // Restore V from the same owned blocks used for screening. No Python
     // buffer is borrowed, and callers may discard the original dense V(q).
-    int row = 0;
-    for (size_t a = 0; a < in.aux.size(); ++a) {
-        int col = 0;
-        for (size_t b = 0; b < in.aux.size(); ++b) {
-            const auto& bare = ds->vq_cut.at(a).at(b);
-            for (int k : in.indices) {
-                const auto& block = *bare.at(ds->pbc.klist.at(k));
-                for (int i = 0; i < in.aux[a]; ++i)
-                    for (int j = 0; j < in.aux[b]; ++j)
-                        out(k, row + i, col + j) += block(i, j);
-            }
-            col += in.aux[b];
+    for (const auto& [a, b] : ds->atpairs_local) {
+        const auto& bare = ds->vq_cut.at(a).at(b);
+        const int row = in.aux_offsets[a], col = in.aux_offsets[b];
+        for (int k : in.indices) {
+            const auto& block = *bare.at(ds->pbc.klist.at(k));
+            for (int i = 0; i < in.aux[a]; ++i)
+                for (int j = 0; j < in.aux[b]; ++j) {
+                    out(k, row + i, col + j) += block(i, j);
+                    if (a != b) out(k, col + j, row + i) += std::conj(block(i, j));
+                }
         }
-        row += in.aux[a];
     }
+    in.sum_tiles(w);
     return w;
 }
 

@@ -1,4 +1,4 @@
-"""Small-cell integration checks. Run from the repo root with one MPI rank."""
+"""Small-cell integration checks. Run collectively from the repo root."""
 from importlib.util import find_spec
 import os
 from pathlib import Path
@@ -15,6 +15,28 @@ else:
     mbpt = None
 
 CASE = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+
+
+def variant_model(*, mesh=None, dimer_pair=False):
+    """Use the H2 cell for alternate meshes and a four-band H2 pair."""
+    from dft import run_scf
+    from lr.bse import GWScreening
+
+    with TemporaryDirectory() as tmp:
+        case = Path(tmp)
+        inputs = (CASE/"INPUT").read_text().replace("../../../tests", str(CASE.parents[2]/"tests"))
+        structure = (CASE/"STRU").read_text()
+        if dimer_pair:
+            inputs = inputs.replace("nbands 2", "nbands 4")
+            # Two copies at y = 2 and 6 Bohr, with the original bond length.
+            header, sites = structure.rsplit("\n2\n", 1)
+            structure = header + "\n4\n" + "".join(
+                sites.replace("4.0 4.0", f"{y} 4.0") for y in (2., 6.))
+        (case/"INPUT").write_text(inputs)
+        (case/"STRU").write_text(structure)
+        kpt = (CASE/"KPT").read_text() if mesh is None else f"K_POINTS\n0\nGamma\n{mesh} 1 1 0 0 0\n"
+        (case/"KPT").write_text(kpt)
+        return GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
 
 
 def pole_self_energy(model, qp):
@@ -48,7 +70,7 @@ def folded_kernels(model):
     # Occupied and empty states are separately sorted by energy in the supercell.
     order = np.argsort(model.e.ravel())
     wfc = np.einsum('kt,kim->kmti', phases, g.c).reshape(nk*model.nb, -1)
-    data = dict(ao=model.data['ao']*nk, aux=model.data['aux']*nk, mesh=(1, 1, 1),
+    data = dict(partitioned=model.comm.size > 1, ao=model.data['ao']*nk, aux=model.data['aux']*nk, mesh=(1, 1, 1),
                 energies=model.e.reshape(-1)[order][None], nocc=nk*no,
                 lattice=model.mesh[:, None]*g.lattice,
                 reciprocal=model.data['reciprocal']/model.mesh[:, None],
@@ -79,7 +101,8 @@ def folded_kernels(model):
     return kernels, sectors, order
 
 
-@unittest.skipUnless(mbpt is not None and MPI.COMM_WORLD.size == 1, "needs single-rank LibRPA")
+@unittest.skipUnless(mbpt is not None and (MPI.COMM_WORLD.size == 1 or getattr(mbpt, "mpi", False)),
+                     "needs LibRPA with the requested MPI support")
 class TestGW(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -98,8 +121,8 @@ class TestGW(unittest.TestCase):
         # Project directly on the sampled Bloch functions. The stored SCF
         # density is renormalized after quadrature, unlike each orbital.
         g = PeriodicOrbitals.from_scf(state)
-        v = LocalXC(state["density"][None], None, "lda", os.getenv("LIBXC")).v.ravel()
-        diag = g.dv*np.einsum("kpj,p->kj", abs(g.psi)**2, v)
+        v = LocalXC(g.spin_density, None, "lda", os.getenv("LIBXC")).v.ravel()
+        diag = g.dv*g.domain.sum(np.einsum("kpj,p->kj", abs(g.psi)**2, v))
         np.testing.assert_allclose(diag, state["vxc_Ry"], atol=1e-9, rtol=0.)
         b = model.products[:, :, :, :model.no]
         x = -np.einsum("klijP,klPQ,klijQ->ki", b.conj(), model.vq[model.transfer], b)/model.nk
@@ -153,6 +176,54 @@ class TestGW(unittest.TestCase):
         self.assertIs(m.dataset, m.dataset)
         np.testing.assert_allclose(ds.static_wq(20), m.dense_wq, atol=1e-10, rtol=0.)
 
+    @unittest.skipUnless(MPI.COMM_WORLD.size > 1, "needs multiple ranks")
+    def test_mpi_blocks(self):
+        from lr.bse import GWScreening
+
+        m, comm = self.model, MPI.COMM_WORLD
+        self.assertTrue(m.data["partitioned"])
+        self.assertTrue(all(i % comm.size == comm.rank for i, j, r in m.cs))
+        self.assertTrue(all(i % comm.size == comm.rank for i, j, r in m.vs))
+        cs, vs = (dict(item for part in comm.allgather(blocks) for item in part.items())
+                  for blocks in (m.cs, m.vs))
+        full = dict(m.data, partitioned=False)
+        ds = mbpt.Dataset(full, cs, m.vq)
+        np.testing.assert_allclose(ds.static_wq(), m.dense_wq, atol=1e-10, rtol=0.)
+        gw = ds.g0w0(m.vxc)
+        for name, value in self.gw.items():
+            np.testing.assert_allclose(gw[name], value, atol=2e-6, rtol=0.)
+        if getattr(mbpt, "finite_q", False):
+            q = m.g.k[1]
+            blocks = ds.bse_kernels(vs, m.real_space(m.wq), q=q)
+            np.testing.assert_allclose(blocks, m.dense_kernels(q), atol=1e-11, rtol=0.)
+            result = m.solve(self.gw["qp"], q)
+            if hasattr(mbpt, "BSE"):
+                for sector in m._bse.sectors.values():
+                    self.assertEqual(len(sector), 4)
+                    self.assertTrue(all((v is None) == bool(comm.rank) for v in sector.values()))
+                # If just one rank replaces its dictionary, every rank must
+                # still take the same prepare/cache path.
+                ws = m.real_space(m.wq)
+                trial = m.solve(m.e, q, screened=(m.mesh, ws), tda=True)
+                if not comm.rank:
+                    ws = ws.copy()
+                again = m.solve(m.e, q, screened=(m.mesh, ws), tda=True)
+                np.testing.assert_allclose(again.energies, trial.energies, atol=1e-11, rtol=0.)
+            for a in (result.energies, result.x, result.y, result.residuals):
+                np.testing.assert_array_equal(a, comm.bcast(a, root=0))
+
+        # Corrupt only the owner. Other ranks must not enter a native
+        # collective with a partial input after the owner has failed.
+        broken = dict(m.cs)
+        if comm.rank == 0:
+            broken[0, 0, (0, 0, 0)] = np.zeros((1, 1, 0))
+        with self.assertRaisesRegex(ValueError, "rank 0"):
+            mbpt.Dataset(m.data, broken, m.vq)
+        if comm.rank == 0:
+            del broken[0, 0, (0, 0, 0)]
+        with self.assertRaisesRegex(ValueError, "rank 0"):
+            GWScreening(self.state, integrals=(broken, m.vs))
+
     def test_invalid_inputs(self):
         m = self.model
         with self.assertRaisesRegex(ValueError, "k mesh"):
@@ -167,19 +238,27 @@ class TestGW(unittest.TestCase):
             mbpt.static_wq(m.data, m.cs, m.vq[:1])
 
     def test_single_transition(self):
-        from dft import run_scf
-        from lr.bse import GWScreening
+        m = variant_model(mesh=1)
+        np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-10, rtol=0.)
+        gw = m.g0w0()
+        np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6)
+        if hasattr(mbpt, "BSE"):
+            # Every non-root BLACS tile is empty for this one transition.
+            result = m.solve(gw["qp"])
+            self.assertLess(result.residuals.max(), 1e-11)
 
-        with TemporaryDirectory() as tmp:
-            case = Path(tmp)
-            inputs = (CASE/"INPUT").read_text().replace("../../../tests", str(CASE.parents[2]/"tests"))
-            (case/"INPUT").write_text(inputs)
-            (case/"STRU").write_text((CASE/"STRU").read_text())
-            (case/"KPT").write_text("K_POINTS\n0\nGamma\n1 1 1 0 0 0\n")
-            m = GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
-            np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-10, rtol=0.)
-            gw = m.g0w0()
-            np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6)
+    @unittest.skipUnless(hasattr(mbpt, "BSE"), "needs reusable LibBSE")
+    def test_multiband_scan(self):
+        m = variant_model(dimer_pair=True)
+        self.assertEqual((m.no, m.nv), (2, 2))
+        gw = m.g0w0()
+        np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-10, rtol=0.)
+        states = m.solve_many(gw["qp"], m.g.k)
+        for result in states:
+            self.assertEqual(len(result.energies), 12)
+            self.assertLess(result.residuals.max(), 1e-11)
+            np.testing.assert_allclose(m.libbse_kernels(result.q), m.dense_kernels(result.q),
+                                       atol=1e-11, rtol=0.)
 
     @unittest.skipUnless(hasattr(mbpt, "bse_kernels"), "needs LibBSE")
     def test_momentum_sectors(self):
@@ -236,7 +315,7 @@ class TestGW(unittest.TestCase):
 
         with patch.object(np.linalg, "eigh", wraps=np.linalg.eigh) as eigh:
             states = m.solve_many(qp, [minus, zero, plus, minus + [1, 0, 0]])
-            self.assertEqual(eigh.call_count, 2)
+            self.assertEqual(eigh.call_count, 2 if not m.comm.rank else 0)
         self.assertIs(states[0], states[-1])
         self.assertGreater(abs(states[0].energies - states[2].energies).max(), .001)
         for state in states:
@@ -254,17 +333,7 @@ class TestGW(unittest.TestCase):
 
     @unittest.skipUnless(getattr(mbpt, "finite_q", False), "needs finite-Q LibBSE")
     def test_coarse_screening(self):
-        from dft import run_scf
-        from lr.bse import GWScreening
-
-        with TemporaryDirectory() as tmp:
-            case = Path(tmp)
-            inputs = (CASE/"INPUT").read_text().replace("../../../tests", str(CASE.parents[2]/"tests"))
-            (case/"INPUT").write_text(inputs)
-            (case/"STRU").write_text((CASE/"STRU").read_text())
-            (case/"KPT").write_text("K_POINTS\n0\nGamma\n4 1 1 0 0 0\n")
-            model = GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
-
+        model = variant_model(mesh=4)
         # Use two actual samples of W. On the two-cell mesh the Nyquist
         # image is shared between R=+1 and -1, giving a cosine interpolant.
         w0, wh = model.wq[[model.gamma, model._momentum([.5, 0, 0])]]

@@ -1,19 +1,25 @@
 #include "../librpa/input.h"
 #include <api/instance_manager.h>
+#include <math/scalapack_connector.h>
 #include <bse/molecular_lri.h>
 #include <RI/ri/Cell_Nearest.h>
+#include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
 #include <optional>
+#include <set>
 
 namespace mbpt {
 using Nearest = RI::Cell_Nearest<int, int, 3, double, 3>;
 
-static libbse::TensorMap<Complex> interaction(const py::dict& blocks, const std::vector<int>& aux,
-                                             const Nearest* nearest = nullptr) {
-    if (blocks.empty()) throw py::value_error("Missing interaction blocks");
+static libbse::TensorMap<Complex> interaction(const py::dict& blocks, const Input& in,
+                                             bool local_rows, const Nearest* nearest = nullptr) {
+    if (blocks.empty() && (!local_rows || in.size == 1))
+        throw py::value_error("Missing interaction blocks");
+    const auto& aux = in.aux;
     libbse::TensorMap<Complex> result;
     for (auto item : blocks) {
         auto [i, j, cell] = item.first.cast<Key>();
         auto v = checked<Complex>(item.second, {aux.at(i), aux.at(j)}, "interaction");
+        if (!local_rows && i % in.size != in.rank) continue;
         RI::Tensor<Complex> tensor({size_t(aux[i]), size_t(aux[j])});
         std::copy_n(v.data(), v.size(), tensor.ptr());
         if (nearest) {
@@ -38,18 +44,20 @@ struct BSE {
     libbse::InputParameters opts;
     libbse::QuasiparticleBands bands;
     std::unique_ptr<LRI> molecular;
-    librpa_int::ArrayDesc desc;
+    librpa_int::ArrayDesc desc, gathered;
     int dim;
 
     BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
-        const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan);
+        const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan,
+        bool partitioned_w = false);
     BSE(const BSE&) = delete;
     BSE& operator=(const BSE&) = delete;
-    py::tuple assemble(Components enabled = all_components);
+    py::tuple assemble(Components enabled = all_components, bool root_only = false);
 };
 
 BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
-         const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan)
+         const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan,
+         bool partitioned_w)
     : owner(std::move(input)),
       desc(librpa_int::api::get_dataset_instance(owner->handler.get())->blacs_h) {
     const auto& in = *owner;
@@ -97,25 +105,59 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
     for (const auto& [i, pairs] : ds->cs_data.data_libri)
         for (const auto& [key, c] : pairs)
             coefficients[i][{int(key.first), key.second}] = RI::Global_Func::convert<Complex>(c);
-    auto bare = interaction(vs, in.aux);
-    auto screened = interaction(ws, in.aux, w_mesh ? &nearest : nullptr);
+    libbse::TensorMap<Complex> bare, screened;
+    in.read_blocks([&] {
+        bare = interaction(vs, in, in.partitioned);
+        screened = interaction(ws, in, partitioned_w, w_mesh ? &nearest : nullptr);
+    });
+    if (in.size > 1) {
+        // MolecularLri disables LibRI's automatic communication. Collect
+        // the exact atom sets it needs, once per prepared object.
+        using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
+        const auto& rows = molecular->local_i_atoms();
+        const auto& cols = molecular->local_j_atoms();
+        const std::set<int> left(rows.begin(), rows.end()), right(cols.begin(), cols.end());
+        std::set<int> either = left, all;
+        either.insert(right.begin(), right.end());
+        for (size_t i = 0; i < in.ao.size(); ++i) all.insert(i);
+        const auto comm = ds->comm_h.comm;
+        coefficients = comm_map2_first(comm, coefficients, either, all);
+        bare = comm_map2_first(comm, bare, left, right);
+        screened = comm_map2_first(comm, screened, left, right);
+    }
     molecular->initialize(coefficients, bare, screened);
 
     dim = in.nk * opts.nocc * opts.nvirt;
-    if (desc.init(dim, dim, 1, 1, 0, 0) != 0)
+    gathered.reset_handler(ds->blacs_h);
+    if (desc.init(dim, dim, 1, 1, 0, 0) != 0 || gathered.init(dim, dim, dim, dim, 0, 0) != 0)
         throw std::runtime_error("Failed to create BSE matrix descriptor");
 }
 
-py::tuple BSE::assemble(Components enabled) {
+py::tuple BSE::assemble(Components enabled, bool root_only) {
     auto make_matrix = [&](bool enabled, auto add) -> py::object {
         if (!enabled) return py::none();
-        std::vector<Complex> buffer(size_t(dim) * dim);
+        std::vector<Complex> buffer(size_t(desc.lld()) * desc.n_loc());
         // LibBSE includes 2/Nk (Ry). Return the unweighted spin kernels in Ha.
         (molecular.get()->*add)(buffer, desc, 0.5);
+        if (root_only && owner->size > 1) {
+            // Gather a block-cyclic matrix directly into a Fortran-order
+            // NumPy array on rank zero. Empty BLACS tiles need a valid pointer.
+            const int n = gathered.is_src() ? dim : 1;
+            py::array_t<Complex, py::array::f_style> result({n, n});
+            Complex dummy{};
+            librpa_int::ScalapackConnector::pgemr2d_f(
+                dim, dim, buffer.empty() ? &dummy : buffer.data(), 1, 1, desc.desc,
+                result.mutable_data(), 1, 1, gathered.desc, desc.ictxt());
+            if (!gathered.is_src()) return py::none();
+            return result;
+        }
         Array<Complex> matrix({dim, dim});
-        for (int j = 0; j < dim; ++j)
-            for (int i = 0; i < dim; ++i)
-                matrix.mutable_at(i, j) = buffer[i + size_t(j) * dim];
+        if (owner->size > 1) std::fill_n(matrix.mutable_data(), matrix.size(), Complex{});
+        auto out = matrix.mutable_unchecked<2>();
+        for (int j = 0; j < desc.n_loc(); ++j)
+            for (int i = 0; i < desc.m_loc(); ++i)
+                out(desc.indx_l2g_r(i), desc.indx_l2g_c(j)) = buffer[i + size_t(j) * desc.lld()];
+        owner->sum_tiles(matrix);
         return matrix;
     };
     auto xa = make_matrix(enabled[0], &LRI::add_hartree_a);
@@ -133,15 +175,17 @@ void bind_bse(py::module_& m, DatasetClass& dataset) {
 #endif
 #ifdef LIBBSE_HAS_MOMENTUM_REUSE
     py::class_<BSE>(m, "BSE")
-        .def("kernels", [](BSE& bse, Momentum q, Components components) {
+        .def("kernels", [](BSE& bse, Momentum q, Components components, bool root_only) {
             bse.molecular->set_momentum(q);
-            return bse.assemble(components);
+            return bse.assemble(components, root_only);
         }, py::arg("q")=Momentum{}, py::arg("components")=all_components,
-        "Select (exchange A, direct A, exchange B, direct B). Skipped entries are None.");
+        py::arg("root_only")=false,
+        "Select (exchange A, direct A, exchange B, direct B). Skipped entries are None. "
+        "With root_only, non-root ranks return four None entries.");
     dataset.def("prepare_bse", [](std::shared_ptr<Input> in, const py::dict& vs,
-                                  const py::dict& ws, std::optional<Cell> mesh) {
-        return std::make_unique<BSE>(std::move(in), vs, ws, "", Momentum{}, mesh, true);
-    }, py::arg("vs"), py::arg("ws"), py::arg("w_mesh")=py::none(),
+                                  const py::dict& ws, std::optional<Cell> mesh, bool partitioned_w) {
+        return std::make_unique<BSE>(std::move(in), vs, ws, "", Momentum{}, mesh, true, partitioned_w);
+    }, py::arg("vs"), py::arg("ws"), py::arg("w_mesh")=py::none(), py::arg("partitioned_w")=false,
        "Transform the RI coefficients once for a scan over exciton momenta.");
 #endif
     dataset.def("bse_kernels", [](std::shared_ptr<Input> in, const py::dict& vs,

@@ -3,6 +3,7 @@
 All energies and Coulomb matrices here are in Hartree. A pair index is
 (hole k, occupied band, empty band), with the electron at k + Q.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ import numpy as np
 
 from abacus_io.scf import SCFBands
 from bloch import k_partners
+from lr.parallel import get_comm, root_call
 from lr.periodic_exchange import bvk_mesh, spencer_integrals
 
 
@@ -22,6 +24,28 @@ def _optional_mbpt():
             raise
         return None
     return mbpt
+
+
+@contextmanager
+def _local_inputs(comm):
+    """Propagate a rank-local RI error before entering the next collective."""
+    if comm.size == 1:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = f"rank {comm.rank}: {type(exc).__name__}: {exc}"
+    for message in comm.allgather(error):
+        if message is not None:
+            raise ValueError(message)
+
+
+def _sum_rows(comm, array):
+    if comm.size > 1:
+        from mpi4py import MPI
+        comm.Allreduce(MPI.IN_PLACE, array)
 
 
 def _slices(counts):
@@ -53,18 +77,22 @@ class _BSECache:
         self.mesh, self.source, self.native = mesh, source, native
         self.sectors = {}
 
-    def kernels(self, iq, imq, q, components):
+    def kernels(self, iq, imq, q, components, *, root_only):
         if iq not in self.sectors and imq not in self.sectors:
             self.sectors.clear()
-        values = self.sectors.setdefault(iq, [None]*4)
-        missing = tuple(need and value is None for need, value in zip(components, values))
+        # Keys record completed collective calls on every rank. Only the
+        # root retains dense matrices when the solver requests root_only.
+        values = self.sectors.setdefault(iq, {})
+        missing = tuple(need and i not in values for i, need in enumerate(components))
         if any(missing):
-            blocks = self.native.kernels(q, components=missing)
+            kwargs = {"root_only": True} if root_only else {}
+            blocks = self.native.kernels(q, components=missing, **kwargs)
             for i, block in enumerate(blocks):
                 if block is not None:
                     block.flags.writeable = False
+                if missing[i]:
                     values[i] = block
-        return tuple(values)
+        return tuple(values.get(i) for i in range(4))
 
 
 class GWScreening:
@@ -72,10 +100,13 @@ class GWScreening:
 
     Pass a converged dft.run_scf result and optionally the (Cs, Vs) block
     dictionaries for the same BvK cell. The default uses pyabacus HF/Spencer.
+    MPI calls are collective on COMM_WORLD. Rank r keeps atom rows i with
+    i % size == r, including when full integral dictionaries are supplied.
     """
 
     def __init__(self, state, *, integrals=None, lcao_ecut=60., auxiliary_files=(),
                  nfreq=16, minimax_emax=-1.):
+        comm = self.comm = get_comm()
         self._bse = None
         self.nfreq = nfreq
         self.minimax_emax = minimax_emax
@@ -94,37 +125,48 @@ class GWScreening:
         self.transfer = np.argsort(self.partners.T, axis=1)
 
         nat = len(g.sites)
-        if integrals is None:
-            options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
-                           auxiliary_files=auxiliary_files)
-            integrals = spencer_integrals(g, self.mesh, range(nat), options)
-        self.cs, self.vs = integrals
-        try:
-            onsite = [self.cs[i, i, (0, 0, 0)] for i in range(nat)]
-        except KeyError as exc:
-            raise ValueError("Expected an on-site C block for every atom") from exc
-        ao = [block.shape[1] for block in onsite]
-        aux = [block.shape[0] for block in onsite]
+        rows = range(comm.rank, nat, comm.size)
+        with _local_inputs(comm):
+            if integrals is None:
+                options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
+                               auxiliary_files=auxiliary_files)
+                integrals = spencer_integrals(g, self.mesh, rows, options) if rows else ({}, {})
+            elif comm.size > 1:
+                integrals = tuple({key: v for key, v in blocks.items() if key[0] in rows}
+                                  for blocks in integrals)
+            self.cs, self.vs = integrals
+            try:
+                dims = {i: self.cs[i, i, (0, 0, 0)].shape for i in rows}
+            except KeyError as exc:
+                raise ValueError("Expected an on-site C block for every atom") from exc
+        if comm.size > 1:
+            dims = {i: shape for part in comm.allgather(dims) for i, shape in part.items()}
+        ao = [dims[i][1] for i in range(nat)]
+        aux = [dims[i][0] for i in range(nat)]
         if sum(ao) != g.c.shape[1]:
             raise ValueError("RI and SCF orbital counts differ")
-        for (i, j, _), block in self.cs.items():
-            if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], ao[i], ao[j])
-                    or np.iscomplexobj(block) or not np.isfinite(block).all()):
-                raise ValueError("Expected real C blocks with axes (aux_i, ao_i, ao_j)")
         self.ao, self.aux = _slices(ao), _slices(aux)
         self.naux = sum(aux)
         reciprocal = 2*np.pi*np.linalg.inv(g.lattice).T
         self.data = dict(ao=ao, aux=aux, mesh=self.mesh, energies=self.e, nocc=self.no,
+                         partitioned=comm.size > 1,
                          lattice=g.lattice, reciprocal=reciprocal, kcart=g.k @ reciprocal,
                          sites=g.sites, species=g.species, wfc=g.c.swapaxes(1, 2))
         v = np.zeros((self.nk, self.naux, self.naux), complex)
-        for (i, j, r), block in self.vs.items():
-            if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], aux[j])
-                    or np.iscomplexobj(block) or not np.isfinite(block).all()):
-                raise ValueError("Inconsistent V block size")
-            v[:, self.aux[i], self.aux[j]] += self._phase(r)[:, None, None]*block
-        if not self.vs:
+        with _local_inputs(comm):
+            for (i, j, _), block in self.cs.items():
+                if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], ao[i], ao[j])
+                        or np.iscomplexobj(block) or not np.isfinite(block).all()):
+                    raise ValueError("Expected real C blocks with axes (aux_i, ao_i, ao_j)")
+            for (i, j, r), block in self.vs.items():
+                if (not (0 <= i < nat and 0 <= j < nat) or block.shape != (aux[i], aux[j])
+                        or np.iscomplexobj(block) or not np.isfinite(block).all()):
+                    raise ValueError("Inconsistent V block size")
+                v[:, self.aux[i], self.aux[j]] += self._phase(r)[:, None, None]*block
+        nblocks = comm.allreduce(len(self.vs)) if comm.size > 1 else len(self.vs)
+        if not nblocks:
             raise ValueError("Missing Coulomb blocks")
+        _sum_rows(comm, v)
         self.vq = _hermitian(v, "V(q)")
 
     def _phase(self, r):
@@ -134,6 +176,8 @@ class GWScreening:
     def dataset(self):
         """One native snapshot per model, or None for legacy bindings."""
         mbpt = _optional_mbpt()
+        if self.comm.size > 1 and not getattr(mbpt, "mpi", False):
+            raise RuntimeError("Rebuild pylri with MPI-capable GW/BSE bindings")
         if hasattr(mbpt, "Dataset"):
             return mbpt.Dataset(self.data, self.cs, self.vq)
         return None
@@ -164,6 +208,7 @@ class GWScreening:
             left = self.g.c[:, self.ao[i]].conj()
             right = self._phase(r)[:, None, None]*self.g.c[:, self.ao[j]]
             b[..., self.aux[i]] += np.einsum("kim,ljn,Pij->klmnP", left, right, c, optimize=True)
+        _sum_rows(self.comm, b)
         return b + b.transpose(1, 0, 3, 2, 4).conj()
 
     @cached_property
@@ -197,14 +242,18 @@ class GWScreening:
             w = mbpt.static_wq(self.data, self.cs, self.vq, self.nfreq, self.minimax_emax)
         return _hermitian(w, "LibRPA W(q,0)")
 
-    def real_space(self, matrices):
-        """Return one interaction block per atom pair and BvK residue."""
+    def real_space(self, matrices, *, local=False):
+        """Return W(R) blocks, optionally only the rows owned by this rank."""
         blocks = {}
+        rows = range(len(self.aux))
+        if local:
+            rows = rows[self.comm.rank::self.comm.size]
         for r in np.ndindex(*self.mesh):
-            wr = np.einsum("q,qij->ij", self._phase(r).conj(), matrices)/self.nk
-            for i, a in enumerate(self.aux):
+            phase = self._phase(r).conj()/self.nk
+            for i in rows:
+                wr = np.einsum("q,qij->ij", phase, matrices[:, self.aux[i]])
                 for j, b in enumerate(self.aux):
-                    blocks[i, j, r] = wr[a, b]
+                    blocks[i, j, r] = wr[:, b]
         return blocks
 
     def clear_bse_cache(self):
@@ -219,7 +268,12 @@ class GWScreening:
     def libbse_kernels(self, q, *, screened=None):
         """Native kernels at fractional Q. Optionally interpolate (mesh, W(R)) in Ha."""
         iq = self._momentum(q)
-        return self._libbse_kernels(iq, screened, (True, True, True, True))
+        blocks = self._libbse_kernels(iq, screened, (True, True, True, True))
+        if self.comm.size > 1 and self._bse is not None:
+            blocks = root_call(self.comm, lambda: blocks, buffers=True)
+            for block in blocks:
+                block.flags.writeable = False
+        return blocks
 
     def _libbse_kernels(self, iq, screened, components):
         from pylri import mbpt
@@ -229,11 +283,19 @@ class GWScreening:
         if hasattr(self.dataset, "prepare_bse"):
             mesh, source = (None, self.wq) if screened is None else (tuple(screened[0]), screened[1])
             cache = self._bse
-            if cache is None or cache.mesh != mesh or cache.source is not source:
-                blocks = self.real_space(source) if screened is None else source
-                native = self.dataset.prepare_bse(self.vs, blocks, w_mesh=mesh)
+            rebuild = cache is None or cache.mesh != mesh or cache.source is not source
+            # Object identity is rank-local. All ranks must make the same
+            # decision before entering a collective native initialization.
+            if self.comm.size > 1:
+                rebuild = self.comm.allreduce(int(rebuild))
+            if rebuild:
+                local = screened is None and self.comm.size > 1
+                blocks = self.real_space(source, local=local) if screened is None else source
+                kwargs = {"partitioned_w": True} if local else {}
+                native = self.dataset.prepare_bse(self.vs, blocks, w_mesh=mesh, **kwargs)
                 self._bse = cache = _BSECache(mesh, source, native)
-            return cache.kernels(iq, self.transfer[iq, self.gamma], self.g.k[iq], components)
+            return cache.kernels(iq, self.transfer[iq, self.gamma], self.g.k[iq], components,
+                                 root_only=self.comm.size > 1)
         if getattr(mbpt, "finite_q", False):
             mesh, blocks = (None, self.real_space(self.wq)) if screened is None else screened
             if self.dataset is not None:
@@ -299,11 +361,13 @@ class GWScreening:
         components = (bool(factor), True, bool(factor) and not tda, not tda)
         finite = getattr(_optional_mbpt(), "finite_q", False)
 
-        def matrices(idx, native):
+        def kernels(idx, native):
             if native:
-                xa, da, xb, db = self._libbse_kernels(idx, screened, components)
-            else:
-                xa, da, xb, db = self.dense_kernels(self.g.k[idx])
+                return self._libbse_kernels(idx, screened, components)
+            return self.dense_kernels(self.g.k[idx])
+
+        def matrices(idx, blocks):
+            xa, da, xb, db = blocks
             gaps = qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]
             a = np.diag(gaps.ravel()) - da
             if factor:
@@ -315,25 +379,34 @@ class GWScreening:
             if iq not in pending:
                 continue
             native = iq == self.gamma or screened is not None or finite
-            a, b = matrices(iq, native)
+            imq = self.transfer[iq, self.gamma]
+            blocks = kernels(iq, native)
+            opposite = kernels(imq, native) if not tda and imq != iq else None
             indices = [iq]
-            if tda:
-                energies, x = np.linalg.eigh(a)
-                residuals = np.linalg.norm(a @ x - x*energies, axis=0)
-                states = [(energies, x, np.zeros_like(x), residuals)]
-            else:
-                imq = self.transfer[iq, self.gamma]
-                am, bm = (a, b) if imq == iq else matrices(imq, native)
+            if opposite is not None and imq in pending:
+                indices.append(imq)
+
+            def diagonalize():
+                a, b = matrices(iq, blocks)
+                if tda:
+                    return _tda(a)
+                am, bm = (a, b) if opposite is None else matrices(imq, opposite)
                 if not np.allclose(b, bm.T, atol=1e-9, rtol=1e-9):
                     raise ValueError("B(Q) != B(-Q).T")
-                if imq != iq and imq in pending:
-                    indices.append(imq)
-                states = _full_bse(a, am, b, both=len(indices) == 2)
+                return _full_bse(a, am, b, both=len(indices) == 2)
+
+            states = root_call(self.comm, diagonalize, buffers=True)
             for idx, state in zip(indices, states, strict=True):
                 backend = "LibBSE" if native else "dense RI"
                 results[idx] = Excitations(self.g.k[idx].copy(), backend, *state)
                 pending.remove(idx)
         return [results[iq] for iq in requested]
+
+
+def _tda(a):
+    energies, x = np.linalg.eigh(a)
+    residuals = np.linalg.norm(a @ x - x*energies, axis=0)
+    return [(energies, x, np.zeros_like(x), residuals)]
 
 
 def _full_bse(a, am, b, *, both):
@@ -359,7 +432,8 @@ def _full_bse(a, am, b, *, both):
         # swapping and conjugating the two components. No TR degeneracy
         # assumption on the input quasiparticle energies is required.
         neg = slice(n-1, None, -1)
-        states.append((-eig[neg], z[n:, neg].conj(), z[:n, neg].conj(), residuals[neg]))
+        np.conjugate(z[:, :n], out=z[:, :n])
+        states.append((-eig[neg], z[n:, neg], z[:n, neg], residuals[neg]))
     return states
 
 
@@ -384,9 +458,12 @@ def main():
                         minimax_emax=args.minimax_emax)
     gw = model.g0w0()
     ev = 27.211386245988
-    print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
+    if not model.comm.rank:
+        print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
     momenta = args.q or [(0, 0, 0)]
     for result in model.solve_many(gw["qp"], momenta, spin=args.spin, tda=args.tda):
+        if model.comm.rank:
+            continue
         print(f"Q={result.q}  {result.backend}  {args.spin}  {'TDA' if args.tda else 'full BSE'}")
         print("Excitations (eV)", result.energies*ev)
         print(f"Maximum residual {max(result.residuals):.3g} Ha")

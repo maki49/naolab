@@ -2,13 +2,13 @@
 
 [工作流](src/bse.py) · [GW 绑定](../pybind11/librpa/gw.cpp) · [静态屏蔽绑定](../pybind11/librpa/screening.cpp) · [LibBSE 绑定](../pybind11/libbse/bse.cpp) · [H₂ 输入](examples/bse_h2) · [回归测试](../pybind11/test/test_gw_bse.py)
 
-从闭壳层绝缘体的 LDA 或 PBE 基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求单重态或三重态的完整 BSE 或 TDA。输入和中间矩阵都在内存中传递。当前适合单 MPI 进程的小体系，需要完整等权的 Γ 中心网格、整数占据和空带。
+从闭壳层绝缘体的 LDA 或 PBE 基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求单重态或三重态的完整 BSE 或 TDA。输入和中间矩阵都在内存中传递。支持单进程和 MPI + OpenMP 并行。当前需要完整等权的 Γ 中心网格、整数占据和空带，体系规模受稠密 BSE 求解器的内存限制。
 
 [LibBSE 有限动量分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都原生计算四个核。Python 负责叠加准粒子对角项、自旋系数和对角化。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。上游 `dac8e48` 只提供垂直跃迁，使用该版本时有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。可通过 `pylri.mbpt.finite_q` 查询新绑定的能力。独立程序的有限 $Q$ 目前只支持静态 TDA，完整 BSE 和光谱的扩展设计见[算法说明](https://github.com/maki49/LibBSE/blob/feat/finite-q/devdoc/bse/finiteQ.md)。
 
 ## 编译
 
-先装好带 ModuleRI 的 [pyabacus-int](../ao/README.md)、SciPy、Libxc 和 [pylri 的基础依赖](../pybind11/README.md#编译和验证)。另外需要 Fortran 编译器、MPI 和 ScaLAPACK。下例使用 Intel MPI、oneMKL、GNU C++ 和 ifx，需先加载 oneAPI 环境。从仓库根目录执行，已有源码时可跳过相应的 clone。
+先装好带 ModuleRI 的 [pyabacus-int](../ao/README.md)、SciPy、Libxc 和 [pylri 的基础依赖](../pybind11/README.md#编译和验证)。另外需要 Fortran 编译器、MPI 和 ScaLAPACK。下例使用 Intel MPI、oneMKL、GNU C++ 和 ifx，需先加载 oneAPI 环境。从仓库根目录执行，已有源码时可跳过相应的 clone。H₂ 算例的轨道文件通过相对链接读取，使用外部安装的 pyabacus 时也需要执行 `git submodule update --init pyabacus-int`。
 
 ```bash
 git clone https://github.com/AESM-Group/LibRPA.git "$HOME/LibRPA"
@@ -52,12 +52,31 @@ for states in model.solve_many(gw["qp"], momenta, spin="singlet", tda=False):
 
 `project_vxc=True` 用最后一轮 SCF 的 XC 势求出含空带的 `vxc_Ry`。工作流将其和 KS 能量由 Ry 转为 Ha。`gw` 的 `exx`、`sigc_re`、`sigc_im`、`qp` 均按 `(k, band)` 排列。`states.x` 和 `states.y` 的每一列对应一个激发态，行按 `(k, v, c)` 依次展开，$c$ 变化最快。完整 BSE 中 $X$ 对应 $Q$，$Y$ 对应 $-Q$，归一化为 $X^\dagger X-Y^\dagger Y=I$。
 
+## MPI 与 OpenMP
+
+~~~bash
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+mpiexec -n 4 .venv/bin/python -m lr.bse lr/examples/bse_h2 --q 0 0 0 --q 1/3 0 0 --q 2/3 0 0
+mpiexec -n 4 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_bse.py -v
+~~~
+
+`mpi4py` 与扩展必须链接同一个 MPI 实现，线程支持级别须为 `MPI_THREAD_MULTIPLE`。绑定的 `mbpt.mpi` 标志表示支持多进程。当前使用 `MPI.COMM_WORLD`，所有进程需要按相同顺序创建 Dataset、计算和访问缓存，使用相同的网格、带能量、自旋、动量顺序和求解选项。独立调用底层绑定也遵守这一约定。
+
+| 阶段 | 分工与结果 |
+|---|---|
+| SCF 和 RI | SCF 沿用实空间网格并行，各进程得到完整 KS 态。进程 $r$ 只为 $i \bmod P=r$ 的原子计算 RI 行，$P$ 为进程数。允许进程没有本地行。`model.cs`、`model.vs` 保存本地块。 |
+| GW 和屏蔽 | 对局部 $V(R)$ 作傅里叶变换并归约为完整 $V(q)$。绑定调用 LibRPA 的上三角原子对分配，每对保存所有 $q$。LibRI 负责收缩所需的系数通信。解析延拓与准粒子迭代按 $k$ 点分工，聚合后各进程得到完整的带能量。LibRPA 的静态 $W_c$ 以 BLACS 局部块返回，绑定结合本地 $V$ 归约得到完整 $W(q,0)$。 |
+| BSE 核 | 默认按本地原子行逆变换 $W(R)$。初始化时通过 LibRI 把三中心系数发给拥有相应行或列原子的进程，把相互作用发给拥有相应原子对的进程。LibBSE 将收缩结果写入二维块循环分布的矩阵。 |
+| 求解 | `solve` 和 `solve_many` 用 ScaLAPACK 将所需核汇集到进程 0，该进程缓存核并用 NumPy/SciPy 对角化，随后广播能量、振幅和残差。各进程拿到相同结果，命令行只在进程 0 打印结果。 |
+
+`GWScreening(..., integrals=(Cs, Vs))` 接受各进程上的完整字典或上述按原子行划分的本地字典。`screened=(mesh, blocks)` 应传入各进程相同的完整粗网格块。直接调用底层 `Dataset` 时，缺省输入为完整字典。设置 `data["partitioned"] = True` 表示 $C$ 和 $V(R)$ 的每个块只有一个进程提供。`prepare_bse(..., partitioned_w=True)` 对 $W(R)$ 提出相同约定。显式调用 `model.libbse_kernels(q)` 或 `plan.kernels(q)` 会向所有进程返回稠密核。可用 `plan.kernels(q, root_only=True)` 限定只有进程 0 获得矩阵。
+
 ## 积分与屏蔽
 
 首次调用时，`model.dataset` 建立一个 `pylri.mbpt.Dataset(model.data, model.cs, model.vq)`。同一模型的 `dataset.g0w0(vxc, nfreq)`、`dataset.static_wq(nfreq)` 和 `dataset.bse_kernels(vs, ws, q=Q)` 共用一次 KS、RI 系数和库仑块的装载。输入按构造时的值保存。变更基态、基组或积分时请新建模型。GW 返回数组后释放动态响应和自能，静态计算可复用原子对分配和相同参数的求积网格。下列模块级函数仍可独立调用，每次创建临时 Dataset。
 
 1. `GWScreening` 默认调用 `pyabacus.ModuleRI.RIIntegrator`。Spencer 球形截断半径由整个 Born–von Kármán 超胞体积决定。也可用 `integrals=(Cs, Vs)` 传入相同约定的完整原胞块。键为 `(i,j,R)`，两种张量的轴分别为 `(aux_i,ao_i,ao_j)` 和 `(aux_i,aux_j)`。传入多点数据时应保留原子对及其平移标签。
-2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，计算交换、动态相关自能并解准粒子方程。占据数传入 2 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
+2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，让 LibRPA 在构造动态相关自能时准备交换项，随后求解准粒子方程。占据数传入 2 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
 3. 静态屏蔽的独立接口是 `pylri.mbpt.static_wq(model.data, model.cs, model.vq, nfreq=16, minimax_emax=-1.)`。输入只需要 KS 数据、三中心 RI 系数和截断裸库仑矩阵，独立于 `g0w0` 和 `vxc`。输出是完整的 $W(q,0)$，以 Ha 计，形状为 `(nq, naux, naux)`，类型为 `complex128`，按输入网格顺序排列。静态屏蔽与动态 GW 分别计算，整个过程在内存中进行。
 
 LibRPA 的 `TFGrids::generate_static_export` 使用 minimax 虚时间求积计算零频响应 $\chi^0(q,0)=2\int_0^\infty \chi^0(q,\tau)\,d\tau$。该路径适用于这里的时间反演对称闭壳层体系。绑定在构造响应后只保留零频分量，调用 `compute_Wc_freq_q`，再补回 $V(q)$。这里的频率严格为零，数值误差来自有限求积。构造模型时的 `nfreq` 和 `minimax_emax` 控制动态 GW 和静态求积，单次传给 `g0w0` 的参数只覆盖该次 GW。默认静态路径避免构造 Python 轨道乘积大张量。LibRPA 在构造响应期间仍会分配与求积节点有关的工作空间。
@@ -107,5 +126,16 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 | $(\pm1/3,0,0)$ | 22.62829 | 30.57689 | 31.38887 |
 
 [测试](../pybind11/test/test_gw_bse.py)用独立的 Adler–Wiser 求和、显式实频 RPA 极点和留数核对 $W(q,0)$ 和相关自能。16 个 minimax 节点时，三点 H₂ 的静态屏蔽与直接求和的最大元素差约 $1.8\times10^{-12}$ Ha。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
+
+多进程回归比较完整与分布式 RI 输入，覆盖空原子行、局部错误传播、跨进程缓存更新和振幅广播。单 Γ 点的 H₂ 只有一个跃迁，用于检查空 BLACS 块。H₄ 在原晶胞的 $y=2,6$ Bohr 处放置两个 H₂ 分子，三点网格上有 12 个跃迁，用于检查多带索引。
+
+一次固定 KS 输入的本机对照中，每个进程使用两个 OpenMP 线程。H₂ 和 H₄ 均计算 $Q=0,\pm1/3$，取 2、4 进程分别相对单进程的最大绝对差。
+
+| 体系 | $W(q,0)$ (Ha) | 四个核 (Ha) | 准粒子能量 (Ha) | 完整 BSE 激发能 (Ha) |
+|---|---:|---:|---:|---:|
+| H₂ | 1.243e-14 | 2.22e-16 | 8.63e-7 | 1.188e-6 |
+| H₄ | 3.73e-14 | 2.776e-16 | 7.379e-7 | 7.54e-7 |
+
+多线程下 20 个节点的 Padé 延拓在重复运行中曾出现约 $10^{-5}$ Ha 的差异。复用测试采用 14、16 节点比较 GW，另用 20 节点检查静态屏蔽。
 
 这些数值用于接口回归。实际材料需要另外检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正、SOC 或金属部分占据。返回的静态屏蔽和 BSE 矩阵采用稠密存储，分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。
