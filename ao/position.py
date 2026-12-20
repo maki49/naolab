@@ -4,6 +4,7 @@ from functools import cached_property, lru_cache
 import numpy as np
 
 from .two_center import _images, _table
+from .harmonics import real_harmonics
 
 
 @lru_cache(maxsize=None)
@@ -13,23 +14,14 @@ def _direction_cosines(l, target):
     The azimuthal sum and Gauss–Legendre rule integrate these finite angular
     products exactly. This small transform is independent of the radial functions.
     """
-    from scipy.special import sph_harm_y
-
     degree = l + target + 1
     z, weights = np.polynomial.legendre.leggauss(degree//2 + 1)
     phi = np.arange(degree+1) * (2*np.pi/(degree+1))
     theta, phi = np.meshgrid(np.arccos(z), phi, indexing="ij")
     unit = np.array([np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)])
 
-    def harmonics(order):
-        values = [sph_harm_y(order, 0, theta, phi).real]
-        for m in range(1, order+1):
-            y = np.sqrt(2)*sph_harm_y(order, m, theta, phi)
-            values.extend((y.real, y.imag))
-        return np.array(values)
-
-    return (2*np.pi/(degree+1))*np.einsum("aij,mij,nij,i->amn", unit, harmonics(l),
-                                         harmonics(target), weights)
+    return (2*np.pi/(degree+1))*np.einsum("aij,mij,nij,i->amn", unit, real_harmonics(l, theta, phi),
+                                         real_harmonics(target, theta, phi), weights)
 
 
 def _weighted_bra(basis, channels, mesh):

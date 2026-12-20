@@ -59,7 +59,7 @@ print(phonons["signed_frequency_THz"])
 ## 输入与范围
 
 - `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1`、`2` 或 `4`。支持 `dft_functional lda`（PZ81）、`pbe`、`hf`、`pbe0` 和 `hse`（或 `hse06`），缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和模守恒 UPF 2。支持含 `PP_NLCC` 的赝势。
-- `KPT` 支持 Gamma 和 MP 网格（含偏移）或带正权重的 Direct 点列，`gamma_only 1` 直接取 $\Gamma$。自动网格用全部 $k$ 点。手工点列须给出实际采样点，**不能用仅含不可约点和星权重的点列替代完整采样**。目前不按 `symmetry` 做约化或恢复。
+- `KPT` 支持 Gamma 和 MP 网格（含偏移）或带正权重的 Direct 点列，`gamma_only 1` 直接取 $\Gamma$。手工点列须给出实际采样点，**不能用仅含不可约点和星权重的点列替代完整采样**。[对称性](SYMMETRY.md)由 `symmetry` 控制，缺省 -1 关闭，0 只检查时间反演，1 通过 spglib 约化。输出恢复为输入的完整网格。
 - 电荷截断用 `ecutrho`（Ry），默认 $4\,\mathrm{ecutwfc}$。可显式给出 `nx ny nz`，省略时按倒空间截断选取 FFT 友好的尺寸。与 ABACUS 逐点比较时应指定相同的网格。
 - `nbands` 默认取 AO 数，旋量计算时取其两倍。默认 `smearing_method fixed`，标量每点前 $N_e/2$ 条带双占据，共线时每条自旋带满占据为 1。基组有空带时，收敛后检查间接带隙，即使只请求占据带也会多求一条用于检查。没有空带时无法验证带隙。这个检查只覆盖给定的 $k$ 点。
 - [展宽占据](src/occupations.py)支持 `fd`、`gauss`、`mp`、`mp2` 和 `mv`。用 `smearing_sigma`（默认 0.015 Ry）或 `smearing_sigma_temp`（按 ABACUS 的温度换算）指定宽度。全网格求费米能，允许奇数电子。应检查最高带占据、空带数和展宽收敛。

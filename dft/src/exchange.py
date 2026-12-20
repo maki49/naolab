@@ -19,7 +19,10 @@ class Fock:
         self.g, self.domain = g, domain = orbitals.g, orbitals.domain
         self.offsets = orbitals.offsets
         self.rows = atom_rows(len(g.sites), orbitals.comm)
-        repeat, shift = product_mesh(g.k, g.weights)
+        self.sym = orbitals.sym
+        mesh = self.sym or g
+        self.k = mesh.k
+        repeat, shift = product_mesh(mesh.k, mesh.weights)
         self.period = repeat*(1+shift)
         cs, vs, dc, dv = fit_periodic(g.lattice, g.sites, g.species, g.orbitals, repeat,
                                        g.ri, orbitals.comm, derivatives=g.cal_force)
@@ -31,8 +34,7 @@ class Fock:
         self.gamma = orbitals.gamma
 
     def _blocks(self, component):
-        g = self.g
-        pairs = dict(density_blocks(component, g.k, self.period, self.offsets, self.rows))
+        pairs = dict(density_blocks(component, self.k, self.period, self.offsets, self.rows))
         # Native contractions are real and linear. A complex density needs
         # two contractions, with identical control flow on all ranks.
         yield 1., {key: block.real for key, block in pairs.items()}
@@ -40,6 +42,8 @@ class Fock:
             yield 1j, {key: block.imag for key, block in pairs.items()}
 
     def _components(self, dm):
+        if self.sym:
+            dm = self.sym.matrices(dm)
         if self.g.spinor:
             # Pauli expansion P = (P0 I + P.sigma)/2. Spin trace gives
             # a factor of two in the energy and the fixed-P force.

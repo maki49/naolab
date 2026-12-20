@@ -72,6 +72,8 @@ class Density:
                 ne = g.weights @ f.sum(axis=1)
                 fields.append(normalize(rho, ne, grid.grid_weight, orbitals.domain) if ne else rho)
         self.fields = np.array(fields)
+        if orbitals.sym:
+            self.fields = orbitals.sym.fields(self.fields)
         if g.spinor:
             if not g.noncolin:
                 self.fields[1:3] = 0.

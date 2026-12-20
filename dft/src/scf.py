@@ -20,6 +20,7 @@ from .exchange import Fock, expectation
 from .forces import ground_forces
 from .inputs import System
 from .occupations import check_gap, fill_bands
+from .symmetry import Symmetry
 
 
 def _initial_density(g, fft):
@@ -63,6 +64,10 @@ class _Orbitals:
     def __init__(self, g, domain, comm, device):
         self.g, self.domain, self.comm = g, domain, comm
         basis = load_orbitals(g.orbitals)
+        self.sym = None
+        if g.symmetry != -1:
+            self.sym = Symmetry(g, basis, domain, g.symmetry)
+            g.k, g.weights = g.k[self.sym.reps], self.sym.star_weights
         self.grid = GridIntegrator(g.lattice, g.sites, g.species, basis, g.mesh,
                                    device=device, grid_slice=domain.real_slice)
         self.offsets = np.cumsum([0]+[len(basis.orbital_indices(it)) for it in g.species])
@@ -120,7 +125,7 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
-            exx_backend="libri"):
+            exx_backend="libri", symmetry=None):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -134,6 +139,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     forces overrides INPUT cal_force. A converged calculation then returns
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
     exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
+    symmetry overrides INPUT (-1 off, 0 time reversal, 1 space group).
+    Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError("Choose device='cpu' or 'cuda' for Gint")
@@ -146,11 +153,16 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
             raise RuntimeError("CUDA Gint must be available on every MPI rank")
     configure_device(comm, device)
     g = System(case)
+    if symmetry is not None:
+        g.symmetry = symmetry
     if forces is not None:
         g.cal_force = forces
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
     orbitals = _Orbitals(g, domain, comm, device)
+    sym = orbitals.sym
+    if sym and verbose and not comm.rank:
+        print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")
     exchange = Fock(orbitals, exx_backend, device) if g.alpha else None
     fock = dfock = 0.
     dv = orbitals.grid.grid_weight
@@ -161,7 +173,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if g.nlcc:
         forms = CoreCharge(fft, abs(np.linalg.det(g.lattice)), g.upf, g.rcut)
         core = forms.density(g.sites, g.species)
-    rho = normalize(_initial_density(g, fft), g.ne, dv, domain, spinor=g.spinor)
+    rho = _initial_density(g, fft)
+    rho = normalize(sym.fields(rho) if sym else rho, g.ne, dv, domain, spinor=g.spinor)
     mixer = _Pulay(domain, g.beta)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
@@ -217,16 +230,25 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
         if exchange:
             force += exchange.force(density.kdm)
+        if sym:
+            force = sym.forces(force)
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=1)
     if project_vxc:
         vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), v+fock[s] if np.ndim(fock) else v,
                                  c, optimize=True).real
                         for s, (c, v) in enumerate(zip(coeff, orbitals.matrices(xc.v)))])
+    k, weights = g.k, g.weights
+    if sym:
+        k, weights = sym.k, sym.weights
+        eig, occ = sym.bands(eig), sym.bands(occ)
+        coeff = sym.bands(coeff, coefficients=True)
+        if project_vxc:
+            vxc = sym.bands(vxc)
     if g.nspin != 2:
         eig, coeff, occ = eig[0], coeff[0], occ[0]
     if g.spinor:
-        coeff = coeff.reshape(len(g.k), 2, orbitals.grid.nao, orbitals.nbands)
+        coeff = coeff.reshape(len(k), 2, orbitals.grid.nao, orbitals.nbands)
     result = dict(energy_Ry=energy, free_energy_Ry=energy, internal_energy_Ry=internal,
                 smearing_Ry=demet, fermi_Ry=fermi, smearing_method=g.smearing, smearing_sigma_Ry=g.width,
                 nlcc=g.nlcc, band_Ry=band, double_counting_Ry=deband,
@@ -236,9 +258,13 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                 masses=g.masses, charges=g.charges, pseudo_rcut=g.rcut, ecutrho_Ry=g.cutoff,
                 upf=np.array([str(p.resolve()) for p in g.upf]),
                 orbital_files=np.array([str(p.resolve()) for p in g.orbitals]),
-                kpoints=g.k, weights=g.weights, functional=g.functional, mesh=np.array(g.mesh),
+                kpoints=k, weights=weights, functional=g.functional, mesh=np.array(g.mesh),
                 lattice=g.lattice, sites=g.sites, converged=converged, iterations=iteration,
                 residual=residual, residuals=np.asarray(residuals), energies_Ry=np.asarray(energies))
+    if sym:
+        result.update(symmetry=g.symmetry, symmetry_operations=len(sym.ops),
+                      irreducible_indices=sym.reps, irreducible_weights=sym.star_weights,
+                      k_to_irreducible=sym.owner)
     if converged and g.cal_force:
         result["forces_Ry_per_bohr"] = force
     if hasattr(g, "ri"):
