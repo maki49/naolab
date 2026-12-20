@@ -1,0 +1,19 @@
+INPUT_PARAMETERS
+calculation scf
+basis_type lcao
+pseudo_dir ../../../pyabacus-int/tests/PP_ORB
+orbital_dir ../../../pyabacus-int/tests/PP_ORB
+dft_functional pbe
+nspin 4
+lspinorb 1
+noncolin 1
+symmetry -1
+smearing_method fixed
+nbands 16
+ecutwfc 35
+nx 32
+ny 32
+nz 32
+scf_thr 1e-10
+scf_nmax 80
+mixing_beta 0.4

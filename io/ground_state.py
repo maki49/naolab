@@ -1,11 +1,39 @@
 """Readers for ABACUS LCAO ground states, orbitals and pseudopotentials."""
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree
 
 import numpy as np
 from pyabacus.ModuleNAO import RadialCollection
-from pyabacus.io.stru import read_stru
+from pyabacus.io.stru import read_stru as _read_stru
+
+
+def read_stru(path):
+    """Read STRU, accommodating signed Cartesian moments in older pyabacus."""
+    try:
+        return _read_stru(path)
+    except ValueError as error:
+        # The pinned reader recognizes a vector only if y begins with a
+        # digit. Retry that specific case using its spherical syntax.
+        if "ATOMIC_POSITIONS" not in str(error):
+            raise
+
+        def spherical(match):
+            x, y, z = map(float, match.groups())
+            r = np.hypot(x, y)
+            theta, phi = np.rad2deg([np.arctan2(r, z), np.arctan2(y, x)])
+            return f"mag {np.hypot(r, z)} angle1 {theta} angle2 {phi}"
+
+        number = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+        vector = rf"\bmag(?:mom)?[ \t]+({number})[ \t]+(?!\d)({number})[ \t]+({number})(?=\s|$)"
+        text, count = re.subn(vector, spherical, Path(path).read_text())
+        if not count:
+            raise
+        with NamedTemporaryFile(mode="w") as stream:
+            stream.write(text)
+            stream.flush()
+            return _read_stru(stream.name)
 
 
 def read_input(path):

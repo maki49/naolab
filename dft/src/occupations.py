@@ -87,9 +87,9 @@ def occupations(e, weights, ne, method, width, *, degeneracy=2):
 def fill_bands(g, eig):
     """Common chemical potential, or two number constraints for fixed magnetization."""
     if g.smearing != "fixed" and not g.nupdown:
-        return occupations(eig, g.weights, g.ne, g.smearing, g.width, degeneracy=2//g.nspin)
+        return occupations(eig, g.weights, g.ne, g.smearing, g.width, degeneracy=g.degeneracy)
     occ, mu, corrections = zip(*(occupations(e, g.weights, n, g.smearing, g.width,
-                                             degeneracy=2//g.nspin)
+                                             degeneracy=g.degeneracy)
                                   for e, n in zip(eig, g.populations)))
     return np.stack(occ), np.asarray(mu) if g.nupdown else max(mu), sum(corrections)
 
@@ -99,7 +99,7 @@ def check_gap(g, eig):
         return
     valence, conduction = [], []
     for e, n in zip(eig, g.populations):
-        i = int(n)//(2//g.nspin)
+        i = int(n)//g.degeneracy
         valence.append(e[:, i-1].max() if i else -np.inf)
         conduction.append(e[:, i].min() if i < e.shape[-1] else np.inf)
     gap = (min(np.subtract(conduction, valence)) if g.nupdown

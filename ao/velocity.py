@@ -4,6 +4,7 @@ from itertools import groupby
 import numpy as np
 
 from .two_center import _ao_blocks, _atom_slices, _images, bloch_block
+from .spinor import spin_diagonal
 
 
 def _adjoint(a):
@@ -25,6 +26,8 @@ def semilocal_velocity(tables, lattice, sites, species, kpoints, *, position_tab
         v[:, :, u, w] = 1j*ds
 
     pos = position_tables or tables
+    if tables.spinor or pos.spinor:
+        raise ValueError("The velocity commutator requires scalar projectors")
     pairs = pos.position.pairs(lattice, sites, species, projectors=True)
     for j, group in groupby(pairs, key=lambda pair: pair[1]):
         coupling = np.asarray(pos.info[species[j]].coupling)
@@ -90,15 +93,16 @@ def fold_blocks(blocks, lattice, kpoints, offsets, *, derivatives=False):
 
 
 def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True):
-    """T+Vnl, S and optionally their Cartesian k derivatives. Only Bloch phases depend on k."""
+    """T+Vnl, S and optionally their Cartesian k derivatives, spin-major for spinors."""
     channels = [tables.orbitals[it] for it in species]
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
     s = np.empty((nk, nao, nao), complex)
-    h = np.zeros_like(s)
+    dim = 2*nao if tables.spinor else nao
+    h = np.zeros((nk, dim, dim), complex)
     if derivatives:
         ds = np.empty((nk, 3, nao, nao), complex)
-        dh = np.zeros_like(ds)
+        dh = np.zeros((nk, 3, dim, dim), complex)
     for j, jt in enumerate(species):
         ket = tables.projector_channels[jt]
         b = np.zeros((nk, nao, len(ket)), complex)
@@ -115,9 +119,13 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True)
             kinetic, _ = tables.t.calculate_batch(channels[i], channels[j], dr)
             t, dt = _fold(kinetic, *phase)
             h[:, u, w] += t
+            if tables.spinor:
+                h[:, nao:, nao:][:, u, w] += t
             if derivatives:
                 ds[:, :, u, w] = grad_s
                 dh[:, :, u, w] += dt
+                if tables.spinor:
+                    dh[:, :, nao:, nao:][:, :, u, w] += dt
             if len(ket):
                 shifts, dr = _images(lattice, delta, reach + tables.beta.rcut_max(jt))
                 values, _ = tables.b.calculate_batch(channels[i], ket, dr)
@@ -125,12 +133,20 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True)
                 if derivatives:
                     db[:, :, u] = grad_b
         if len(ket):
+            if tables.spinor:
+                b = spin_diagonal(b)
+                if derivatives:
+                    db = spin_diagonal(db)
             bd = b @ np.asarray(tables.info[jt].coupling)
             # Keep nonlocal contributions to all AO pairs, including disjoint AOs.
             h += bd @ _adjoint(b)
             if derivatives:
                 term = bd[:, None] @ _adjoint(db)
                 dh += term + _adjoint(term)
+    if tables.spinor:
+        s = spin_diagonal(s)
+        if derivatives:
+            ds = spin_diagonal(ds)
     return (h, s, dh, ds) if derivatives else (h, s)
 
 

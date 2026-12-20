@@ -4,12 +4,33 @@ import numpy as np
 from ao import density, pack_density
 
 
-def normalize(rho, ne, dv, domain):
-    np.maximum(rho, 0., out=rho)
-    charge = dv*domain.sum(rho.sum())
+def normalize(rho, ne, dv, domain, *, spinor=False):
+    """Normalize valence charge, scaling all spinor components together."""
+    valence = rho[0] if spinor else rho
+    np.maximum(valence, 0., out=valence)
+    if spinor:
+        # Bound nonphysical mixed densities without clipping signed moments.
+        length = np.linalg.norm(rho[1:], axis=0)
+        rho[1:] *= np.divide(valence, length, out=np.ones_like(length), where=length > valence)
+    charge = dv*domain.sum(valence.sum())
     if not np.isfinite(charge) or charge <= 0.:
         raise FloatingPointError("Invalid integrated SCF density")
     return rho*(ne/charge)
+
+
+def total_charge(fields):
+    return fields[0] if len(fields) == 4 else fields.sum(axis=0)
+
+
+def pauli_components(dm):
+    """Tr_spin(sigma_a P) in charge, x, y, z order. Each component is Hermitian."""
+    n = dm.shape[-1]//2
+    uu, ud = dm[:, :n, :n], dm[:, :n, n:]
+    du, dd = dm[:, n:, :n], dm[:, n:, n:]
+    yield uu + dd
+    yield ud + du
+    yield 1j*(ud - du)
+    yield uu - dd
 
 
 def weighted_matrix(coeff, occupation, weights):
@@ -24,19 +45,31 @@ class Density:
     """Retain the k matrices and packed grid blocks only for force calculations."""
     def __init__(self, orbitals, coeff, occupation):
         g, grid = orbitals.g, orbitals.grid
-        fields, p, blocks = [], [], []
-        for c, f in zip(coeff, occupation):
-            ne = g.weights @ f.sum(axis=1)
-            dm = weighted_matrix(c, f, g.weights)
+        self.p, self.blocks = None, []
+
+        def contract(component):
             if orbitals.gamma and not g.cal_force:
-                rho = density(grid, dm[0], symmetric=True)
+                return density(grid, component[0], symmetric=True)
+            packed = (pack_density(grid, component[0], orbitals.offsets) if orbitals.gamma else
+                      pack_density(grid, component, orbitals.offsets, kpoints=g.k))
+            if g.cal_force:
+                self.blocks.append(packed)
+            return density(grid, packed, symmetric=True, packed=True)
+
+        fields = []
+        for c, f in zip(coeff, occupation):
+            dm = weighted_matrix(c, f, g.weights)
+            if g.cal_force and not orbitals.comm.rank:
+                # Only the owner of the two-centre tables needs P(k).
+                self.p = dm if self.p is None else self.p+dm
+            if g.spinor:
+                fields.extend(map(contract, pauli_components(dm)))
             else:
-                packed = (pack_density(grid, dm[0], orbitals.offsets) if orbitals.gamma else
-                          pack_density(grid, dm, orbitals.offsets, kpoints=g.k))
-                rho = density(grid, packed, symmetric=True, packed=True)
-                if g.cal_force:
-                    p.append(dm)
-                    blocks.append(packed)
-            fields.append(normalize(rho, ne, grid.grid_weight, orbitals.domain) if ne else rho)
+                rho = contract(dm)
+                ne = g.weights @ f.sum(axis=1)
+                fields.append(normalize(rho, ne, grid.grid_weight, orbitals.domain) if ne else rho)
         self.fields = np.array(fields)
-        self.p, self.blocks = p, blocks
+        if g.spinor:
+            if not g.noncolin:
+                self.fields[1:3] = 0.
+            self.fields = normalize(self.fields, g.ne, grid.grid_weight, orbitals.domain, spinor=True)

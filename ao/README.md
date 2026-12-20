@@ -52,6 +52,20 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 
 [`two_center.py`](../two_center.py) 从 H 的 `.orb` 和标量模守恒 UPF 2 文件建立 AO–AO 动能与 AO–β 重叠表。位移参数是 ket 中心减 bra 中心，以 Bohr 为单位。对投影子中心 $I$，令 $X_{\mu a}=\langle\phi_\mu|\beta_{Ia}\rangle$，则 $V^I_{\mathrm{NL}}=Xh^I X^\mathsf{T}$。`info.coupling` 给出与 `snap` 列顺序一致的 $h^I$。脚本移动第二个氢原子，对相关 AO 中心和投影子中心分别求导，然后逐元素对照 ABACUS 的 $10\times10$ 导数矩阵，单位为 Ry/Bohr。
 
+### 全相对论投影子
+
+`TwoCenter(basis, upf, spinor=True)` 在空间径向表上保留每个 $j$ 通道。[`spinor.py`](spinor.py) 读取模守恒 UPF 2 的 `PP_RELBETA` 和 `PP_DIJ`，用 pyabacus 的 `_build_projector_radials` 初始化原生径向表。`tables.info[it].coupling` 的两个轴都按先自旋后空间投影子的顺序排列。`core_matrices`、`nonlocal_matrices` 和 `two_center_force` 使用这一顺序。标量赝势在两个自旋分量上完全相同。
+
+$B=\langle\phi|\beta\rangle$ 仍只用空间轨道求一次，令 $\tilde B=I_2\otimes B$。在 $j=l\pm 1/2$ 子空间上，$\boldsymbol\sigma\cdot\mathbf L$ 的本征值分别为 $l$ 和 $-(l+1)$。因此同一 $(l,j)$ 的径向投影子 $p,p'$ 之间有
+
+$$
+D_{pp'}=D_{pp'}^{\rm UPF}\,\Pi_j,\qquad
+\Pi_{l+1/2}=\frac{(l+1)I+\boldsymbol\sigma\cdot\mathbf L}{2l+1},\qquad
+\Pi_{l-1/2}=\frac{l I-\boldsymbol\sigma\cdot\mathbf L}{2l+1}.
+$$
+
+`angular_projector` 按 ABACUS 的实球谐顺序 $0,+1,-1,\ldots$ 旋转 $\mathbf L$。$V_{\rm nl}=\sum_I\tilde B_I D_I \tilde B_I^\dagger$。求力时 $S,T$ 直接与自旋迹收缩，非局域项先算 $P\tilde B_I D_I$ 再取自旋迹与 $\partial B_I$ 收缩，保留了自旋翻转项。速度对易子与有限 $q$ 响应导数仍用标量投影子。
+
 ## 格点积分
 
 [`grid_integrals.py`](../grid_integrals.py) 用金刚石 Si 的双原子原胞读取 `Si_dojo_6au_sz.orb`。格矢为行向量，格矢与原子笛卡尔坐标均以 Bohr 计。网格为原胞内均匀无偏移网格，数组形状为 `(nx, ny, nz)`，最后一维变化最快。
