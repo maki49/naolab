@@ -13,12 +13,17 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("scf.npz"))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Gint device")
     parser.add_argument("--libxc", type=Path)
+    parser.add_argument("--forces", action=argparse.BooleanOptionalAction, help="override cal_force in INPUT")
     args = parser.parse_args()
     comm = get_comm()
-    result = run_scf(args.case, comm=comm, device=args.device, libxc=args.libxc, verbose=True)
+    result = run_scf(args.case, comm=comm, device=args.device, libxc=args.libxc, verbose=True, forces=args.forces)
     if not comm.rank:
         save_result(args.output, result)
         print("Converged" if result["converged"] else "Unconverged", args.output)
+        if "forces_Ry_per_bohr" in result:
+            print("Atomic forces (Ry/Bohr)")
+            for symbol, vector in zip(result["symbols"], result["forces_Ry_per_bohr"]):
+                print(f"{symbol:4}", *(f"{x:16.10f}" for x in vector))
     if not result["converged"]:
         raise SystemExit(1)
 

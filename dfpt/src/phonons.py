@@ -7,7 +7,7 @@ import numpy as np
 from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 from scipy.constants import physical_constants
 
-from ao import BlochIntegrals, density as ao_density, fvl, pack_density
+from ao import density as ao_density, fvl, pack_density, two_center_force
 from electrostatics import ion_force
 from linalg import hermitian_eigenpairs
 from xc.fields import LocalXC
@@ -71,9 +71,9 @@ class ForceResponse:
         g = self.g
         if g.nspin == 1 and p.ndim == 3:
             p, w = p[None], w[None]
-        ints = BlochIntegrals(g.tables, self.lattice, sites, self.species, self.super_k)
         grid = GridIntegrator(self.lattice, sites, self.species, g.basis, self.mesh)
-        packed = [pack_density(grid, block, ints.offsets, kpoints=self.super_k) for block in p]
+        offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in self.species])
+        packed = [pack_density(grid, block, offsets, kpoints=self.super_k) for block in p]
         rho = np.array([ao_density(grid, dm, symmetric=True, packed=True) for dm in packed])
         for r, ch in zip(rho, g.channels):
             if ch.ne:
@@ -89,13 +89,8 @@ class ForceResponse:
             force += fvl(grid, common+vxc, dm, packed=True)
         if self.core is not None:
             force += self.core.force(sites, self.species, xc.v.mean(axis=0))
-        p, w = p.sum(axis=0), w.sum(axis=0)
-        for i in range(len(sites)):
-            for a in range(3):
-                for k in range(len(self.super_k)):
-                    ds, dc, _ = ints.derivative(k, k, i, a)
-                    force[i, a] += (np.einsum("ij,ji", ds, w[k]) - np.einsum("ij,ji", dc, p[k])).real
-        return force
+        return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
+                                        p.sum(axis=0), w.sum(axis=0))
 
     def column(self, atom, axis, response, step):
         if not np.isfinite(step) or step <= 0:

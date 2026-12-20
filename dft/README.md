@@ -70,9 +70,9 @@ print(phonons["signed_frequency_THz"])
 ## 计算与数据约定
 
 1. [双中心积分](../ao/velocity.py) 一次性形成 $S(k)$、$H_0(k)=T(k)+V_{\rm nl}(k)$。`LocalIonicPotential` 生成周期局域离子势，[Ewald 求和](../electrostatics.py)给出含自能和均匀补偿背景的 $E_{\rm ion}$。
-2. `_potential` 用 [FFT](../bloch.py) 求 Hartree 势，令 $G=0$ 分量为零。[Libxc](../xc/libxc.py) 给出每电子能与一阶导数。PBE 通过散度项组成局域势，低密度和小梯度区采用 [ABACUS 的梯度修正规则](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_hamilt/module_xc/xc_gga_wrap.cpp#L46)。势与能量从 Hartree 转成 Ry。
+2. `run_scf` 用 [FFT](../bloch.py) 求 Hartree 势，令 $G=0$ 分量为零。[Libxc](../xc/libxc.py) 给出每电子能与一阶导数。PBE 通过散度项组成局域势，低密度和小梯度区采用 [ABACUS 的梯度修正规则](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_hamilt/module_xc/xc_gga_wrap.cpp#L46)。势与能量从 Hartree 转成 Ry。
 3. `_Orbitals.project` 用 Gint 积分 $V_{\rm ion,loc}+V_H+V_{\rm xc}$，多 $k$ 点时用 `fold_blocks` 按 $e^{2\pi i k\cdot R}$ 折叠。`solve` 缓存 $S=LL^\dagger$ 的变换 $X=L^{-\dagger}$，对角化 $X^\dagger H X$ 后返回 $C= XU$。
-4. `charge` 把 $P_k=w_k C_k f_k C_k^\dagger$ 交给 [`pack_density`](../ao/grid.py) 反变换，再用 Gint 收缩密度并归一到 $N_e$。权重和为一，$f_k$ 的对角元为未乘权重的占据数。实 $\Gamma$ 路径直接收缩实矩阵。
+4. [`Density`](src/density.py) 把 $P_k=w_k C_k f_k C_k^\dagger$ 交给 [`pack_density`](../ao/grid.py) 反变换，再用 Gint 收缩密度并归一到 $N_e$。权重和为一，$f_k$ 的对角元为未乘权重的占据数。实 $\Gamma$ 路径直接收缩实矩阵。
 5. 用输入密度生成的势扣除本征值中重复计入的能量。令 $\rho=\rho_{\rm in}$、$\rho'=\rho_{\rm out}$、$u=\rho+\rho_c$，内能为
 
 $$
@@ -86,6 +86,25 @@ $$
 `internal_energy_Ry` 对应以上五项之和，依次为 `band_Ry`、`double_counting_Ry`、`hartree_Ry`、`xc_Ry` 和 `ewald_Ry`。`energy_Ry` 与 `free_energy_Ry` 均为内能加 `smearing_Ry`，对照 ABACUS 的 `E_KohnSham`。FD 下该修正为 $-TS$，另有 `entropy_kB`。固定占据的修正为零，`fermi_Ry` 取最高占据本征值。只比较收敛后的能量。标量 `coefficients` 的轴为 `(k, AO, band)`，`eigenvalues_Ry` 和 `occupations` 的轴为 `(k, band)`。占据数未乘 `weights`。`density` 是最后一次输出密度，单位为电子数/Bohr³，格矢按行、原子位置用笛卡尔坐标，长度以 Bohr 计。
 
 共线时 `coefficients`、`eigenvalues_Ry` 和 `occupations` 在最前面增加自旋轴，上、下依次为 0、1。`spin_density` 形状为 `(2,nx,ny,nz)`，`density` 仍为总价密度。`magnetization` 和 `absolute_magnetization` 分别为磁化密度及其绝对值的积分，单位为每胞 $\mu_B$。总能中的能带和 XC 势扣除按自旋求和。`fermi_Ry` 在固定非零磁矩下是两个值，其余情况为标量。
+
+## 基态解析力
+
+在 `INPUT` 写 `cal_force 1`，也可以用 `run_scf(case, forces=True)` 或命令行 `--forces` 覆盖输入。收敛后 `forces_Ry_per_bohr` 按 `STRU` 原子顺序返回形状为 `(nat, 3)` 的笛卡尔力，保留有限网格引起的净力。`forces=False` 或 `--no-forces` 可关闭。未收敛时没有力字段。
+
+[基态力](src/forces.py)使用最后一轮的本征态、占据、局域势和密度矩阵。令 $W_{ks}=w_k C_{ks} f_{ks}\epsilon_{ks} C_{ks}^\dagger$，对任意原子坐标的导数记作 $\partial$。展宽时取固定电子数下的自由能导数，占据变化与展宽修正的导数相消。
+
+$$
+F = \sum_{ks}\mathrm{Re}\,\mathrm{Tr}
+[W_{ks}\partial S_k-P_{ks}\partial(T_k+V_{{\rm nl},k})]
++\sum_s F_{\rm AO}[V_{{\rm eff},s},P_s]
+-\int \rho\,\partial V_{\rm ion,loc}
+-\int \bar V_{\rm xc}\,\partial\rho_c
+-\partial E_{\rm ion}.
+$$
+
+[双中心收缩](../ao/two_center.py)同时移动 AO 和非局域投影子，逐原子对累加相反的力。[`ao.fvl`](../ao/grid.py) 只负责固定局域场时两端 AO 的导数，复用计算密度时打包的实空间矩阵。局域离子势的显式导数由 `LocalIonicPotential.force` 计算，NLCC 用自旋平均 XC 势，离子间力用 Ewald 求和。格点力在各 MPI 进程的局部网格计算后归约，双中心项与 Ewald 力在 rank 0 计算后广播。
+
+[对照脚本](test/verify_scf.py)加 `--forces --work build/dft-forces` 会将 Si 移离对称位置，再按 ABACUS 的输出约定扣除平均力。含 `--spin` 和 `--nlcc-pp-orb` 的七个算例在单进程和 2 个 MPI 进程各 2 线程下最大分量差为 $3.33\times10^{-6}$ eV/Å。[展宽 Si 测试](test/test_scf.py)直接用重新自洽的自由能中心差分核对未减漂移的原子力。
 
 ## 并行边界
 

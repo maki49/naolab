@@ -95,10 +95,9 @@ class SpinTest(unittest.TestCase):
 
             def displaced(x):
                 (case/"STRU").write_text(stru.replace("2.5 4.0 4.0", f"{2.5+x} 4.0 4.0"))
-                g = GroundState.from_scf(run_scf(case))
-                displaced_force = ForceResponse(WaveVector(g, [0., 0., 0.]))
-                f = displaced_force.force(g.sites, displaced_force.p, displaced_force.w)
-                return np.array([ch.p for ch in g.channels]), f.ravel()
+                state = run_scf(case, forces=True)
+                g = GroundState.from_scf(state)
+                return np.array([ch.p for ch in g.channels]), state["forces_Ry_per_bohr"].ravel()
 
             p1, f1 = displaced(step)
             p2, f2 = displaced(-step)

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = ("h2", "water", "si")
 
 
-def prepare(case, name, pp_orb=None):
+def prepare(case, name, pp_orb=None, *, forces=False):
     """Create inputs only. Reference output lives in a separate directory."""
     case.mkdir(parents=True)
     pp = ROOT/"tests/PP_ORB"
@@ -44,6 +44,8 @@ def prepare(case, name, pp_orb=None):
         fields.update(nbands=10, smearing_method="fd", smearing_sigma=.025)
     fields.update(suffix="test", pseudo_dir=pp, orbital_dir=pp, scf_thr="1e-10",
                   out_wfc_lcao=1, out_chg="1 12", ks_solver="scalapack_gvx")
+    if forces:
+        fields["cal_force"] = 1
     data = "INPUT_PARAMETERS\n" + "".join(f"{key} {val}\n" for key, val in fields.items())
     (case/"INPUT").write_text(data)
     for f in ("KPT", "STRU"):
@@ -55,6 +57,10 @@ def prepare(case, name, pp_orb=None):
     if name == "si-core":
         stru = (case/"STRU").read_text().replace("Si_ONCV_PBE-1.0.upf", "Si_dojo_nsoc.upf")
         (case/"STRU").write_text(stru)
+    if forces and name in ("si", "si-core"):
+        # Break the site symmetry so all three force components are nonzero.
+        path = case/"STRU"
+        path.write_text(path.read_text().replace("0.25 0.25 0.25", "0.263 0.257 0.246"))
     if name == "al":
         (case/"KPT").write_text("K_POINTS\n0\nGamma\n3 3 3 0 0 0\n")
         (case/"STRU").write_text("""ATOMIC_SPECIES
@@ -76,17 +82,17 @@ Al
 """)
 
 
-def generate(work, executable, cases, pp_orb):
+def generate(work, executable, cases, pp_orb, *, forces=False):
     for name in cases:
         ref = work/name/"abacus"
-        prepare(ref, name, pp_orb)
+        prepare(ref, name, pp_orb, forces=forces)
         with (ref/"scf.log").open("w") as stream:
             subprocess.run([executable], cwd=ref, stdout=stream, stderr=subprocess.STDOUT, check=True)
 
 
-def compare(work, name, comm, device, libxc, pp_orb=None):
+def compare(work, name, comm, device, libxc, pp_orb=None, *, forces=False):
     case = work/name/"inputs"
-    root_call(comm, lambda: prepare(case, name, pp_orb) if not case.exists() else None)
+    root_call(comm, lambda: prepare(case, name, pp_orb, forces=forces) if not case.exists() else None)
     if (case/"OUT.test").exists():
         raise ValueError(f"Use a clean input directory for naolab: {case}")
     data = run_scf(case, comm=comm, device=device, libxc=libxc)
@@ -139,9 +145,18 @@ def compare(work, name, comm, device, libxc, pp_orb=None):
     np.testing.assert_allclose(ne, data["nelec"], atol=1e-10, rtol=0)
     errors = [abs(data["energy_Ry"]-energy), np.max(abs(data["eigenvalues_Ry"]-reference)),
               np.max(abs(data.get("spin_density", rho)-ref_density))]
+    extra = ""
+    if forces:
+        rows = log.rsplit("#TOTAL-FORCE (eV/Angstrom)#", 1)[1].splitlines()[4:4+len(sites)]
+        native = np.array([row.split()[1:4] for row in rows], float)
+        raw = data["forces_Ry_per_bohr"]*(13.605698/.5291770)
+        # ABACUS removes the average drift from the printed forces.
+        diff = np.max(abs(raw-raw.mean(axis=0)-native))
+        extra = f"   max |ΔF| {diff:.3e} eV/Å"
+        np.testing.assert_allclose(raw-raw.mean(axis=0), native, atol=1e-5, rtol=0)
     if not comm.rank:
         print(f"{name}   steps {data['iterations']}   E {data['energy_Ry']:.11f} Ry   "
-              f"|ΔE| {errors[0]:.3e}   max |Δε| {errors[1]:.3e}   max |Δρ| {errors[2]:.3e}", flush=True)
+              f"|ΔE| {errors[0]:.3e}   max |Δε| {errors[1]:.3e}   max |Δρ| {errors[2]:.3e}{extra}", flush=True)
     if not np.all(np.array(errors) < [5e-6, 1e-6, 2e-7]):
         raise AssertionError(f"{name} disagrees with ABACUS: {errors}")
 
@@ -156,6 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--libxc")
     parser.add_argument("--nlcc-pp-orb", type=Path, help="Include Si NLCC and metallic Al using ABACUS tests/PP_ORB")
     parser.add_argument("--spin", action="store_true", help="Include collinear H3 and spin-constrained PBE hydrogen")
+    parser.add_argument("--forces", action="store_true", help="Check forces and displace Si off symmetry")
     args = parser.parse_args()
     cases = CASES + (("si-core", "al") if args.nlcc_pp_orb else ())
     if args.spin:
@@ -164,6 +180,6 @@ if __name__ == "__main__":
     if args.abacus:
         if comm.size != 1:
             parser.error("Generate references in serial, then pass --reuse under MPI")
-        generate(args.work, args.abacus.resolve(), cases, args.nlcc_pp_orb)
+        generate(args.work, args.abacus.resolve(), cases, args.nlcc_pp_orb, forces=args.forces)
     for name in cases:
-        compare(args.work, name, comm, args.device, args.libxc, args.nlcc_pp_orb)
+        compare(args.work, name, comm, args.device, args.libxc, args.nlcc_pp_orb, forces=args.forces)

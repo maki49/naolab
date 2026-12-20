@@ -7,7 +7,7 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential, cuda_availa
 from scipy.linalg import solve_triangular
 
 from abacus_io import load_orbitals
-from ao import TwoCenter, core_matrices, density, fold_blocks, pack_density, vlocal
+from ao import TwoCenter, core_matrices, fold_blocks, vlocal
 from bloch import FourierGrid
 from electrostatics import ion_energy
 from linalg import hermitian_eigenpairs
@@ -15,16 +15,10 @@ from lr.domain import GridDomain
 from lr.parallel import configure_device, get_comm, map_tasks, root_call
 from xc.fields import LocalXC
 from xc.core import CoreCharge
+from .density import Density, normalize
+from .forces import ground_forces
 from .inputs import System
 from .occupations import check_gap, fill_bands
-
-
-def _normalize(rho, ne, dv, domain):
-    np.maximum(rho, 0., out=rho)
-    charge = dv*domain.sum(rho.sum())
-    if not np.isfinite(charge) or charge <= 0.:
-        raise FloatingPointError("Invalid integrated SCF density")
-    return rho*(ne/charge)
 
 
 def _initial_density(g, fft):
@@ -75,6 +69,8 @@ class _Orbitals:
 
         def core():
             tables = TwoCenter(basis, g.upf)
+            if g.cal_force:
+                self.tables = tables
             return core_matrices(tables, g.lattice, g.sites, g.species, g.k, derivatives=False)
 
         self.h0, self.s = root_call(comm, core, buffers=True)
@@ -105,23 +101,8 @@ class _Orbitals:
         pairs = map_tasks(self.comm, len(h), diagonalize)
         return tuple(map(np.asarray, zip(*pairs)))
 
-    def charge(self, coeff, occupation):
-        ne = self.g.weights @ occupation.sum(axis=1)
-        if ne == 0:
-            slab = self.domain.real_slice[0]
-            return np.zeros((slab.stop-slab.start, *self.g.mesh[1:]))
-        n = np.flatnonzero(np.any(occupation != 0, axis=0))[-1]+1
-        c = coeff[:, :, :n]
-        dm = self.g.weights[:, None, None]*((c*occupation[:, None, :n]) @ c.conj().transpose(0, 2, 1))
-        if self.gamma:
-            rho = density(self.grid, dm[0], symmetric=True)
-        else:
-            packed = pack_density(self.grid, dm, self.offsets, kpoints=self.g.k)
-            rho = density(self.grid, packed, symmetric=True, packed=True)
-        return _normalize(rho, ne, self.grid.grid_weight, self.domain)
 
-
-def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False):
+def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None):
     """Run a neutral scalar or collinear LDA/PBE SCF from INPUT, STRU, KPT and basis files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -131,6 +112,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     returned converged flag before using the last iterate.
     Set project_vxc=True to include the KS diagonal of the final XC potential
     in vxc_Ry, with the same shape and units as eigenvalues_Ry.
+    forces overrides INPUT cal_force. A converged calculation then returns
+    forces_Ry_per_bohr in atom order, without subtracting the mean force.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError("Choose device='cpu' or 'cuda' for Gint")
@@ -143,6 +126,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
             raise RuntimeError("CUDA Gint must be available on every MPI rank")
     configure_device(comm, device)
     g = System(case)
+    if forces is not None:
+        g.cal_force = forces
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
     orbitals = _Orbitals(g, domain, comm, device)
@@ -150,11 +135,11 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     ionic = LocalIonicPotential(g.lattice, g.sites, g.species, g.mesh, g.upf, g.cutoff,
                                 pseudo_rcut=g.rcut, fft=domain)
     eion = root_call(comm, lambda: ion_energy(g.lattice, g.sites, g.charges))
-    core = 0.
+    forms, core = None, 0.
     if g.nlcc:
         forms = CoreCharge(fft, abs(np.linalg.det(g.lattice)), g.upf, g.rcut)
         core = forms.density(g.sites, g.species)
-    rho = _normalize(_initial_density(g, fft), g.ne, dv, domain)
+    rho = normalize(_initial_density(g, fft), g.ne, dv, domain)
     mixer = _Pulay(domain, g.beta)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
@@ -164,7 +149,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         common = ionic.field + vh
         eig, coeff = map(np.stack, zip(*(orbitals.solve(common+v) for v in xc.v)))
         occ, fermi, demet = fill_bands(g, eig)
-        out = np.array([orbitals.charge(c, f[:, :orbitals.nbands]) for c, f in zip(coeff, occ)])
+        density = Density(orbitals, coeff, occ[..., :orbitals.nbands])
+        out = density.fields
         delta = out-rho
         residual = (dv/g.ne)*domain.sum(np.abs(delta).sum())
         band = g.weights @ (occ*eig).sum(axis=(0, 2))
@@ -180,16 +166,18 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
             print(f"SCF {iteration:4d}  E {energy:18.11f} Ry   |drho|/N {residual:.3e}", flush=True)
         if residual < g.tol or iteration == g.maxiter:
             break
-        rho = _normalize(mixer.step(rho, delta), g.ne, dv, domain)
+        rho = normalize(mixer.step(rho, delta), g.ne, dv, domain)
 
     converged = bool(residual < g.tol)
     if converged:
         check_gap(g, eig)
     if g.smearing != "fixed" and np.max(abs(occ[..., -1])) > 1e-5 and not comm.rank:
         warnings.warn("Highest band has appreciable occupation. Check nbands and the AO basis", RuntimeWarning)
+    eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
+    if converged and g.cal_force:
+        force = ground_forces(orbitals, coeff, occ, eig, density, ionic, common, xc.v, forms)
     if comm.size > 1:
         out = np.concatenate(comm.allgather(out), axis=1)
-    eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if project_vxc:
         vxc = np.stack([np.einsum("kin,kij,kjn->kn", c.conj(), orbitals.project(v), c,
                                  optimize=True).real for c, v in zip(coeff, xc.v)])
@@ -207,6 +195,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                 kpoints=g.k, weights=g.weights, functional=g.functional, mesh=np.array(g.mesh),
                 lattice=g.lattice, sites=g.sites, converged=converged, iterations=iteration,
                 residual=residual, residuals=np.asarray(residuals), energies_Ry=np.asarray(energies))
+    if converged and g.cal_force:
+        result["forces_Ry_per_bohr"] = force
     if g.nspin == 2:
         result.update(spin_density=out, magnetization=dv*(out[0]-out[1]).sum(),
                       absolute_magnetization=dv*np.abs(out[0]-out[1]).sum())

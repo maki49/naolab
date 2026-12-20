@@ -58,6 +58,7 @@ class System:
         if inp.get("calculation", "scf").lower() != "scf" or inp.get("basis_type", "lcao").lower() != "lcao":
             raise ValueError("Expected calculation scf and basis_type lcao")
         off = ("0", "f", "false", ".false.")
+        self.cal_force = inp.get("cal_force", "0").lower() not in off
         for key in ("lspinorb", "noncolin", "dft_plus_u", "efield_flag", "gate_flag", "dip_cor_flag",
                     "imp_sol", "deepks_scf", "nbspline", "constrained_dft", "ocp"):
             if inp.get(key, "0").lower() not in off:

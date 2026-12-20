@@ -66,9 +66,33 @@ class GroundStateTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     System(case)
             path.write_text(defaults + "scf_nmax 1\n")
-            result = run_scf(case)
+            result = run_scf(case, forces=True)
             self.assertFalse(result["converged"])
             self.assertEqual(result["iterations"], 1)
+            self.assertNotIn("forces_Ry_per_bohr", result)
+
+    def test_free_energy_force(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)/"si"
+            prepare(case, "si", forces=True)
+            inp = case/"INPUT"
+            inp.write_text(inp.read_text().replace("method fixed", "method fd\nsmearing_sigma 0.06"))
+            state = run_scf(case)
+            path = case/"STRU"
+            original = path.read_text()
+
+            def energy(dx):
+                # Cartesian x displacement, in the primitive fcc cell.
+                xyz = np.array([.263, .257, .246]) + dx*np.array([-1., 1., 1.])/10.2
+                path.write_text(original.replace("0.263 0.257 0.246", " ".join(map(str, xyz))))
+                result = run_scf(case, forces=False)
+                self.assertTrue(result["converged"])
+                self.assertNotIn("forces_Ry_per_bohr", result)
+                return result["free_energy_Ry"]
+
+            h = 1e-4
+            self.assertAlmostEqual(state["forces_Ry_per_bohr"][1, 0],
+                                   (energy(-h)-energy(h))/(2*h), delta=2e-7)
 
     def test_silicon_mp(self):
         state = run_scf(ROOT/"dft/examples/si")
