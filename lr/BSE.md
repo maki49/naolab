@@ -4,7 +4,7 @@
 
 从闭壳层绝缘体的 LDA 或 PBE 基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求单重态或三重态的完整 BSE 或 TDA。输入和中间矩阵都在内存中传递。当前适合单 MPI 进程的小体系，需要完整等权的 Γ 中心网格、整数占据和空带。
 
-**LibBSE 当前没有原生的有限激子动量入口。** 在所测版本中，[能量差](https://github.com/HGAQ/LibBSE/blob/dac8e4845998da1cb7183683d94ddc1a645f3fe3/src/bse/bse_calculation.cpp#L57-L79)和[轨道分块](https://github.com/HGAQ/LibBSE/blob/dac8e4845998da1cb7183683d94ddc1a645f3fe3/src/bse/molecular_lri.cpp#L367-L397)使用同一个 $k$ 下的价带和导带。屏蔽矩阵的动量转移 $q=k'-k$ 与激子总动量 $Q$ 含义不同。工作流在 $Q=0$ 调用 LibBSE，在有限 $Q$ 对 $v k\to c(k+Q)$ 直接收缩 RI 积分。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。
+[LibBSE 有限动量分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都原生计算四个核。Python 负责叠加准粒子对角项、自旋系数和对角化。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。上游 `dac8e48` 只提供垂直跃迁，使用该版本时有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。可通过 `pylri.mbpt.finite_q` 查询新绑定的能力。独立程序的有限 $Q$ 目前只支持静态 TDA，完整 BSE 和光谱的扩展设计见[算法说明](https://github.com/maki49/LibBSE/blob/feat/finite-q/devdoc/bse/finiteQ.md)。
 
 ## 编译
 
@@ -12,9 +12,9 @@
 
 ```bash
 git clone https://github.com/AESM-Group/LibRPA.git "$HOME/LibRPA"
-git clone https://github.com/HGAQ/LibBSE.git "$HOME/LibBSE"
+git clone -b feat/finite-q https://github.com/maki49/LibBSE.git "$HOME/LibBSE"
 git -C "$HOME/LibRPA" checkout 217c3053488a6ade0e51ccc3d97e9e6df042b1ce
-git -C "$HOME/LibBSE" checkout dac8e4845998da1cb7183683d94ddc1a645f3fe3
+git -C "$HOME/LibBSE" checkout c220dbae96be3f66d7563022dbf308d13f1bb8cc
 
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6 \
   .venv/bin/python -m pip install -Ccmake.define.PYLRI_BSE=ON \
@@ -22,7 +22,7 @@ LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6
   -Ccmake.define.BLA_VENDOR=OpenBLAS ./pybind11
 ```
 
-- `PYLRI_BSE=ON` 包含 GW，默认从 `~/LibRPA` 和 `~/LibBSE` 编译。可通过 `LibRPA_ROOT` 和 `LibBSE_ROOT` 指向其他源码目录。LibBSE 的 `MolecularLri` 需要它随附的 LibRI，构建时单独为 `pylri.mbpt` 选用该版本及配套 LibComm、cereal 和 greenX。交换扩展仍使用 `LIBRI_DIR`、`LIBCOMM_DIR`。
+- `PYLRI_BSE=ON` 包含 GW，默认从 `~/LibRPA` 和 `~/LibBSE` 编译。可通过 `LibRPA_ROOT` 和 `LibBSE_ROOT` 指向其他源码目录。默认给 `pylri.mbpt` 使用 LibBSE 随附的 LibRI、LibComm、cereal 和 greenX。传入 `-Ccmake.define.LibBSE_LibRI_ROOT="$HOME/LibRI"` 可让 LibRPA 和 LibBSE 共用自定义 LibRI，已用 `afa2e06` 验证。交换扩展仍使用 `LIBRI_DIR` 和 `LIBCOMM_DIR`。
 - 单独启用 `PYLRI_GW=ON` 时只需要 LibRPA，它会准备指定版本的依赖。两个开关都默认关闭。要同时使用 [LibGDLA](../pybind11/LIBGDLA.md)，还需加入其构建选项。
 - GW 调用 LibRPA 的 C API。LibBSE 还要从 LibRPA 的源码接口取得 `Dataset`。这里直接编译核矩阵及其依赖，使用 NumPy 和 SciPy 求解，无需 ELPA 或两个库的可执行程序。内部接口可能随源码版本变化。
 
@@ -64,7 +64,21 @@ B_{mn}(k,k+q)B_{mn}^\dagger(k,k+q),\qquad
 W(q,0)=[I-V(q)\chi^0(q,0)]^{-1} V(q).
 $$
 
-4. `pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, log_dir)` 读取实空间块，返回 $Q=0$ 的交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。`model.native_kernels` 负责 $W(q)\to W(R)$ 和临时日志。单重态取 $A=\Delta E^{QP}+2X_A-D_A$，$B=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A$。完整 BSE 对稳定矩阵作 Cholesky 分解，要求它正定。
+4. `pylri.mbpt.bse_kernels(data, Cs, Vs, Ws, q=Q)` 从实空间块构造交换和直接项 $(X_A,D_A,X_B,D_B)$，均含 $1/N_k$。有限动量分支的 `log_dir` 默认为空，整个链路不需要中间文件或临时日志。旧版 LibBSE 需要临时日志目录。单重态取 $A_Q=\Delta E_Q^{\rm QP}+2X_A-D_A$，$B_Q=2X_B-D_B$，三重态去掉两个交换项。TDA 只对角化 $A_Q$。完整 BSE 同时构造 $A_{-Q}$，检查 $B_Q=B_{-Q}^T$，对稳定矩阵作 Cholesky 分解，要求它正定。
+
+## 从粗网格插值静态屏蔽
+
+`solve` 可直接接收粗网格的完整静态 $W(R)$。此时不求细网格的 $\chi^0$ 和 $W$。下面的 `coarse` 和 `fine` 均为 `GWScreening`，使用同一晶胞、原子顺序、辅助基顺序、库仑截断和单位，`qp_fine` 给出细网格准粒子能量。
+
+```python
+screened = (coarse.mesh, coarse.real_space(coarse.wq))
+states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
+```
+
+- 默认 Spencer 截断半径随网格变化。分别建立两个模型时需先核对截断约定，必要时用 `integrals` 传入匹配的积分。接口无法从裸数组判断辅助基和截断是否一致。
+- 粗网格各方向的点数须整除细网格点数。也可传入外部 `(mesh, blocks)`，键为 `(i, j, R)`，值为以 Ha 计的辅助基矩阵，每个原子对和粗网格周期余类至多一份。绑定按原子对选最近周期像，调用 `set_screened_period`，启用偶数网格边界相位平均。它不会插值准粒子能量、波函数或裸交换积分。
+- LibRPA `217c305` 的 GW 公共 C 接口不返回静态辅助基 $W(R)$。内部动态 $W_c$ 需要按所用库仑约定补回 $V$，最低非零虚频值只近似静态极限。当前示例用上面的静态响应计算，也可以在内存中传入其他来源的 $W(R)$。
+- 批量路径在 LibBSE 内部修正傅里叶和，不依赖 LibRI 的 `screened_q_correction`。这里只暴露了边界平均，二维和三维解析长程模型需要额外输入，尚未接入 Python。
 
 ## 验收和限制
 
@@ -75,6 +89,6 @@ $$
 | $(0,0,0)$ | 19.47517 | 30.47555 | 31.48080 |
 | $(\pm1/3,0,0)$ | 22.62829 | 30.57689 | 31.38887 |
 
-[测试](../pybind11/test/test_gw_bse.py)用显式实频 RPA 极点和留数核对 $W(0)$ 和相关自能。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。
+[测试](../pybind11/test/test_gw_bse.py)用显式实频 RPA 极点和留数核对 $W(0)$ 和相关自能。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
 
 这些数值用于接口回归。实际材料需要另外检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正、SOC 或金属部分占据。轨道乘积和 BSE 矩阵采用稠密存储，分别按 $N_k^2 N_b^2 N_\mathrm{aux}$ 和 $(N_k N_v N_c)^2$ 增长。

@@ -149,11 +149,24 @@ class GWScreening:
 
     @cached_property
     def native_kernels(self):
-        """LibBSE uses vertical transitions only and writes a per-rank log."""
+        """Cached vertical LibBSE kernels."""
+        return self.libbse_kernels((0, 0, 0))
+
+    def libbse_kernels(self, q, *, screened=None):
+        """Native kernels at fractional Q. Optionally interpolate (mesh, W(R)) in Ha."""
         from pylri import mbpt
 
         if not hasattr(mbpt, "bse_kernels"):
             raise RuntimeError("Rebuild pylri with PYLRI_BSE=ON for the LibBSE kernels")
+        iq = self._momentum(q)
+        if getattr(mbpt, "finite_q", False):
+            mesh, blocks = (None, self.real_space(self.wq)) if screened is None else screened
+            return mbpt.bse_kernels(self.data, self.cs, self.vs, blocks, q=self.g.k[iq], w_mesh=mesh)
+        if screened is not None:
+            raise RuntimeError("Coarse W requires the finite-Q LibBSE binding")
+        if iq != self.gamma:
+            raise RuntimeError("This LibBSE build lacks finite-Q kernels")
+        # Upstream LibBSE always opens a per-rank diagnostic log.
         with TemporaryDirectory() as log:
             return mbpt.bse_kernels(self.data, self.cs, self.vs, self.real_space(self.wq), log)
 
@@ -187,8 +200,8 @@ class GWScreening:
                                            w, b[k, minus[l], v, c].conj(), optimize=True)
         return tuple(a.reshape(xa.shape)/self.nk for a in (xa, da, xb, db))
 
-    def solve(self, qp, q=(0, 0, 0), *, spin="singlet", tda=False):
-        """Solve the static BSE for quasiparticle energies in Hartree."""
+    def solve(self, qp, q=(0, 0, 0), *, spin="singlet", tda=False, screened=None):
+        """Solve the static BSE in Hartree, optionally with coarse (mesh, W(R)) blocks."""
         qp = np.asarray(qp, float)
         if (qp.shape != self.e.shape or not np.isfinite(qp).all()
                 or qp[:, self.no:].min() <= qp[:, :self.no].max()):
@@ -198,10 +211,21 @@ class GWScreening:
         factor = 2 if spin == "singlet" else 0
         iq = self._momentum(q)
         q = self.g.k[iq].copy()
-        native = iq == self.gamma
+        native = iq == self.gamma or screened is not None
+        if not native:
+            try:
+                import pylri.mbpt as mbpt
+            except ModuleNotFoundError:
+                mbpt = None
+            native = getattr(mbpt, "finite_q", False)
 
         def matrices(idx):
-            xa, da, xb, db = self.native_kernels if native else self.dense_kernels(self.g.k[idx])
+            if idx == self.gamma and screened is None:
+                xa, da, xb, db = self.native_kernels
+            elif native:
+                xa, da, xb, db = self.libbse_kernels(self.g.k[idx], screened=screened)
+            else:
+                xa, da, xb, db = self.dense_kernels(self.g.k[idx])
             gaps = qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]
             a = np.diag(gaps.ravel()) + factor*xa - da
             return _hermitian(a, "BSE A"), factor*xb - db

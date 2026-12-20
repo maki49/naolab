@@ -46,10 +46,19 @@ if(PYLRI_GW OR PYLRI_BSE)
   set(LIBRPA_VERBOSE_OUTPUT OFF CACHE BOOL "" FORCE)
   set(LIBRPA_USE_LIBRI ON CACHE BOOL "" FORCE)
   if(PYLRI_BSE)
-    # MolecularLri needs LibBSE's LR.h. Use the same RI tensor ABI in
+    # MolecularLri needs LR.h. Use the same RI tensor ABI in
     # LibRPA, keeping these headers separate from the _exchange extension.
     set(thirdparty "${LibBSE_ROOT}/thirdparty")
-    set(LIBRI_INCLUDE_DIR "${thirdparty}/LibRI/include")
+    set(LibBSE_LibRI_ROOT "${thirdparty}/LibRI" CACHE PATH "LibRI for LibBSE and LibRPA")
+    set(LIBRI_INCLUDE_DIR "${LibBSE_LibRI_ROOT}/include")
+    if(NOT EXISTS "${LIBRI_INCLUDE_DIR}/RI/ri/LRI.h" AND EXISTS "${LIBRI_INCLUDE_DIR}/RI/ri/LRI/LRI.h")
+      # LibRPA's configure probes still include the pre-reorganization path.
+      set(ri_compat "${CMAKE_CURRENT_BINARY_DIR}/libri-compat")
+      file(WRITE "${ri_compat}/RI/ri/LRI.h" "#include <RI/ri/LRI/LRI.h>\n")
+      add_library(mbpt_libri INTERFACE)
+      target_include_directories(mbpt_libri INTERFACE "${LIBRI_INCLUDE_DIR}" "${ri_compat}")
+      add_library(LibRI::LibRI ALIAS mbpt_libri)
+    endif()
     set(LIBCOMM_INCLUDE_DIR "${thirdparty}/LibComm/include")
     set(CEREAL_INCLUDE_DIR "${thirdparty}/cereal-1.3.0/include")
     if(NOT GREENX_SOURCE_DIR AND NOT GREENX_PATH)

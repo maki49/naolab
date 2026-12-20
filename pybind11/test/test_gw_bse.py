@@ -140,6 +140,9 @@ class TestGW(unittest.TestCase):
         kernels, sectors, _ = folded_kernels(model)
         for iq, q in enumerate(model.g.k):
             dense = model.dense_kernels(q)
+            if iq == model.gamma or getattr(mbpt, "finite_q", False):
+                native = model.libbse_kernels(q)
+                np.testing.assert_allclose(native, dense, atol=1e-11, rtol=0.)
             minus = model._momentum(-q)
             for i, (supercell, actual) in enumerate(zip(kernels, dense)):
                 # A conserves Q. B couples the +Q and -Q subspaces.
@@ -147,8 +150,37 @@ class TestGW(unittest.TestCase):
                 for j, columns in enumerate(sectors):
                     block = supercell[np.ix_(sectors[iq], columns)]
                     np.testing.assert_allclose(block, actual if j == target else 0., atol=1e-11, rtol=0.)
-                if iq == model.gamma:
-                    np.testing.assert_allclose(model.native_kernels[i], actual, atol=1e-11, rtol=0.)
+
+    @unittest.skipUnless(getattr(mbpt, "finite_q", False), "needs finite-Q LibBSE")
+    def test_coarse_screening(self):
+        from dft import run_scf
+        from lr.bse import GWScreening
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            inputs = (CASE/"INPUT").read_text().replace("../../../tests", str(CASE.parents[2]/"tests"))
+            (case/"INPUT").write_text(inputs)
+            (case/"STRU").write_text((CASE/"STRU").read_text())
+            (case/"KPT").write_text("K_POINTS\n0\nGamma\n4 1 1 0 0 0\n")
+            model = GWScreening(run_scf(case, libxc=os.getenv("LIBXC"), project_vxc=True))
+
+        # Use two actual samples of W. On the two-cell mesh the Nyquist
+        # image is shared between R=+1 and -1, giving a cosine interpolant.
+        w0, wh = model.wq[[model.gamma, model._momentum([.5, 0, 0])]]
+        a, b = (w0 + wh)/2, (w0 - wh)/2
+        blocks = {(i, j, (r, 0, 0)): w[si, sj] for r, w in enumerate((a, b))
+                  for i, si in enumerate(model.aux) for j, sj in enumerate(model.aux)}
+        screened = ((2, 1, 1), blocks)
+        q = [.25, 0, 0]
+        actual = model.libbse_kernels(q, screened=screened)
+        result = model.solve(model.e, q, screened=screened, tda=True)
+        model.wq = a + np.cos(2*np.pi*model.g.k[:, 0, None, None])*b
+        expected = model.dense_kernels(q)
+        np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=0.)
+        np.testing.assert_allclose(result.energies, model.solve(model.e, q, tda=True).energies,
+                                   atol=1e-11, rtol=0.)
+        with self.assertRaisesRegex(ValueError, "w_mesh"):
+            model.libbse_kernels(q, screened=((3, 1, 1), blocks))
 
     @unittest.skipUnless(hasattr(mbpt, "bse_kernels"), "needs LibBSE")
     def test_full_bse_and_tda(self):
@@ -164,7 +196,9 @@ class TestGW(unittest.TestCase):
             for tda in (False, True):
                 zero, plus, minus = [model.solve(qp, q, spin=spin, tda=tda) for q in model.g.k]
                 self.assertEqual(zero.backend, "LibBSE")
-                self.assertEqual(plus.backend, "dense RI")
+                finite_backend = "LibBSE" if getattr(mbpt, "finite_q", False) else "dense RI"
+                self.assertEqual(plus.backend, finite_backend)
+                self.assertEqual(minus.backend, finite_backend)
                 # The real-frequency continuation is done independently at k and -k.
                 qp_error = abs(qp[1]-qp[2]).max()
                 self.assertLess(qp_error, 2e-5)
