@@ -1,4 +1,4 @@
-"""Real AO exchange using ABACUS local-RI coefficients and Coulomb blocks."""
+"""AO exchange and optional many-body calculations with ABACUS local RI."""
 
 from pathlib import Path
 
