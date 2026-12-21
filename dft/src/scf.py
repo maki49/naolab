@@ -127,7 +127,8 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
-            exx_backend="libri", symmetry=None, exx_symmetry_realspace=None):
+            exx_backend="libri", symmetry=None, exx_symmetry_realspace=None,
+            initial_density=None, return_potential=False):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -138,6 +139,10 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     returned converged flag before using the last iterate.
     Set project_vxc=True to include the KS diagonal of the final XC potential
     in vxc_Ry, with the same shape and units as eigenvalues_Ry.
+    initial_density optionally supplies valence fields on the full mesh, with
+    a leading axis of length nspin (charge, x, y, z for spinors).
+    return_potential adds local_potential_Ry in the same field convention,
+    including local ionic, Hartree and XC contributions to the last KS solve.
     forces overrides INPUT cal_force. A converged calculation then returns
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
     exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
@@ -182,7 +187,14 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if g.nlcc:
         forms = CoreCharge(fft, abs(np.linalg.det(g.lattice)), g.upf, g.rcut)
         core = forms.density(g.sites, g.species)
-    rho = _initial_density(g, fft)
+    if initial_density is None:
+        rho = _initial_density(g, fft)
+    else:
+        fields = np.asarray(initial_density)
+        if (fields.shape != (g.nspin, *g.mesh) or fields.dtype.kind not in "fiu"
+                or not np.isfinite(fields).all()):
+            raise ValueError("Expected finite real initial_density[nspin,nx,ny,nz]")
+        rho = fields[(slice(None), *domain.real_slice)].astype(float, copy=True)
     rho = normalize(sym.fields(rho) if sym else rho, g.ne, dv, domain, spinor=g.spinor)
     mixer = _Pulay(domain, g.beta, g.weights)
     energies, residuals = [], []
@@ -299,4 +311,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         result["entropy_kB"] = -demet/g.width
     if project_vxc:
         result["vxc_Ry"] = vxc if g.nspin == 2 else vxc[0]
+    if return_potential:
+        result["local_potential_Ry"] = (potential if comm.size == 1 else
+                                        np.concatenate(comm.allgather(potential), axis=1))
     return result

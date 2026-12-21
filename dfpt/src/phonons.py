@@ -15,6 +15,21 @@ from xc.core import CoreCharge
 from .fields import FourierGrid
 
 
+def folded_kpoints(kpoints, repeat):
+    """Supercell k representatives and the primitive-to-supercell index map."""
+    reps, group = [], []
+    for point in kpoints * repeat:
+        for i, representative in enumerate(reps):
+            diff = point - representative
+            if np.max(abs(diff-np.rint(diff))) < 5e-8:
+                break
+        else:
+            i = len(reps)
+            reps.append(point-np.rint(point))
+        group.append(i)
+    return np.array(reps), np.asarray(group)
+
+
 class ForceResponse:
     """Differentiate the KS force along the DFPT tangent (R,P,W); no displaced SCF."""
     def __init__(self, wave, max_cells=64):
@@ -39,19 +54,7 @@ class ForceResponse:
         self.fft = FourierGrid(self.mesh, self.lattice, g.cutoff, np.zeros(3))
         # At fixed supercell k, Fourier-transform the primitive density matrix onto cell pairs.
         # Weights are embedded in the matrices, including when several supercell k points remain.
-        super_k = g.k * self.repeat
-        reps, group = [], []
-        for point in super_k:
-            for i, representative in enumerate(reps):
-                diff = point - representative
-                if np.max(abs(diff-np.rint(diff))) < 5e-8:
-                    break
-            else:
-                i = len(reps)
-                reps.append(point-np.rint(point))
-            group.append(i)
-        self.super_k = np.array(reps)
-        self.groups = np.asarray(group)
+        self.super_k, self.groups = folded_kpoints(g.k, self.repeat)
         self.bloch = np.exp(2j*np.pi*(g.k @ cells.T))
         self.p = np.array([self.fold(ch.p, np.arange(len(g.k))) for ch in g.channels])
         self.w = np.array([self.fold(ch.w, np.arange(len(g.k))) for ch in g.channels])
@@ -114,20 +117,25 @@ class ForceResponse:
         return -scale * (self.phase.conj() @ df) / len(self.cells)
 
 
+def inverse_sqrt_mass(masses):
+    """One inverse square root per Cartesian displacement, in electron masses."""
+    masses = np.asarray(masses, dtype=float)
+    if masses.ndim != 1 or not np.all(np.isfinite(masses)) or np.any(masses <= 0):
+        raise ValueError("Atomic masses must be finite and positive")
+    mass_au = np.repeat(masses, 3) * physical_constants["atomic mass constant"][0] / physical_constants["electron mass"][0]
+    return 1/np.sqrt(mass_au)
+
+
 def phonon_modes(phi, masses, vertices, frequency_floor=1e-6):
     """phi in Ry/Bohr², masses in u, D in Ry/Bohr; omega in Hartree, g in Ry."""
     if not np.isfinite(frequency_floor) or frequency_floor < 0:
         raise ValueError("Frequency floor must be finite and nonnegative (atomic units)")
-    masses = np.asarray(masses, dtype=float)
-    if masses.ndim != 1 or not np.all(np.isfinite(masses)) or np.any(masses <= 0):
-        raise ValueError("Atomic masses must be finite and positive")
-    n = 3*len(masses)
+    inv = inverse_sqrt_mass(masses)
+    n = len(inv)
     if phi.shape != (n, n) or vertices.ndim not in (4, 5) or vertices.shape[0] != n:
         raise ValueError("Expected 3 Cartesian perturbations per atomic mass")
     if not np.allclose(phi, phi.conj().T, atol=1e-12, rtol=0):
         raise ValueError("Mode projection requires Hermitian force constants")
-    mass_au = np.repeat(masses, 3) * physical_constants["atomic mass constant"][0] / physical_constants["electron mass"][0]
-    inv = 1/np.sqrt(mass_au)
     dynamical = (inv[:, None] * phi * inv) / 2  # Ry to Hartree
     omega2, modes, _ = hermitian_eigenpairs(dynamical, n, method="eigh")
     roundoff = len(omega2)*np.finfo(float).eps*np.max(abs(omega2))

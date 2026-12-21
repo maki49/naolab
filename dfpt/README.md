@@ -65,6 +65,40 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 
 首版面向单进程 CPU 的小体系。电子部分按 $k$ 缓存原胞 Bloch AO 及梯度。力部分显式构造相容对角超胞的 AO 密度矩阵，矩阵大小随超胞 AO 数的平方增长。力的数值微分步长由 `--force-step` 控制，默认 $10^{-3}$ Bohr，`--max-cells` 默认 64。移位倒空间壳层的局域赝势形状因子通过当前 pyabacus 的内部函数 `ModuleGint._local_ionic._species_shells` 取得。只取 $D$ 时可直接调用 `WaveVector(GroundState(case), q).solve(atom, axis).D`，这个入口仅用原胞。当前使用绝热、零宏观电场约定，极性材料 Γ 点的方向依赖 LO–TO 极限需要另行处理。
 
+## 二阶电子–声子矩阵元
+
+[有限位移模块](src/second_order.py)采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
+
+设 $I=3\kappa+\alpha$，第二个位移固定在原点胞。取归一到 $N$ 个原胞的电子态，$K=k+q+p$，则
+
+$$
+D^{(2)}_{IJ}(q,p)_{mnk}
+=N\sum_R e^{2\pi i q\cdot R}
+\langle mK|\partial_{RI}\partial_{0J}V_{\rm KS}|nk\rangle_{\rm sc},
+\qquad
+g^{(2)}_{q\nu,p\mu}=\frac12\sum_{IJ}
+\frac{e_{I\nu}(q)e_{J\mu}(p)}{\sqrt{2M_I\omega_{q\nu}}\sqrt{2M_J\omega_{p\mu}}}
+D^{(2)}_{IJ}(q,p).
+$$
+
+质量和角频率取原子单位。`D2_Ry_per_bohr2[q,p,I,J,k,m,n]` 是未乘 $1/2$ 的 Hessian，`g2_Ry[q,p,nu,mu,k,m,n]` **已含 $1/2$**，任一模式被排除时置零。共线自旋在 $k$ 前另有自旋轴。`k_plus_q_qp[q,p,k]` 给出末态索引。`D_fd_Ry_per_bohr[q,I,k,m,n]` 来自同一批单坐标位移，供对照一阶 DFPT。内存接口 `dfpt.second_order.calculate(ground, responses, step=...)` 的 `responses` 依次提供各 $q$ 的 `dfpt.run.calculate` 结果，输出沿用此顺序。
+
+下面用仓库的 [H₂ 全带输入](../lr/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+.venv/bin/python -m dft lr/examples/bse_h2 --output h2.npz
+.venv/bin/python -m dfpt.run h2.npz --q 0 0 0 --output q0.npz
+.venv/bin/python -m dfpt.run h2.npz --q 1/3 0 0 --output q1.npz
+.venv/bin/python -m dfpt.run h2.npz --q 2/3 0 0 --output q2.npz
+.venv/bin/python -m dfpt.second_order h2.npz q0.npz q1.npz q2.npz --step .003 --output second.npz
+.venv/bin/python -m dfpt.test.verify_second_order h2.npz second.npz q0.npz q1.npz q2.npz
+```
+
+[验收脚本](test/verify_second_order.py)在三个原胞中同时移动两个原子的所有分量，另以 0.002 Bohr 的最大位移直接计算方向二阶导数，再与所有动量对的 Fourier 收缩比较。差分步长从 0.006 减半至 0.003 Bohr 时，方向二阶导数最大误差从 $1.05\times10^{-4}$ 降到 $2.47\times10^{-5}$ Ry/Bohr²，一阶顶角与 DFPT 的最大差从 $1.77\times10^{-5}$ 降到 $4.43\times10^{-6}$ Ry/Bohr。
+
+当前要求完整的 Γ 中心矩形声子网格，电子网格在所有 $q$ 下闭合。计算量约为 $2N(3N_{\rm at})^2$ 个超胞 SCF，利用交换对称性和晶格平移后上述例子需要 217 次。两个稠密顶角数组各含 $N^2(3N_{\rm at})^2N_kN_b^2$ 个复数（每个自旋通道），适合小体系。`--max-cells` 默认 64，只限制原胞数。
+
 ## 轨道梯度与局域势力
 
 标量局域势力 `Gint_fvl` 接受调用方的密度矩阵 $P$，依次计算 $V\phi\,\Delta v$、$(V\phi\,\Delta v)P$，再与 $\nabla\phi$ 点乘并累加到各原子的三个力分量。密度矩阵的数值可以更换，但这一步已经消去了两个 AO 指标。需要一阶 Hamiltonian 的 AO 移动项时，`Gint_dvlocal(full_triangle=true)` 保留两个 AO 指标，对三个方向分别给出 $\langle\phi_{i0}|V|\nabla_\alpha\phi_{j\mathbf R}\rangle$。轨道中心移动导数有 $\partial_{\tau_\alpha}\phi=-\nabla_\alpha\phi$。原子位移引起的势自身变化 $\langle\phi_{i0}|\delta V|\phi_{j\mathbf R}\rangle$ 是另一项。
