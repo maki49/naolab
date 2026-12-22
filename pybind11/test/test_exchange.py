@@ -335,9 +335,19 @@ class TestGammaExchange(unittest.TestCase):
         np.testing.assert_allclose(periodic.exchange_stress(dm), stress, atol=1e-12, rtol=1e-12)
         selected = PeriodicRIExchange(*self.geometry, self.cs, self.vs, (3, 1, 1),
                                       sectors=[(0, 0, self.home)], **options)
+        # Alternate a restricted action with full derivatives on one geometry.
+        key = (0, 0, self.home)
+        expected = periodic.apply_exchange(dm)[key]
+        self.assertEqual(set(selected.apply_exchange(dm)), {key})
+        periodic.set_derivatives(dc, dv)
+        selected.set_derivatives(dc, dv)
         selected.set_stress_derivatives(dc, dv)
-        self.assertEqual(len(selected.apply_exchange(dm)), 1)
+        np.testing.assert_allclose(selected.exchange_force(dm), periodic.exchange_force(dm),
+                                   atol=1e-12, rtol=1e-12)
         np.testing.assert_allclose(selected.exchange_stress(dm), stress, atol=1e-12, rtol=1e-12)
+        again = selected.apply_exchange({k: -x for k, x in dm.items()})
+        self.assertEqual(set(again), {key})
+        np.testing.assert_allclose(again[key], -expected, atol=1e-12, rtol=1e-12)
 
     def test_explicit_device_selection(self):
         import pylri

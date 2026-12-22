@@ -30,7 +30,9 @@ struct Contraction
     virtual ~Contraction() = default;
     virtual void setup(MPI_Comm, const Sites&, const Lattice&, const Cell&,
                        const Blocks&, const Blocks&, double, double) = 0;
-    virtual const Blocks& apply(const Blocks&) = 0;
+    // The caller owns the output until redistribution. Use zero density
+    // threshold in both backends to preserve linearity of the LR operator.
+    virtual Blocks apply(const Blocks&) = 0;
     virtual void set_derivatives(const Gradient&, const Gradient&, double, double) = 0;
     virtual void set_strain(const Strain&, const Strain&, double, double) = 0;
     virtual Tensor stress(const Blocks&) = 0;
@@ -51,24 +53,14 @@ struct NativeContraction : Contraction
         solver.set_Vs(v, vt);
     }
 
-    const Blocks& apply(const Blocks& dm) override
-    {
-        // A trial-dependent threshold breaks linearity of the LR operator.
-        solver.set_Ds(dm, 0.);
-        solver.cal_Hs();
-        return solver.Hs;
-    }
-
     void set_derivatives(const Gradient& dc, const Gradient& dv, double ct, double vt) override
     {
-        prepare_derivatives();
         solver.set_dCs(dc, ct);
         solver.set_dVs(dv, vt);
     }
 
     void set_strain(const Strain& dc, const Strain& dv, double ct, double vt) override
     {
-        prepare_derivatives();
         solver.set_dCRs(dc, ct);
         solver.set_dVRs(dv, vt);
     }
@@ -80,11 +72,10 @@ struct NativeContraction : Contraction
         return solver.stress;
     }
 
-    virtual void prepare_derivatives() {}
     Solver solver;
 };
 
 #ifdef PYLRI_GDLA
 std::unique_ptr<Contraction> make_gdla(const std::vector<int>& counts,
-                                       const std::vector<long long>& auxiliary, bool cuda, bool reduced);
+                                       const std::vector<long long>& auxiliary, bool cuda);
 #endif

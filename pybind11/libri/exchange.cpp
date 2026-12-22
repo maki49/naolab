@@ -25,17 +25,22 @@ namespace py = pybind11;
 
 struct LibriContraction final : NativeContraction<RI::Exx<int, int, 3, double>>
 {
-    const Blocks& apply(const Blocks& dm) override
+    Blocks apply(const Blocks& dm) override
     {
-        if (sectors.empty())
-            return NativeContraction::apply(dm);
-        solver.set_symmetry(true, sectors);
         // The density and all derivatives still use the full BvK mesh.
+        if (!sectors.empty())
+            solver.set_symmetry(true, sectors);
         struct RestoreFilter {
             LibriContraction& owner;
-            ~RestoreFilter() { owner.solver.set_symmetry(false, owner.sectors); }
+            ~RestoreFilter()
+            {
+                if (!owner.sectors.empty())
+                    owner.solver.set_symmetry(false, owner.sectors);
+            }
         } restore{*this};
-        return NativeContraction::apply(dm);
+        solver.set_Ds(dm, 0.);
+        solver.cal_Hs();
+        return std::move(solver.Hs);
     }
 
     const Forces& force(const Blocks& outer, const Blocks& inner) override
@@ -163,7 +168,7 @@ public:
         else if (backend == "gdla")
         {
 #ifdef PYLRI_GDLA
-            contraction_ = make_gdla(counts_, auxiliary_, device == "cuda", !sectors.empty());
+            contraction_ = make_gdla(counts_, auxiliary_, device == "cuda");
 #else
             throw std::invalid_argument("LibGDLA exchange requires a wheel built with PYLRI_GDLA=ON");
 #endif
@@ -184,7 +189,7 @@ public:
     {
         Blocks dm;
         read_inputs(blocked_, [&] { dm = density_blocks(density); });
-        const auto& hs = contraction_->apply(dm);
+        const auto hs = contraction_->apply(dm);
         Blocks owned;
         if (blocked_)
             owned = RI::Communicate_Tensors_Map_Judge::comm_map2(comm_, hs, row_atoms_, col_atoms_);
@@ -236,7 +241,7 @@ public:
 
     py::dict apply_periodic(const py::object& density)
     {
-        const auto& hs = contraction_->apply(periodic_density(density));
+        const auto hs = contraction_->apply(periodic_density(density));
 
         // Route centred BvK residues from all ranks to the owner of i.
         using namespace RI::Array_Operator;
