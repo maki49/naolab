@@ -1,0 +1,72 @@
+"""Full 3-cell finite-displacement check of the GW–BSE quadratic STE on H2."""
+from pathlib import Path
+
+import numpy as np
+
+from dft import run_scf
+from dfpt.ground import GroundState
+from dfpt.run import calculate
+from dfpt.second_order import calculate as two_phonon
+from lr.bse import GWScreening
+from lr.excitons import ExcitonSector
+from ste import displacements_bohr, from_dfpt
+
+
+def check(roots, data, second):
+    model = from_dfpt(roots, reversed(data), second_order=second, skip_imaginary=True)
+    s = model.solve(tol=1e-11)
+    print("Iterations, residual (Ry)", s.iterations, s.residual_ry)
+    print("Total, formation, distortion, emission (Ry)",
+          s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
+    np.testing.assert_allclose(s.energy_ry, 1.41220012, atol=5e-5, rtol=0)
+    cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
+    # Map the two-phonon data to the primitive k grid independently of STE.
+    order = [1, 2, 0]
+    np.testing.assert_allclose(second["q"][order], model.q, atol=1e-10)
+    d2 = second["D2_Ry_per_bohr2"][order][:, order]
+
+    # The solution may preserve translation symmetry. Also probe all finite-q
+    # components with a real trial distortion in the retained phonon space.
+    rng = np.random.default_rng(237)
+    phase = np.exp(-2j*np.pi*model.q @ cells.T)
+    cart = phase @ rng.normal(size=s.b.shape)/3
+    trial = np.einsum("qiv,qi->qv", model.eigenvectors.conj(), cart)
+    trial[model.phonon_ry == 0] = 0
+    for b in (s.b, trial):
+        u = displacements_bohr(model, b, cells).reshape(3, 6)
+        x = phase @ u / 3
+        elastic = 1.5*sum(np.vdot(y, d["phi_used_Ry_per_bohr2"] @ y).real for y, d in zip(x, data))
+        # One valence and one conduction band. Use the full (hole k, electron K)
+        # basis, with no phonon-mode projection in this reference calculation.
+        v = np.zeros((3, 3, 2, 2), complex)
+        k = np.arange(3)
+        pairs = np.zeros((3, 3, 3, 3), complex)
+        for i, r in enumerate(roots):
+            pairs[i][:, k, r.partner] = r.channels[0][-1][:, :, 0, 0]
+            d1 = data[i]["D_Ry_per_bohr"].reshape(6, 3, 2, 2)
+            v[r.partner, k] += np.einsum("a,akmn->kmn", x[i], d1)
+            for j in range(3):
+                v[(k+i+j) % 3, k] += .5*np.einsum("a,b,abkmn->kmn", x[i], x[j], d2[i, j])
+        op = np.kron(np.eye(3), v[:, :, 1, 1]) - np.kron(v[:, :, 0, 0].T, np.eye(3))
+        X = pairs.reshape(9, 9)
+        H = np.diag(model.energies_ry.ravel()) + X.conj() @ op @ X.T
+        ground, excited = model.energy_surface(b, [1.], nroots=9)
+        np.testing.assert_allclose(ground, elastic, atol=1e-10)
+        np.testing.assert_allclose(excited[0], np.linalg.eigvalsh(H)+elastic, atol=1e-10, rtol=0)
+
+
+def main():
+    case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+    state = run_scf(case, project_vxc=True)
+    gw = GWScreening(state)
+    qp = gw.g0w0()["qp"]
+    roots = [ExcitonSector.from_bse(gw.g, result, 3)
+             for result in gw.solve_many(qp, gw.g.k, tda=True)]
+    ground = GroundState.from_scf(state)
+    data = [calculate(ground, q) for q in ground.k]
+    second = two_phonon(ground, [data[2], data[0], data[1]], step=.003)
+    check(roots, data, second)
+
+
+if __name__ == "__main__":
+    main()

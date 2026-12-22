@@ -5,9 +5,58 @@ from lr.excitons import ExcitonBasis, same_q
 from .solver import STEModel
 
 
-def from_dfpt(roots, responses, *, skip_imaginary=False):
+def _check_ground(d, g, masses):
+    if "nspin" in d and int(d["nspin"]) != g.nspin:
+        raise ValueError("DFPT and LR disagree on nspin")
+    for name, ref in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
+                      ("masses_u", masses), ("lattice_bohr", g.lattice), ("positions_bohr", g.sites)):
+        if np.shape(d[name]) != np.shape(ref) or not np.allclose(d[name], ref, atol=1e-8, rtol=0):
+            raise ValueError(f"DFPT and LR disagree on {name}")
+
+
+def _quadratic(basis, d, masses, e, w2, valid):
+    """Project the fixed-kernel one-body vertex. Both phonons transfer momentum."""
+    g = basis.g
+    _check_ground(d, g, masses)
+    N, nm = w2.shape
+    ns = len(basis.roots[0].energies_ry)
+    q = np.asarray(d["q"])
+    if q.shape != basis.q.shape or q.dtype.kind not in "fiu":
+        raise ValueError("Expected second-order momenta q[N,3]")
+    match = same_q(q[:, None], basis.q)
+    if not (np.all(match.sum(axis=0) == 1) and np.all(match.sum(axis=1) == 1)):
+        raise ValueError("Second-order mesh must match the exciton momenta")
+    order = match.argmax(axis=1)
+    # The two phonon legs must use exactly the first-order gauge, even in a
+    # degenerate subspace. Matching only frequencies would not ensure this.
+    for key, ref, tol in (("eigenvectors", e, 1e-8), ("omega2_au", w2, 1e-14), ("valid_mode", valid, 0)):
+        values = np.asarray(d[key])
+        if values.shape != ref.shape or not np.allclose(values, ref[order], atol=tol, rtol=1e-8):
+            raise ValueError(f"First- and second-order responses disagree on {key}")
+    vertices = np.asarray(d["g2_Ry"])
+    partners = np.asarray(d["k_plus_q_qp"])
+    if (vertices.shape != (N, N, nm, nm, *g.e.shape, g.e.shape[-1])
+            or partners.shape != (N, N, len(g.k))):
+        raise ValueError("Inconsistent two-phonon vertices or momentum partners")
+    G2 = np.zeros((N, N, nm, nm, N, ns, ns), complex)
+    for a, i in enumerate(order):
+        for b, j in enumerate(order):
+            expected = basis.roots[j].partner[basis.roots[i].partner]
+            if not np.array_equal(partners[a, b], expected):
+                raise ValueError("Incorrect second-order k_plus_q_qp")
+            block = vertices[a, b]
+            if np.any(block[~valid[i]]) or np.any(block[:, ~valid[j]]):
+                raise ValueError("An excluded mode has nonzero g2_Ry")
+            for _, source, projected in basis.scattering(basis.q[i]+basis.q[j], block):
+                G2[i, j, :, :, source] = projected
+    return G2
+
+
+def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
+    Optionally pass a dfpt.second_order.calculate result as second_order.
+    Its ordered pairs may use another momentum order with the same mode gauges.
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
     """
@@ -19,6 +68,7 @@ def from_dfpt(roots, responses, *, skip_imaginary=False):
     N, ns = E.shape
     nm = 3*len(g.sites)
     w = np.zeros((N, nm))
+    omega2 = np.empty_like(w)
     e = np.empty((N, nm, nm), complex)
     G = np.zeros((N, nm, N, ns, ns), complex)
     masses = None
@@ -33,28 +83,25 @@ def from_dfpt(roots, responses, *, skip_imaginary=False):
         if masses is None:
             masses = np.asarray(d["masses_u"])
         seen[i] = True
-        if "nspin" in d and int(d["nspin"]) != g.nspin:
-            raise ValueError("DFPT and LR disagree on nspin")
-        for name, ref in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
-                          ("masses_u", masses), ("lattice_bohr", g.lattice), ("positions_bohr", g.sites)):
-            if np.shape(d[name]) != np.shape(ref) or not np.allclose(d[name], ref, atol=1e-8, rtol=0):
-                raise ValueError(f"DFPT and LR disagree on {name}")
+        _check_ground(d, g, masses)
         if not np.array_equal(d["k_plus_q"], basis.roots[i].partner):
             raise ValueError("Incorrect DFPT k_plus_q")
         w2 = np.asarray(d["omega2_au"])
         valid = np.asarray(d["valid_mode"], bool)
         vertices = np.asarray(d["g_Ry"])
-        if (w2.shape != (nm,) or valid.shape != (nm,) or not np.isfinite(w2).all()
+        if (w2.shape != (nm,) or valid.shape != (nm,) or np.iscomplexobj(w2) or not np.isfinite(w2).all()
                 or np.any(w2[valid] <= 0) or np.shape(d["eigenvectors"]) != (nm, nm)
                 or vertices.shape != (nm, *g.e.shape, g.e.shape[-1])):
             raise ValueError("Inconsistent DFPT modes or electron-phonon vertices")
         if not skip_imaginary and np.any(w2 < 0):
             raise ValueError(f"Imaginary phonon at q={basis.q[i]}")
         e[i] = d["eigenvectors"]
+        omega2[i] = w2
         w[i, valid] = 2*np.sqrt(w2[valid])  # Ha to Ry. g_Ry is already normalized.
         if valid.any():
             for _, source, block in basis.scattering(basis.q[i], vertices[valid]):
                 G[i, valid, source] = block
     if not seen.all():
         raise ValueError("Missing DFPT momentum")
-    return STEModel(basis.q, E, w, G, eigenvectors=e, masses_u=masses)
+    G2 = None if second_order is None else _quadratic(basis, second_order, masses, e, omega2, w > 0)
+    return STEModel(basis.q, E, w, G, quadratic_ry=G2, eigenvectors=e, masses_u=masses)

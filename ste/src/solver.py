@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from operator import index
 
 import numpy as np
-from scipy.linalg import eigh
+from scipy.linalg import cho_factor, cho_solve, eigh
 
 from bloch import k_partners
 
@@ -48,12 +48,14 @@ class STEResult:
 class STEModel:
     """E[Q,n], w[q,nu] and G[q,nu,Q,m,n], with m at Q+q and n at Q.
 
-    Both momentum axes use the same fractional coordinates. Without eigenvectors
+    Optional quadratic_ry[q,p,nu,mu,Q,m,n] transfers q+p and includes the
+    Taylor factor 1/2. All momenta use the same mesh. Without eigenvectors
     the phonon gauge must already pair each -q mode with its conjugate at q.
     Zero energies are placeholders for excluded modes and require zero coupling.
     """
 
-    def __init__(self, q, energies_ry, phonon_ry, coupling_ry, *, eigenvectors=None, masses_u=None):
+    def __init__(self, q, energies_ry, phonon_ry, coupling_ry, *, quadratic_ry=None,
+                 eigenvectors=None, masses_u=None):
         self.q = _real(q, "momenta")
         self.energies_ry = E = _real(energies_ry, "exciton energies")
         self.phonon_ry = w = _real(phonon_ry, "phonon energies")
@@ -79,23 +81,49 @@ class STEModel:
             self.masses_u, self.eigenvectors = masses, e
         gamma = np.argmin(np.linalg.norm(self.q-np.rint(self.q), axis=1))
         self.minus = np.argmax(self.plus == gamma, axis=1)
+        self.quadratic_ry = None if quadratic_ry is None else np.asarray(quadratic_ry, complex)
         self._check_pairs()
+        if self.quadratic_ry is not None:
+            self._check_quadratic()
 
     def _check_pairs(self):
         """Allow independent phases and unitary rotations within degenerate modes."""
         w, G, e = self.phonon_ry, self.coupling_ry, self.eigenvectors
+        identity = np.eye(w.shape[1])
+        # e(-q) = e(q)* U(q). For a real displacement B(q)* = U(q) B(-q).
+        self._rotation = (np.broadcast_to(identity, (len(w), *identity.shape)) if e is None
+                          else e.transpose(0, 2, 1) @ e[self.minus])
         for i, j in enumerate(self.minus):
             if j < i:
                 continue
-            # e(-q) = e(q)* U. The same U rotates the phonon index of G.
-            U = np.eye(w.shape[1]) if e is None else e[i].T @ e[j]
-            if (not np.allclose(U.conj().T @ U, np.eye(len(U)), atol=1e-7, rtol=0)
+            U = self._rotation[i]
+            if (not np.allclose(U.conj().T @ U, identity, atol=1e-7, rtol=0)
                     or not np.allclose(w[i, :, None]*U, U*w[j], atol=1e-8, rtol=1e-6)):
                 raise ValueError(f"Incompatible phonon modes at q and -q for {self.q[i]}")
             reverse = G[j][:, self.plus[i]].swapaxes(-2, -1)
             expected = np.tensordot(U.T, G[i].conj(), axes=1)
             if not np.allclose(reverse, expected, atol=1e-8, rtol=1e-6):
                 raise ValueError(f"Exciton-phonon coupling violates reciprocity at {self.q[i]}")
+
+    def _check_quadratic(self):
+        w, G2 = self.phonon_ry, self.quadratic_ry
+        N, nm = w.shape
+        ns = self.energies_ry.shape[1]
+        if G2.shape != (N, N, nm, nm, N, ns, ns) or not np.isfinite(G2).all():
+            raise ValueError("Expected finite quadratic_ry[q,p,nu,mu,Q,m,n]")
+        for i in range(N):
+            for j in range(i, N):
+                block = G2[i, j]
+                if np.any(block[w[i] == 0]) or np.any(block[:, w[j] == 0]):
+                    raise ValueError("A zero-frequency mode has nonzero quadratic coupling")
+                if not np.allclose(block, G2[j, i].swapaxes(0, 1), atol=1e-9, rtol=1e-7):
+                    raise ValueError("Quadratic coupling violates phonon exchange symmetry")
+                final = self.plus[self.plus[i, j]]
+                reverse = G2[self.minus[i], self.minus[j]][:, :, final].swapaxes(-2, -1)
+                expected = np.einsum("va,ub,vuimn->abimn", self._rotation[i], self._rotation[j],
+                                     block.conj(), optimize=True)
+                if not np.allclose(reverse, expected, atol=1e-8, rtol=1e-6):
+                    raise ValueError(f"Quadratic coupling violates reciprocity at {self.q[i]}, {self.q[j]}")
 
     def check_distortion(self, b):
         """Validate a static real distortion, including mode phases at opposite q."""
@@ -107,21 +135,54 @@ class STEModel:
             raise ValueError("Complex distortion, check the q and -q mode gauges")
         return b
 
-    def _lattice(self, a):
+    def _lattice(self, a, b):
+        """Minimize at fixed a. Check the force at the preceding distortion b."""
         # a = A/sqrt(N) absorbs the factor 1/N in Dai et al. Eq. (8).
-        source = np.einsum("qim,qvimn,in->qv", a[self.plus].conj(), self.coupling_ry, a,
-                           optimize=True)
+        force = np.einsum("qim,qvimn,in->qv", a[self.plus].conj(), self.coupling_ry, a,
+                          optimize=True).conj()
         w = self.phonon_ry
-        return np.divide(source.conj(), w, out=np.zeros_like(source), where=w > 0)
+        active = w > 0
+        target = np.zeros_like(force)
+        if self.quadratic_ry is None or not active.any():
+            np.divide(force, w, out=target, where=active)
+            return target, np.max(abs(w*b-force))
 
-    def _potential(self, b):
+        # H = <G2> is symmetric. If B* = P B, the Hessian acting on B is
+        # diag(w) + 4/N P^dagger H. P pairs opposite q and rotates modes.
+        H = np.einsum("qpim,qpvuimn,in->qvpu", a[self.plus[self.plus]].conj(),
+                      self.quadratic_ry, a, optimize=True)
+        K = np.einsum("qvx,qxpu->qvpu", self._rotation.conj(), H[self.minus], optimize=True)
+        K = K[active][:, active]
+        K = np.diag(w[active]) + (2/len(w))*(K + K.conj().T)
+        rhs = force[active]
+        try:
+            target[active] = cho_solve(cho_factor(K), rhs)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Excited-state lattice Hessian is not positive definite "
+                             f"on the retained modes (minimum eigenvalue {np.linalg.eigvalsh(K)[0]:.4g} Ry)") from exc
+        residual = max(np.max(abs(K @ x[active]-rhs)) for x in (b, target))
+        return target, residual
+
+    def _operator(self, blocks):
+        """Assemble blocks[transfer,Q,m,n] and remove roundoff asymmetry."""
         N = len(self.q)
-        blocks = np.einsum("qv,qvimn->qimn", b, self.coupling_ry)
         v = np.empty_like(blocks)
         v[self.plus, np.arange(N)] = blocks
         size = self.energies_ry.size
         v = v.transpose(0, 2, 1, 3).reshape(size, size)
-        return -(v + v.conj().T)/N
+        return (v + v.conj().T)/2
+
+    def _potentials(self, b):
+        """Linear and quadratic terms at B, with displacement coefficient -2B/N."""
+        x = -2/len(self.q) * b
+        blocks = np.einsum("qv,qvimn->qimn", x, self.coupling_ry)
+        linear = self._operator(blocks)
+        if self.quadratic_ry is None:
+            return linear, 0.
+        pairs = np.einsum("qv,pu,qpvuimn->qpimn", x, x, self.quadratic_ry, optimize=True)
+        blocks.fill(0)
+        np.add.at(blocks, self.plus, pairs)
+        return linear, self._operator(blocks)
 
     def solve(self, initial=None, *, mixing=1., tol=1e-10, maxiter=500):
         """Alternate the static lattice and lowest electronic state, mixing B.
@@ -139,22 +200,23 @@ class STEModel:
         norm = np.linalg.norm(a)
         if a.shape != E.shape or not 0 < norm < np.inf:
             raise ValueError("Supply a finite nonzero initial[Q,n]")
-        b = self._lattice(a/norm)
+        b, _ = self._lattice(a/norm, np.zeros_like(self.phonon_ry))
         bare = np.diag(E.ravel())
         for step in range(1, maxiter+1):
-            _, vectors = eigh(bare + self._potential(b), subset_by_index=(0, 0))
+            _, vectors = eigh(bare + sum(self._potentials(b)), subset_by_index=(0, 0))
             a = vectors[:, 0].reshape(E.shape)
-            target = self._lattice(a)
+            target, residual = self._lattice(a, b)
             delta = target - b
-            residual = np.max(abs(delta)*self.phonon_ry)
             if residual <= tol:
                 mode = self.phonon_ry * abs(target)**2 / len(E)
-                energy = float(np.sum(E*abs(a)**2) - mode.sum())
-                vertical = energy - mode.sum()
                 # Check the returned pair, not just the preceding linear eigensolve.
-                error = (bare + self._potential(target)) @ a.ravel() - vertical*a.ravel()
+                ha = (bare + sum(self._potentials(target))) @ a.ravel()
+                vertical = np.vdot(a.ravel(), ha).real
+                energy = float(vertical + mode.sum())
+                error = ha - vertical*a.ravel()
                 residual = max(residual, np.linalg.norm(error))
                 if residual <= tol:
+                    self.check_distortion(target)
                     return STEResult(a, target, energy, float(E.min()), mode, float(residual), step)
             b += mixing*delta
         raise RuntimeError(f"STE did not converge in {maxiter} iterations (residual {residual:.3g} Ry)")
@@ -167,7 +229,7 @@ class STEModel:
             raise ValueError("Supply a vector of scales and a valid number of roots")
         ground = scales**2 * (self.phonon_ry * abs(b)**2).sum()/len(self.q)
         bare = np.diag(self.energies_ry.ravel())
-        v = self._potential(b)
-        gaps = np.array([eigh(bare + x*v, eigvals_only=True, subset_by_index=(0, nroots-1))
+        v1, v2 = self._potentials(b)
+        gaps = np.array([eigh(bare + x*v1 + x**2*v2, eigvals_only=True, subset_by_index=(0, nroots-1))
                          for x in scales])
         return ground, ground[:, None] + gaps

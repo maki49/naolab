@@ -45,6 +45,42 @@ class ProjectionTest(unittest.TestCase):
                     ref[nu, m, n] += np.vdot(Y[m, k], e-h)
             np.testing.assert_allclose(values, ref, atol=1e-13)
 
+    def test_quadratic_scattering(self):
+        g = self.roots[0].sector.g
+        g.lattice, g.sites = np.eye(3), np.zeros((1, 3))
+        common = dict(nspin=2, k=g.k, k_weights=g.weights, positions_bohr=g.sites,
+                      lattice_bohr=g.lattice, masses_u=[1.], band_energy_Ry=g.e)
+        data = [dict(common, q=r.sector.q, k_plus_q=r.sector.partner,
+                     g_Ry=np.zeros_like(self.p[:3]), eigenvectors=np.eye(3),
+                     valid_mode=np.ones(3, bool), omega2_au=np.ones(3)) for r in self.roots]
+        # Both phonons carry +1/3, so the single-particle transfer is +2/3.
+        v = np.zeros((3, 3, 3, 3, *self.p.shape[1:]), complex)
+        v[1, 1, 0, 2] = v[1, 1, 2, 0] = self.p[0]
+        v[2, 2] = np.roll(v[1, 1].conj().swapaxes(-1, -2), 2, axis=-3)
+        order = np.array([2, 0, 1])
+        partners = (order[:, None, None]+order[None, :, None]+np.arange(3)) % 3
+        second = dict(common, q=g.k[order], k_plus_q_qp=partners, g2_Ry=v[order][:, order],
+                      eigenvectors=np.tile(np.eye(3), (3, 1, 1)), valid_mode=np.ones((3, 3), bool),
+                      omega2_au=np.ones((3, 3)))
+        model = from_dfpt(self.roots, reversed(data), second_order=second)
+        for i in range(3):
+            ref = np.zeros((2, 2), complex)
+            for spin, no in enumerate((1, 2)):
+                X, Y = (self.roots[t].spin_amplitudes[spin] for t in (i, (i+2) % 3))
+                p = self.p[0, spin]
+                for m, n, k in np.ndindex(2, 2, 3):
+                    e = X[n, k] @ p[(k+i) % 3, no:, no:].T
+                    h = p[k, :no, :no].T @ X[n, (k+2) % 3]
+                    ref[m, n] += np.vdot(Y[m, k], e-h)
+            np.testing.assert_allclose(model.quadratic_ry[1, 1, 0, 2, i], ref, atol=1e-13)
+
+        for key, bad in (("eigenvectors", -second["eigenvectors"]), ("omega2_au", second["omega2_au"]*2),
+                         ("k_plus_q_qp", (partners+1) % 3), ("nspin", 4)):
+            with self.assertRaisesRegex(ValueError, key):
+                from_dfpt(self.roots, data, second_order=dict(second, **{key: bad}))
+        with self.assertRaisesRegex(ValueError, "mesh"):
+            from_dfpt(self.roots, data, second_order=dict(second, q=g.k[[0, 0, 1]]))
+
     def test_trace(self):
         cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
         electron, hole = carrier_densities(self.roots, self.a, cells)
@@ -107,7 +143,15 @@ class ProjectionTest(unittest.TestCase):
                           band_energy_Ry=g.e, g_Ry=p if i == 0 else np.zeros_like(p),
                           eigenvectors=np.eye(3), valid_mode=np.ones(3, bool), omega2_au=np.ones(3))
                      for i, r in enumerate(roots)]
-        model = from_dfpt(roots, responses)
+        # Reuse the same operators on the diagonal of the two-phonon block.
+        # Each spinor pair contributes once, with the same normalization.
+        g2 = np.zeros((3, 3, 3, 3, *p.shape[1:]), complex)
+        g2[0, 0, np.arange(3), np.arange(3)] = p
+        partners = np.array([[r.partner[t.partner] for t in roots] for r in roots])
+        second = dict(responses[0], q=g.k, k_plus_q_qp=partners, g2_Ry=g2,
+                      eigenvectors=np.tile(np.eye(3), (3, 1, 1)), valid_mode=np.ones((3, 3), bool),
+                      omega2_au=np.ones((3, 3)))
+        model = from_dfpt(roots, responses, second_order=second)
         basis = ExcitonBasis(roots)
         for nu, op in enumerate(p):
             projected = basis.one_body(g.k[0], op, ncells=3)
@@ -123,5 +167,6 @@ class ProjectionTest(unittest.TestCase):
                     pairs = x[:, k].reshape(2, 4)
                     ref += pairs.conj() @ change @ pairs.T
                 np.testing.assert_allclose(model.coupling_ry[0, nu, i], ref, atol=1e-13)
+                np.testing.assert_allclose(model.quadratic_ry[0, 0, nu, nu, i], ref, atol=1e-13)
         with self.assertRaisesRegex(ValueError, "nspin"):
             from_dfpt(roots, [dict(responses[0], nspin=1)])

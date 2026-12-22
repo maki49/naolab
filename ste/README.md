@@ -54,6 +54,33 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 
 对保持时间反演的非磁绝缘体，可将上例的输入换成 [Si SOC 全带算例](../dfpt/examples/si-soc)，让 GW–BSE 和 [DFPT](../dfpt/README.md#非磁-soc) 共用同一次 SCF 的旋量波函数。每个 $q$ 的 [`calculate`](../dfpt/src/run.py) 结果保留 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。每个矩阵元已经包含两个旋量分量，无需额外的自旋轴或简并因子。该算例的粗网格会产生负的 BSE 激发能，仅用于检验投影与自洽接口。
 
+## 二阶激子–声子耦合
+
+沿用上面的 GW–BSE 输入和 `roots`。用相同基态和声子模计算[双声子电子顶角](../dfpt/README.md#二阶电子声子矩阵元)，传给 `from_dfpt`。在两个阶次都固定平衡态的电子–空穴相互作用核，单粒子势保留基态电子自洽屏蔽。省略 `second_order` 即为一阶模型。
+
+```python
+from dfpt.second_order import calculate as two_phonon
+
+responses = [calculate(ground, q) for q in g.k]
+second = two_phonon(ground, responses, step=.003)  # Bohr, H₂ 验收步长
+model = from_dfpt(roots, responses, second_order=second, skip_imaginary=True)
+s = model.solve(tol=1e-11)
+print(s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
+```
+
+也可在 `with np.load("second.npz") as second:` 内直接传入已有结果。两次响应中的 $q$ 点可以各自排序，须保留同一组声子本征矢和电子波函数。程序检查声子规范、频率、模式筛选及电子动量伙伴。`skip_imaginary=True` 仅用于这个测试晶胞，例子中的虚频不参与任一阶的投影。
+
+令 $\lambda=(q,\nu)$，$\eta=(p,\mu)$。`g2_Ry` 将电子从 $k$ 散射至 $[k+q+p]$。以 $X_Q$ 表示 TDA 振幅矩阵，每列为一个裸激子，在包含所有电子动量的电子–空穴基上有
+
+$$
+G^{(2)}_{\lambda\eta}([Q+q+p],Q)
+=X_{[Q+q+p]}^\dagger
+\left[g^{(2)}_{c,\lambda\eta}\otimes 1_v
+-1_c\otimes(g^{(2)}_{v,\lambda\eta})^{T}\right] X_Q .
+$$
+
+[投影](src/projection.py)把两个声子模轴一起交给 `ExcitonBasis.scattering`。空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。只需投影固定轨道上的二阶势导数。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
+
 ## 直接输入模型
 
 [STEModel](src/solver.py) 也接受已投影的数据。令 $N$ 为 $Q$ 点数，等于相容 Born–von Kármán 超胞的原胞数。下面使用平坦激子带、无色散的单支光学声子和常数耦合。局域解的畸变能为 $g^2/w$。设带底为亮态，Stokes 位移为 $2g^2/w$。
@@ -77,34 +104,50 @@ print(s.formation_ry, s.distortion_ry, s.stokes_shift_ry(1.5))  # -0.18, 0.18, 0
 | `energies_ry[Q,n]` | 未畸变晶格的裸激子能量 |
 | `phonon_ry[q,nu]` | $w_{q\nu}=\hbar\omega_{q\nu}$，零值对应的耦合必须为零 |
 | `coupling_ry[q,nu,Q,m,n]` | 连接初态 $(Q,n)$ 与末态 $([Q+q],m)$ 的矩阵元，省去其余零块 |
+| `quadratic_ry[q,p,nu,mu,Q,m,n]` | 可选的 $G^{(2)}$，末态为 $([Q+q+p],m)$，传入所有有序声子对 |
 | `eigenvectors[q,3*atom+axis,nu]`、`masses_u[atom]` | 可选的质量加权正交声子本征矢与原子质量，重建位移时需要两者 |
 
-程序校验 $q$ 与 $-q$ 的耦合互为伴随。提供本征矢时，通过两组模的重叠矩阵处理独立相位和简并子空间的酉旋转。省略时要求负动量模已经逐支配对，满足 $e_{-q,\nu}=e_{q,\nu}^*$。
+程序校验 $q$ 与 $-q$ 的耦合互为伴随。二阶项还检查同时反转两个动量的伴随关系及交换两个声子标签的对称性。提供本征矢时，通过两组模的重叠矩阵处理独立相位和简并子空间的酉旋转。省略时要求负动量模已经逐支配对，满足 $e_{-q,\nu}=e_{q,\nu}^*$。
 
 ## 自洽与性质
 
-用单位归一化 $a_{Qn}=A_{nQ}/\sqrt{N}$，令 $G_{q\nu}$ 为包含所有 $Q$ 的算符。依次更新
+对实笛卡尔位移 $u$，用未吸收 $1/2$ 的激子 Hessian $D^{(2)}_{IJ}$ 写出两条方程
 
 $$
-B_{q\nu}=\frac{(a^\dagger G_{q\nu}a)^*}{w_{q\nu}},
-\qquad
-\left[E-\frac{2}{N}\sum_{q\nu}B_{q\nu}G_{q\nu}\right]a=\varepsilon a .
+\begin{aligned}
+\left(H_0+\sum_I D_Iu_I+\frac12\sum_{IJ}D^{(2)}_{IJ}u_Iu_J\right)a &= \varepsilon a,\\
+\sum_J\left(C_{IJ}+a^\dagger D^{(2)}_{IJ}a\right)u_J &= -a^\dagger D_I a .
+\end{aligned}
 $$
 
-`solve(initial=None, mixing=1., tol=1e-10, maxiter=500)` 默认在每个 $Q$ 选最低根等幅叠加。可传入复数 `initial[Q,n]`，程序归一化后开始迭代。`mixing` 为更新 $B$ 时新解的比例。要求 $\max |w\Delta B|$ 和用更新后 $B$ 计算的电子本征对残差均不超过 `tol`，超出迭代上限抛出异常。可用多个初猜比较总能及局域化程度，单动量初猜可能保持平移对称性。相位约定改变时也应相应变换初猜。
+二阶导数关于 $I,J$ 对称，对位移求导后 $1/2$ 消去。程序沿用单位归一化 $a_{Qn}=A_{nQ}/\sqrt{N}$ 和 Dai 的 $B_\lambda$。取 $S_\lambda=a^\dagger G_\lambda a$，$L_{\lambda\eta}=a^\dagger G^{(2)}_{\lambda\eta}a$，在保留的模空间中交替求解
+
+$$
+\begin{aligned}
+w_\lambda B_\lambda+\frac{4}{N}\left(\sum_\eta L_{\lambda\eta}B_\eta\right)^*
+  &= S_\lambda^*,\\
+\left[E-\frac{2}{N}\sum_\lambda B_\lambda G_\lambda
++\frac{4}{N^2}\sum_{\lambda\eta}B_\lambda B_\eta G^{(2)}_{\lambda\eta}\right]a
+  &= \varepsilon a .
+\end{aligned}
+$$
+
+实畸变要求 $B^*=PB$，其中 $P_{q,-q}=e(q)^T e(-q)$。于是声子方程可用 Hermitian 矩阵 $K=\operatorname{diag}(w)+4P^\dagger L/N$ 联立求解。固定 $a$ 时若保留模上的 $K$ 非正定，求解器报告最小本征值并停止。此时二次模型无法给出唯一稳定的晶格极小值。纯一阶模型仍逐模计算 $B_\lambda=S_\lambda^*/w_\lambda$。
+
+`solve(initial=None, mixing=1., tol=1e-10, maxiter=500)` 默认在每个 $Q$ 选最低根等幅叠加。可传入复数 `initial[Q,n]`，程序归一化后开始迭代。`mixing` 为更新 $B$ 时新解的比例。要求声子方程最大绝对残差和用更新后 $B$ 计算的电子本征对残差均不超过 `tol`，超出迭代上限抛出异常。可用多个初猜比较总能及局域化程度，单动量初猜可能保持平移对称性。相位约定改变时也应相应变换初猜。
 
 | 返回值 | 定义 |
 |---|---|
 | `s.a`、`s.b` | $a_{Qn}$、$B_{q\nu}$，保留输入规范。`abs(s.a)**2` 和 `abs(s.b)**2` 给出各模式的权重 |
 | `s.mode_energy_ry`、`s.distortion_ry` | $w_{q\nu}|B_{q\nu}|^2/N$ 和其总和 $E_{\rm dist}$ |
-| `s.energy_ry` | $E_{\rm STE}=a^\dagger Ea-E_{\rm dist}$，以平衡基态能量为零 |
+| `s.energy_ry` | $E_{\rm STE}=\varepsilon+E_{\rm dist}$，以平衡基态能量为零。仅含一阶耦合时可化简为 $a^\dagger Ea-E_{\rm dist}$ |
 | `s.free_ry`、`s.formation_ry` | 最低裸激子能量 $E_{\min}$ 及有符号的 $E_{\rm STE}-E_{\min}$，负值表示降能 |
 | `s.emission_ry` | $\varepsilon=E_{\rm STE}-E_{\rm dist}$，畸变构型的垂直跃迁能 |
 | `s.stokes_shift_ry(absorption_ry)` | $E_{\rm abs}-\varepsilon$。显式给定亮态吸收能以计入亮暗态能差。这里未计算发光概率或线形 |
 
-`energy_surface` 在每个缩放因子下固定畸变、重新对角化，返回基态弹性能和包含弹性能的最低若干条绝热势能面，按能量排序。[实空间性质](src/properties.py)中 `u[cell,atom,axis]` 使用 $-2 B_{q\nu}e_{q\nu}\exp(2\pi i q\cdot R)/N$ 乘以零点位移并求和。电子和空穴密度先把 $a_{Qn}X^{nQ}_{kvc}$ 相干叠加，再迹掉另一粒子和自旋。返回形状为 `(cell, local_grid_point)`，单位为 Bohr⁻³。完整周期的两种积分各为 1，允许格点积分误差。
+`energy_surface` 在缩放因子 $x$ 下重新对角化 $E+xV^{(1)}+x^2V^{(2)}$，返回基态弹性能和包含弹性能的最低若干条绝热势能面，按能量排序。[实空间性质](src/properties.py)中 `u[cell,atom,axis]` 使用 $-2 B_{q\nu}e_{q\nu}\exp(2\pi i q\cdot R)/N$ 乘以零点位移并求和。电子和空穴密度先把 $a_{Qn}X^{nQ}_{kvc}$ 相干叠加，再迹掉另一粒子和自旋。返回形状为 `(cell, local_grid_point)`，单位为 Bohr⁻³。完整周期的两种积分各为 1，允许格点积分误差。
 
-采用谐性、线性耦合和固定屏蔽的一体算符近似。投影未包含完整激发态核随位移的变化。矩阵以复数稠密数组存储，若每个 $Q$ 保留 $S$ 根、每个 $q$ 有 $M$ 个模，耦合存储量为 $N^2 M S^2$ 个复数，每步对角化 $NS$ 维矩阵，适合中小规模。有限网格上的能量降低还需结合密度、位移随网格的收敛来判断是否自陷。
+基态弹性能保持谐性，未包含激发态相互作用核的位移导数。若每个 $Q$ 保留 $S$ 根、每个 $q$ 有 $M$ 个模，一阶和二阶稠密耦合分别占 $N^2MS^2$ 和 $N^3M^2S^2$ 个复数。每步对角化 $NS$ 维激子矩阵，启用二阶时还需求解至多 $NM$ 维的晶格方程。有限网格上的能量降低还需结合密度、位移随网格的收敛来判断是否自陷。
 
 ## 测试
 
@@ -114,3 +157,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ```
 
 [解析模型](test/test_solver.py)检查归一化、平移、简并模和复耦合。[投影测试](test/test_projection.py)将双自旋密度与显式双粒子波函数比较。[H₂ 测试](test/test_h2.py)从 SCF 开始，将重建的位移代入力常数核对畸变能。含 GW 的测试需要可选的 `pylri.mbpt`。
+
+[二阶测试](test/test_quadratic.py)覆盖解析局域解、两条方程的独立残差、复简并模和不稳定曲率。运行 `.venv/bin/python -m ste.test.verify_quadratic_h2` 可从头执行 [GW–BSE 全流程验收](test/verify_quadratic_h2.py)，含 217 次超胞 SCF。此脚本还用笛卡尔导数在完整电子–空穴基中独立计算随机实畸变和自洽畸变下的九个能级。
+
+此测试在 0.003 Bohr 步长下得到 $E_{\rm STE}=1.41220012$ Ry，$E_{\rm dist}=0.04605777$ Ry，$\varepsilon=1.36614236$ Ry。相对 0.006 Bohr 步长的结果，总能变化约 $7.4\times10^{-7}$ Ry。换成前述 LDA-TDA 根时，默认初猜的迭代中出现负曲率，二阶求解停止。该小晶胞有虚频，数值只供回归测试。
