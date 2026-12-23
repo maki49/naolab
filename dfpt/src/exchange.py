@@ -6,13 +6,9 @@ from ao.ri import bvk_mesh, density_blocks, fit_periodic
 from .phonons import Supercell
 
 
-def _periodic(blocks, period, threshold):
-    """Like LibRI, screen after summing all images in a residue class."""
-    result = {}
-    for (i, j, r), value in blocks.items():
-        key = i, j, tuple(r % period)
-        result[key] = result[key]+value if key in result else value
-    return {key: value for key, value in result.items() if np.max(abs(value)) > threshold}
+def _screen(blocks, threshold):
+    """Screen folded tensors before forming the directional derivatives."""
+    return {key: value for key, value in blocks.items() if np.max(abs(value)) > threshold}
 
 
 class Fock:
@@ -26,12 +22,12 @@ class Fock:
                                        None, derivatives=derivatives, rows=self.rows)
         inp = g.exchange_input
         ct, vt = float(inp["exx_c_threshold"]), float(inp["exx_v_threshold"])
-        self.c = _periodic(cs, self.period, ct)
-        self.v = _periodic(vs, self.period, vt)
+        self.c = _screen(cs, ct)
+        self.v = _screen(vs, vt)
         self.ri = self._operator(self.c, self.v)
         if derivatives:
-            self.dc = [_periodic(d, self.period, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
-            self.dv = [_periodic(d, self.period, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
+            self.dc = [_screen(d, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
+            self.dv = [_screen(d, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
 
     def _operator(self, c, v):
         from pylri import PeriodicRIExchange

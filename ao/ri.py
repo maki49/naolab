@@ -49,28 +49,39 @@ def atom_rows(natoms, comm):
     return range(first, first+n+(comm.rank < extra))
 
 
-def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False, rows=None):
-    """Fit primitive first-atom rows, using the BvK volume for Spencer truncation."""
+def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False,
+                 rows=None, period=None):
+    """Fit and fold one first-atom row at a time, before any screening.
+
+    repeat sets the Spencer volume. The contraction period defaults to repeat
+    and doubles on half-shifted axes. Derivatives are for relative atomic
+    displacements, not strain (which needs the original image vectors).
+    """
     from pyabacus.ModuleRI import RIIntegrator
 
-    # GW passes explicit first-atom rows and no communicator. Honor that
-    # partition at Gamma too, or each rank contributes the complete V and C.
-    all_rows = rows is None or (comm is None and rows == range(len(sites)))
-    if options["singularity_correction"] != "spencer" or (np.prod(repeat) == 1 and all_rows):
-        ri = RIIntegrator(lattice, species, files, **options)
-        partition = (comm.rank, comm.size) if comm is not None else (0, 1)
-        return ri.compute(sites, derivatives=derivatives, partition=partition)
-
-    cells = np.indices(repeat).reshape(3, -1).T
+    if rows is None:
+        rows = range(len(sites)) if comm is None else atom_rows(len(sites), comm)
+    period = np.asarray(repeat if period is None else period)
+    fit = np.asarray(repeat) if options["singularity_correction"] == "spencer" else np.ones(3, int)
+    cells = np.indices(fit).reshape(3, -1).T
     images = ((cells @ lattice)[:, None, :] + sites).reshape(-1, 3)
-    ri = RIIntegrator(repeat[:, None]*lattice, list(species)*len(cells), files, **options)
+    ri = RIIntegrator(fit[:, None]*lattice, list(species)*len(cells), files, **options)
     cs, vs, dc, dv = {}, {}, tuple({} for _ in range(3)), tuple({} for _ in range(3))
-    for i in atom_rows(len(sites), comm) if rows is None else rows:
+    same_period = np.array_equal(fit, period)
+
+    def add_row(i):
+        # Release all unmerged images before computing the next row. Native
+        # tensors are read-only and can be shared if a residue has one source.
         c, v, d1, d2 = ri.compute(images, derivatives=derivatives, partition=(i, len(images)))
         for out, part in zip((cs, vs, *dc, *dv), (c, v, *d1, *d2)):
             for (a, b, r), value in part.items():
                 cell, j = divmod(b, len(sites))
-                out[a, j, tuple(cells[cell]+repeat*r)] = value
+                residue = cells[cell] if same_period else (cells[cell]+fit*r) % period
+                key = a, j, tuple(residue)
+                out[key] = out[key]+value if key in out else value
+
+    for i in rows:
+        add_row(i)
     return cs, vs, dc, dv
 
 

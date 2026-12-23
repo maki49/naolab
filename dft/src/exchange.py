@@ -31,7 +31,7 @@ class Fock:
             self.stars = ExchangeStars(self.sym, self.period, orbitals.comm, g.nspin)
             options["sectors"] = self.stars.sectors
         cs, vs, dc, dv = fit_periodic(g.lattice, g.sites, g.species, g.orbitals, repeat,
-                                       g.ri, orbitals.comm, derivatives=g.cal_force)
+                                       g.ri, orbitals.comm, derivatives=g.cal_force, period=self.period)
         self.ri = PeriodicRIExchange(g.lattice, g.sites, np.diff(self.offsets), cs, vs, self.period,
                                      comm=orbitals.comm, partitioned=True, backend=backend,
                                      device=device if cuda_compiled else "cpu", **options, **g.thresholds)
