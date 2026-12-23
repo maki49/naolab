@@ -234,27 +234,60 @@ class FiniteDisplacements:
                  - self.potential_change(u-v) - self.potential_change(v-u))
         return mixed/(4*h**2), None
 
+    def check_response(self, i, d):
+        """Require the same equilibrium state and k partners for the two phonon legs."""
+        g = self.g
+        if (str(d.get("functional", g.functional)) != g.functional
+                or float(d.get("exx_alpha", 0.)) != g.alpha):
+            raise ValueError("Inconsistent SCF functional or exchange fraction for second-order response")
+        if int(d["nspin"]) != g.nspin or not np.array_equal(d["k_plus_q"], self.partner[i]):
+            raise ValueError("Incompatible spin channels or k+q partners")
+        for key, value in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
+                           ("lattice_bohr", g.lattice), ("positions_bohr", g.sites), ("masses_u", g.masses)):
+            if np.shape(d[key]) != np.shape(value) or not np.allclose(d[key], value, atol=1e-8, rtol=0):
+                raise ValueError(f"Inconsistent {key} for second-order response")
+
     def cartesian(self):
         """Return D2[q,q',i,j,...] and D_fd[q,i,...] in Ry/Bohr² and Ry/Bohr."""
-        g = self.g
-        n, m = len(self.q), 3*len(g.sites)
-        tail = (*g.e.shape, g.e.shape[-1])
-        second = np.zeros((n, n, m, m, *tail), complex)
+        n, m = len(self.q), 3*len(self.g.sites)
+        tail = (*self.g.e.shape, self.g.e.shape[-1])
         first = np.empty((n, m, *tail), complex)
+        return self._accumulate(tail, first=first), first
+
+    def projected_modes(self, project, shape, omega2, eigenvectors, valid):
+        """Project each electronic derivative before the cell and mode transforms.
+
+        project(t, block) maps one operator at total transfer t to the fixed
+        trailing shape. The leading phonon indices follow self.q in both the
+        inputs and the returned array. The Taylor factor 1/2 is included.
+        """
+        z = _zero_point(self.g.masses, omega2, eigenvectors, valid)
+        if len(z) != len(self.q):
+            raise ValueError("Expected one set of phonon modes per momentum")
+        second = self._accumulate(shape, project=project)
+        return _contract(second, z, inplace=True)
+
+    def _accumulate(self, tail, *, first=None, project=None):
+        n, m = len(self.q), 3*len(self.g.sites)
+        second = np.zeros((n, n, m, m, *tail), complex)
         for r, cell in enumerate(self.cells):
             reverse = np.ravel_multi_index((-cell) % self.repeat, self.repeat)
             for i in range(m):
                 # Exchange (R,i,j) with (-R,j,i) and translate to the reference cell.
                 for j in range(i + int(r > reverse), m):
                     d2, d1 = self.derivative(r, i, j)
-                    if d1 is not None:
+                    if first is not None and d1 is not None:
                         first[:, i] = d1
+                    if project is not None:
+                        d2 = np.stack([project(t, block) for t, block in zip(self.q, d2)])
+                        if d2.shape != (n, *tail):
+                            raise ValueError("Inconsistent projected derivative shape")
                     term = self.phase[:, r].reshape(n, 1, *(1,)*len(tail))*d2[self.plus]
                     if i == j and r == reverse:
                         term *= .5
                     second[:, :, i, j] += term
                     second[:, :, j, i] += term.swapaxes(0, 1)
-        return second, first
+        return second
 
 
 def _zero_point(masses, omega2, eigenvectors, valid):
@@ -277,12 +310,18 @@ def project_modes(second, masses, omega2, eigenvectors, valid):
     return _contract(second, z)
 
 
-def _contract(second, z):
+def _contract(second, z, *, inplace=False):
     n, m, _ = z.shape
     if second.shape[:4] != (n, n, m, m):
         raise ValueError("Inconsistent two-phonon Cartesian blocks")
     # Both displacement phases are positive, including for degenerate complex modes.
-    return .5*np.einsum("qia,pjb,qpij...->qpab...", z, z, second, optimize=True)
+    # A pair has no dependency on other pairs. Reuse projected storage in the
+    # direct path and preserve the Cartesian tensor for the full electronic API.
+    out = second if inplace else np.empty(second.shape, dtype=np.result_type(second, z))
+    for i, j in np.ndindex(n, n):
+        out[i, j] = np.einsum("ia,jb,ij...->ab...", z[i], z[j], second[i, j], optimize=True)
+        out[i, j] *= .5
+    return out
 
 
 def calculate(ground, responses, **options):
@@ -291,19 +330,14 @@ def calculate(ground, responses, **options):
     Pass one dfpt.run.calculate dictionary per phonon momentum. The returned
     g2_Ry[q,q',nu,nu',...,k,m,n] transfers q+q' and vanishes on excluded modes.
     """
-    data = list(responses)
+    # Keep phonon modes and provenance, never the first-order electronic tensors.
+    keys = ("q", "k", "k_weights", "band_energy_Ry", "lattice_bohr", "positions_bohr", "masses_u",
+            "functional", "exx_alpha", "nspin", "k_plus_q", "eigenvectors", "omega2_au", "valid_mode")
+    data = [{key: d[key] for key in keys if key in d} for d in responses]
     fd = FiniteDisplacements(ground, [d["q"] for d in data], **options)
     g = ground
     for i, d in enumerate(data):
-        if (str(d.get("functional", g.functional)) != g.functional
-                or float(d.get("exx_alpha", 0.)) != g.alpha):
-            raise ValueError("Inconsistent SCF functional or exchange fraction for second-order response")
-        if int(d["nspin"]) != g.nspin or not np.array_equal(d["k_plus_q"], fd.partner[i]):
-            raise ValueError("Incompatible spin channels or k+q partners")
-        for key, value in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
-                           ("lattice_bohr", g.lattice), ("positions_bohr", g.sites), ("masses_u", g.masses)):
-            if np.shape(d[key]) != np.shape(value) or not np.allclose(d[key], value, atol=1e-8, rtol=0):
-                raise ValueError(f"Inconsistent {key} for second-order response")
+        fd.check_response(i, d)
     e = np.stack([d["eigenvectors"] for d in data])
     w2 = np.stack([d["omega2_au"] for d in data])
     valid = np.stack([d["valid_mode"] for d in data])
@@ -330,11 +364,13 @@ def main():
     args = parser.parse_args()
     with np.load(args.scf, allow_pickle=False) as state:
         ground = GroundState.from_scf(state, args.libxc)
-    responses = []
-    for path in args.responses:
-        with np.load(path, allow_pickle=False) as data:
-            responses.append(dict(data))
-    result = calculate(ground, responses, step=args.step, scf_tol=args.scf_tol, max_cells=args.max_cells)
+
+    def responses():
+        for path in args.responses:
+            with np.load(path, allow_pickle=False) as data:
+                yield data
+
+    result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol, max_cells=args.max_cells)
     save_result(args.output, result)
     print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
 

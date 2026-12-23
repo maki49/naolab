@@ -1,11 +1,14 @@
 """SCF -> finite-Q TDA and DFPT -> STE. Only stable modes of the H2 fixture are used."""
+from io import BytesIO
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from dfpt.ground import GroundState
 from dfpt.run import calculate
+from dfpt.second_order import FiniteDisplacements, calculate as two_phonon
 from dft import run_scf
 from lr.excitons import ExcitonSector
 from lr.finite_q import FiniteQTDA, PeriodicOrbitals
@@ -18,7 +21,7 @@ class HydrogenTest(unittest.TestCase):
         case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
         cls.state = run_scf(case, project_vxc=True)
         cls.g = PeriodicOrbitals.from_scf(cls.state)
-        ground = GroundState.from_scf(cls.state)
+        ground = cls.ground = GroundState.from_scf(cls.state)
         cls.data = [calculate(ground, q) for q in cls.g.k]
         cls.roots = [FiniteQTDA(cls.g, q).solve(3) for q in cls.g.k]
 
@@ -44,6 +47,39 @@ class HydrogenTest(unittest.TestCase):
     def test_lda(self):
         s = self.check_solution(self.roots)
         self.assertAlmostEqual(s.energy_ry, 1.10053554, delta=2e-6)
+
+    def test_project_before_fourier(self):
+        # A real potential with a mixed derivative between adjacent cells.
+        # Keep the two bands distinct so the electron and hole do not cancel.
+        def potential(fd, u):
+            x = u[:, 0, 0]
+            y = np.roll(u[:, 1, 0], -1)
+            local = fd.phase.conj() @ (x**2 + 2*x*y)
+            return local[:, None, None, None]*np.tile(np.diag([-.4, .7]), (len(self.g.k), 1, 1))
+
+        rng = np.random.default_rng(57)
+        data = []
+        for d in self.data:
+            phase = np.exp(1j*rng.normal(size=len(d["omega2_au"])))
+            data.append(dict(d, eigenvectors=d["eigenvectors"]*phase,
+                             g_Ry=d["g_Ry"]*phase[:, None, None, None]))
+        fd = FiniteDisplacements(self.ground, self.g.k[[1, 2, 0]])
+        with patch.object(FiniteDisplacements, "potential_change", potential):
+            with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
+                direct = from_dfpt(self.roots, reversed(data), second_order=fd, skip_imaginary=True)
+            full = two_phonon(self.ground, [data[2], data[0], data[1]])
+        with BytesIO() as buffer:
+            np.savez(buffer, **full)
+            buffer.seek(0)
+            with np.load(buffer) as saved:
+                ref = from_dfpt(self.roots, data, second_order=saved, skip_imaginary=True)
+        self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-5)
+        np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-13, rtol=0)
+        with self.assertRaisesRegex(ValueError, "exchange fraction"):
+            from_dfpt(self.roots, [dict(data[0], exx_alpha=.25)], second_order=fd)
+        with patch.object(self.ground, "c", -self.ground.c), self.assertRaisesRegex(ValueError, "wavefunctions"):
+            from_dfpt(self.roots, data, second_order=fd)
+        self.assertEqual(fd.scf_count, 0)
 
     def test_bse(self):
         try:

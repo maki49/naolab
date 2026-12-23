@@ -6,15 +6,17 @@ import numpy as np
 from dft import run_scf
 from dfpt.ground import GroundState
 from dfpt.run import calculate
-from dfpt.second_order import calculate as two_phonon
+from dfpt.second_order import FiniteDisplacements, calculate as two_phonon
 from lr.bse import GWScreening
 from lr.excitons import ExcitonSector
 from ste import displacements_bohr, from_dfpt
 
 
-def check(roots, data, second):
+def check(roots, data, second, direct):
     model = from_dfpt(roots, reversed(data), second_order=second, skip_imaginary=True)
+    np.testing.assert_allclose(direct.quadratic_ry, model.quadratic_ry, atol=1e-10, rtol=0)
     s = model.solve(tol=1e-11)
+    np.testing.assert_allclose(direct.solve(tol=1e-11).energy_ry, s.energy_ry, atol=1e-10, rtol=0)
     print("Iterations, residual (Ry)", s.iterations, s.residual_ry)
     print("Total, formation, distortion, emission (Ry)",
           s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
@@ -64,8 +66,12 @@ def main():
              for result in gw.solve_many(qp, gw.g.k, tda=True)]
     ground = GroundState.from_scf(state)
     data = [calculate(ground, q) for q in ground.k]
+    fd = FiniteDisplacements(ground, ground.k[[1, 2, 0]], step=.003)
+    direct = from_dfpt(roots, iter(data), second_order=fd, skip_imaginary=True)
+    print("Direct projection SCFs", fd.scf_count, flush=True)
     second = two_phonon(ground, [data[2], data[0], data[1]], step=.003)
-    check(roots, data, second)
+    assert second["scf_count"] == fd.scf_count == 217
+    check(roots, data, second, direct)
 
 
 if __name__ == "__main__":

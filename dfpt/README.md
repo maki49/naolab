@@ -100,6 +100,8 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 
 ## 二阶电子–声子矩阵元
 
+`dfpt.second_order.calculate` 和命令行入口输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。
+
 [有限位移模块](src/second_order.py)采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
 
 设 $I=3\kappa+\alpha$，第二个位移固定在原点胞。取归一到 $N$ 个原胞的电子态，$K=k+q+p$，则

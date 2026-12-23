@@ -56,19 +56,19 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 
 ## 二阶激子–声子耦合
 
-沿用上面的 GW–BSE 输入和 `roots`。用相同基态和声子模计算[双声子电子顶角](../dfpt/README.md#二阶电子声子矩阵元)，传给 `from_dfpt`。在两个阶次都固定平衡态的电子–空穴相互作用核，单粒子势保留基态电子自洽屏蔽。省略 `second_order` 即为一阶模型。
+沿用上面的有限 $Q$ TDA 或 GW–BSE 输入和 `roots`。在两个阶次都固定平衡态的电子–空穴相互作用核，单粒子势保留基态电子自洽屏蔽。省略 `second_order` 即为一阶模型。只需要激子耦合时，将 `FiniteDisplacements` 直接传给 `from_dfpt`，一阶响应可用生成器逐个提供。
 
 ```python
-from dfpt.second_order import calculate as two_phonon
+from dfpt.second_order import FiniteDisplacements
 
-responses = [calculate(ground, q) for q in g.k]
-second = two_phonon(ground, responses, step=.003)  # Bohr, H₂ 验收步长
-model = from_dfpt(roots, responses, second_order=second, skip_imaginary=True)
+fd = FiniteDisplacements(ground, g.k, step=.003)  # Bohr, H₂ 验收步长
+responses = (calculate(ground, q) for q in g.k)
+model = from_dfpt(roots, responses, second_order=fd, skip_imaginary=True)
 s = model.solve(tol=1e-11)
-print(s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
+print(fd.scf_count, s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
 ```
 
-也可在 `with np.load("second.npz") as second:` 内直接传入已有结果。两次响应中的 $q$ 点可以各自排序，须保留同一组声子本征矢和电子波函数。程序检查声子规范、频率、模式筛选及电子动量伙伴。`skip_imaginary=True` 仅用于这个测试晶胞，例子中的虚频不参与任一阶的投影。
+若需要完整电子矩阵元，仍可单独调用 [`dfpt.second_order.calculate`](../dfpt/README.md#二阶电子声子矩阵元)，再把其返回字典或 `with np.load("second.npz") as second:` 内的 `second` 传给 `second_order`。这两条路线任选一条，分别调用会重复位移 SCF。两次响应中的 $q$ 点可以各自排序，须保留同一组声子本征矢和电子波函数。直接投影沿用一阶响应的声子模，已有电子结果还会检查两阶声子规范、频率、模式筛选及电子动量伙伴。`skip_imaginary=True` 仅用于这个测试晶胞，例子中的虚频不参与任一阶的投影。
 
 令 $\lambda=(q,\nu)$，$\eta=(p,\mu)$。`g2_Ry` 将电子从 $k$ 散射至 $[k+q+p]$。以 $X_Q$ 表示 TDA 振幅矩阵，每列为一个裸激子，在包含所有电子动量的电子–空穴基上有
 
@@ -79,7 +79,9 @@ G^{(2)}_{\lambda\eta}([Q+q+p],Q)
 -1_c\otimes(g^{(2)}_{v,\lambda\eta})^{T}\right] X_Q .
 $$
 
-[投影](src/projection.py)把两个声子模轴一起交给 `ExcitonBasis.scattering`。空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。只需投影固定轨道上的二阶势导数。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
+对固定 $t=[q+p]$，上式关于电子矩阵元是线性的。[直接投影](src/projection.py)对每组 $(R,I,J)$ 先调用 `ExcitonBasis.scattering`，把携带 $t$ 的二阶势导数投影到 $Q\to[Q+t]$，再累加 $e^{2\pi i q\cdot R}$ 和交换两条声子腿的贡献。最后按 $(q,p)$ 分块，原位将两个笛卡尔指标变换到声子模。这样只保留当前位移的电子导数和激子空间的二阶张量，没有全网格电子 Hessian。相同子空间下两种投影顺序等价。
+
+空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。只需投影固定轨道上的二阶势导数。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
 
 ## 直接输入模型
 
@@ -158,6 +160,6 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 [解析模型](test/test_solver.py)检查归一化、平移、简并模和复耦合。[投影测试](test/test_projection.py)将双自旋密度与显式双粒子波函数比较。[H₂ 测试](test/test_h2.py)从 SCF 开始，将重建的位移代入力常数核对畸变能。含 GW 的测试需要可选的 `pylri.mbpt`。
 
-[二阶测试](test/test_quadratic.py)覆盖解析局域解、两条方程的独立残差、复简并模和不稳定曲率。运行 `.venv/bin/python -m ste.test.verify_quadratic_h2` 可从头执行 [GW–BSE 全流程验收](test/verify_quadratic_h2.py)，含 217 次超胞 SCF。此脚本还用笛卡尔导数在完整电子–空穴基中独立计算随机实畸变和自洽畸变下的九个能级。
+[二阶测试](test/test_quadratic.py)覆盖解析局域解、两条方程的独立残差、复简并模和不稳定曲率。运行 `.venv/bin/python -m ste.test.verify_quadratic_h2` 可从头执行 [GW–BSE 全流程验收](test/verify_quadratic_h2.py)。直接投影和完整电子矩阵元路线各做 217 次超胞 SCF，对比二阶激子耦合和自洽能量。此脚本还用笛卡尔导数在完整电子–空穴基中独立计算随机实畸变和自洽畸变下的九个能级。
 
 此测试在 0.003 Bohr 步长下得到 $E_{\rm STE}=1.41220012$ Ry，$E_{\rm dist}=0.04605777$ Ry，$\varepsilon=1.36614236$ Ry。相对 0.006 Bohr 步长的结果，总能变化约 $7.4\times10^{-7}$ Ry。换成前述 LDA-TDA 根时，默认初猜的迭代中出现负曲率，二阶求解停止。该小晶胞有虚频，数值只供回归测试。

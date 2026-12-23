@@ -1,4 +1,6 @@
 """Build the STE model from one set of TDA roots and DFPT results, one q at a time."""
+from collections.abc import Mapping
+
 import numpy as np
 
 from lr.excitons import ExcitonBasis, same_q
@@ -14,19 +16,39 @@ def _check_ground(d, g, masses):
             raise ValueError(f"DFPT and LR disagree on {name}")
 
 
-def _quadratic(basis, d, masses, e, w2, valid):
-    """Project the fixed-kernel one-body vertex. Both phonons transfer momentum."""
-    g = basis.g
-    _check_ground(d, g, masses)
-    N, nm = w2.shape
-    ns = len(basis.roots[0].energies_ry)
-    q = np.asarray(d["q"])
+def _momentum_order(basis, q):
+    q = np.asarray(q)
     if q.shape != basis.q.shape or q.dtype.kind not in "fiu":
         raise ValueError("Expected second-order momenta q[N,3]")
     match = same_q(q[:, None], basis.q)
     if not (np.all(match.sum(axis=0) == 1) and np.all(match.sum(axis=1) == 1)):
         raise ValueError("Second-order mesh must match the exciton momenta")
-    order = match.argmax(axis=1)
+    return match.argmax(axis=1)
+
+
+def _displaced_quadratic(basis, fd, order, e, w2, valid):
+    """Project at transfer t before forming the ordered pair (q,p) with t=q+p."""
+    ns = len(basis.roots[0].energies_ry)
+    shape = (len(order), ns, ns)
+
+    def project(t, block):
+        # On the closed mesh scattering yields exactly one block per source Q.
+        return np.stack([value for _, _, value in basis.scattering(t, block)])
+
+    result = fd.projected_modes(project, shape, w2[order], e[order], valid[order])
+    if np.array_equal(order, np.arange(len(order))):
+        return result
+    inverse = np.argsort(order)
+    return result[inverse[:, None], inverse]
+
+
+def _quadratic(basis, d, masses, e, w2, valid):
+    """Project precomputed full electronic two-phonon vertices."""
+    g = basis.g
+    _check_ground(d, g, masses)
+    N, nm = w2.shape
+    ns = len(basis.roots[0].energies_ry)
+    order = _momentum_order(basis, d["q"])
     # The two phonon legs must use exactly the first-order gauge, even in a
     # degenerate subspace. Matching only frequencies would not ensure this.
     for key, ref, tol in (("eigenvectors", e, 1e-8), ("omega2_au", w2, 1e-14), ("valid_mode", valid, 0)):
@@ -55,7 +77,9 @@ def _quadratic(basis, d, masses, e, w2, valid):
 def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
-    Optionally pass a dfpt.second_order.calculate result as second_order.
+    For a quadratic model pass a dfpt.second_order.FiniteDisplacements object
+    as second_order to project each mixed derivative immediately. A saved
+    dfpt.second_order.calculate mapping remains supported.
     Its ordered pairs may use another momentum order with the same mode gauges.
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
@@ -66,6 +90,19 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
         raise ValueError("STE requires the same number of roots at every Q")
     E = np.stack([r.energies_ry for r in basis.roots])
     N, ns = E.shape
+    fd = None
+    if second_order is not None and not isinstance(second_order, Mapping):
+        from dfpt.second_order import FiniteDisplacements
+        if not isinstance(second_order, FiniteDisplacements):
+            raise TypeError("second_order requires FiniteDisplacements or a two-phonon result")
+        fd = second_order
+        order = _momentum_order(basis, fd.q)
+        inverse = np.argsort(order)
+        # DFPT flattens the two spinor AO components into a single row axis.
+        if hasattr(g, "c"):
+            c = g.c.reshape(len(g.k), -1, g.c.shape[-1]) if g.nspin == 4 else g.c
+            if c.shape != fd.g.c.shape or not np.allclose(c, fd.g.c, rtol=0, atol=1e-8):
+                raise ValueError("Displacements and excitons must use the same KS wavefunctions")
     nm = 3*len(g.sites)
     w = np.zeros((N, nm))
     omega2 = np.empty_like(w)
@@ -84,6 +121,8 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
             masses = np.asarray(d["masses_u"])
         seen[i] = True
         _check_ground(d, g, masses)
+        if fd is not None:
+            fd.check_response(inverse[i], d)
         if not np.array_equal(d["k_plus_q"], basis.roots[i].partner):
             raise ValueError("Incorrect DFPT k_plus_q")
         w2 = np.asarray(d["omega2_au"])
@@ -103,5 +142,11 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
                 G[i, valid, source] = block
     if not seen.all():
         raise ValueError("Missing DFPT momentum")
-    G2 = None if second_order is None else _quadratic(basis, second_order, masses, e, omega2, w > 0)
+    # Drop the last response from a streaming input before the displaced SCFs.
+    del d, vertices
+    G2 = None
+    if fd is not None:
+        G2 = _displaced_quadratic(basis, fd, order, e, omega2, w > 0)
+    elif second_order is not None:
+        G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0)
     return STEModel(basis.q, E, w, G, quadratic_ry=G2, eigenvectors=e, masses_u=masses)
