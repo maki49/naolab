@@ -1,32 +1,77 @@
-"""Compute the phonons and screened electron–phonon vertex at one wave vector."""
+"""Compute phonons and screened electron–phonon vertices on a list of wave vectors."""
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 from scipy.constants import physical_constants
 
 from abacus_io import save_result
-from bloch import reduced_coordinate
+from bloch import FourierGrid, k_partners, reduced_coordinate
 from .ground import GroundState
-from .phonons import ForceResponse, phonon_modes
+from .phonons import ForceResponse, force_repeat, phonon_modes
 from .response import WaveVector
+from .symmetry import restore, stars
 
 
-def calculate(ground, q, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6, gamma_asr=True):
-    wave = WaveVector(ground, q)
+def _solve(ground, q, star, tol, force_step, max_cells, real_gmres):
+    wave = WaveVector(ground, q, little_group=star.little, real_gmres=real_gmres)
     force = ForceResponse(wave, max_cells)
-    nat = len(ground.sites)
     columns, vertices, residuals = [], [], []
-    for atom in range(nat):
-        for axis in range(3):
-            response = wave.solve(atom, axis, tol)
-            columns.append(force.column(atom, axis, response, force_step))
-            vertices.append(response.D)
-            residuals.append((response.iterations, response.sternheimer_residual, response.dm_residual,
-                              response.density_residual))
-    phi = np.stack(columns, axis=1)
-    vertices = np.asarray(vertices)
-    asr = gamma_asr and np.max(abs(wave.q)) < 1e-12
+    for j in star.seeds:
+        atom, axis = divmod(int(j), 3)
+        response = wave.solve(atom, axis, tol)
+        columns.append(force.column(atom, axis, response, force_step))
+        vertices.append(response.D)
+        residuals.append((response.iterations, response.sternheimer_residual, response.dm_residual,
+                          response.density_residual))
+    return np.stack(columns, axis=1), np.asarray(vertices), np.asarray(residuals)
+
+
+def calculate(ground, q, **options):
+    """Single-q interface. With symmetry, use its little group for directions."""
+    return next(calculate_many(ground, [q], **options))
+
+
+def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
+                   gamma_asr=True, symmetry=False, real_gmres=True):
+    """Yield one complete result per requested q, in order. Solve each star just once."""
+    points = np.asarray(points, float)
+    if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
+        raise ValueError("Supply a nonempty list of finite q triplets")
+    points = points-np.floor(points+.5)
+    partners = [k_partners(ground.k, ground.weights, q) for q in points]
+    repeats = [force_repeat(q, max_cells) for q in points]
+    plan = stars(ground, points, repeats, symmetry)
+    by_index = {i: star for star in plan for i in star.images}
+    saved = {}
+    for i, q in enumerate(points):
+        star = by_index[i]
+        j = star.source
+        if j not in saved:
+            saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, real_gmres)
+        columns, vertices, diagnostics = saved[j]
+        if i == max(star.images):
+            del saved[j]
+        iterations = np.zeros(3*len(ground.sites), int)
+        if i == j:
+            iterations[star.seeds] = diagnostics[:, 0]
+        if symmetry:
+            if i != j:
+                FourierGrid(ground.mesh, ground.lattice, ground.cutoff, q)
+            phi, vertices, errors = restore(ground, points[j], partners[j], star.seeds, star.images[i],
+                                            columns, vertices, diagnostics)
+        else:
+            phi, errors = columns, diagnostics[:, 1:]
+        yield _assemble(ground, q, partners[i], phi, vertices, iterations, errors, points[j], star.seeds,
+                        repeats[j], tol, force_step, frequency_floor, gamma_asr)
+        del columns, vertices
+
+
+def _assemble(ground, q, partner, phi, vertices, iterations, errors, source, seeds, repeat,
+              tol, force_step, frequency_floor, gamma_asr):
+    nat = len(ground.sites)
+    asr = gamma_asr and np.max(abs(q)) < 1e-12
     herm_error = np.max(abs(phi-phi.conj().T))
     if not np.isfinite(herm_error) or herm_error > 1e-4:
         raise ValueError(f"Raw Hessian is not Hermitian: {herm_error:.4g} Ry/Bohr²")
@@ -37,7 +82,7 @@ def calculate(ground, q, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_f
         phi_used = projector @ phi_used @ projector
     dyn, omega2, omega, modes, valid, coupling = phonon_modes(phi_used, ground.masses, vertices, frequency_floor)
     time = physical_constants["atomic unit of time"][0]
-    return dict(q=wave.q, k=ground.k, k_plus_q=wave.partner, k_weights=ground.weights,
+    return dict(q=q, k=ground.k, k_plus_q=partner, k_weights=ground.weights,
                 phase_convention="Bloch and displacement phases exp(+2pi i k.R), exp(+2pi i q.R); no ionic basis phase",
                 lattice_bohr=ground.lattice, positions_bohr=ground.sites, masses_u=ground.masses,
                 atomic_symbols=ground.symbols, fft_mesh=ground.mesh, ecutrho_Ry=ground.cutoff, response_tol=tol,
@@ -48,18 +93,21 @@ def calculate(ground, q, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_f
                 dynamical_au=dyn, omega2_au=omega2, signed_frequency_THz=omega/(2*np.pi*time*1e12),
                 eigenvectors=modes, valid_mode=valid, g_Ry=coupling,
                 gamma_asr_applied=asr, hermiticity_error=herm_error, force_step_bohr=force_step,
-                force_supercell=force.repeat, frequency_floor_au=frequency_floor,
-                iterations=np.asarray(residuals)[:, 0].astype(int),
-                sternheimer_residual=np.asarray(residuals)[:, 1], dm_residual=np.asarray(residuals)[:, 2],
-                density_residual=np.asarray(residuals)[:, 3],
+                force_supercell=repeat, frequency_floor_au=frequency_floor,
+                representative_q=source, representative_directions=seeds, iterations=iterations,
+                sternheimer_residual=errors[:, 0], dm_residual=errors[:, 1], density_residual=errors[:, 2],
                 ground_metric_error=ground.metric_error, ground_ks_residual_Ry=ground.ks_error)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path, help="Full-band naolab SCF NPZ or scalar ABACUS output directory")
-    parser.add_argument("--q", type=reduced_coordinate, nargs=3, required=True, metavar=("Q1", "Q2", "Q3"))
-    parser.add_argument("--output", type=Path, required=True, help="Output NPZ")
+    momenta = parser.add_mutually_exclusive_group(required=True)
+    momenta.add_argument("--q", type=reduced_coordinate, nargs=3, metavar=("Q1", "Q2", "Q3"))
+    momenta.add_argument("--q-file", type=Path, help="JSON list of q triplets, in desired output order")
+    parser.add_argument("--output", type=Path, required=True, help="NPZ for --q or directory for --q-file")
+    parser.add_argument("--symmetry", action="store_true", help="Reduce scalar DFPT by crystal symmetry")
+    parser.add_argument("--complex-gmres", action="store_true", help="Force complex screening at self-inverse q")
     parser.add_argument("--libxc", help="Path to a Libxc shared library")
     parser.add_argument("--tol", type=float, default=1e-9)
     parser.add_argument("--force-step", type=float, default=1e-3, help="Tangent differentiation step in Bohr")
@@ -72,13 +120,20 @@ def main():
             ground = GroundState.from_scf(state, args.libxc)
     else:
         ground = GroundState(args.case, args.libxc)
-    result = calculate(ground, args.q, tol=args.tol, force_step=args.force_step,
-                       max_cells=args.max_cells, frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr)
-    save_result(args.output, result)
-    print(f"q = {result['q']}; signed frequencies (THz) = {result['signed_frequency_THz']}")
-    print(f"max density residual = {max(result['density_residual']):.3e}, "
-          f"raw force-constant Hermiticity error = {result['hermiticity_error']:.3e} Ry/Bohr²")
-    print(f"Wrote {args.output} with {sum(result['valid_mode'])} normalized modes")
+    points = [args.q]
+    if args.q_file:
+        points = json.loads(args.q_file.read_text())
+        args.output.mkdir(parents=True, exist_ok=True)
+    results = calculate_many(ground, points, tol=args.tol, force_step=args.force_step, max_cells=args.max_cells,
+                             frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr,
+                             symmetry=args.symmetry, real_gmres=not args.complex_gmres)
+    for i, result in enumerate(results):
+        path = args.output/f"q{i}.npz" if args.q_file else args.output
+        save_result(path, result)
+        print(f"q = {result['q']}; signed frequencies (THz) = {result['signed_frequency_THz']}")
+        print(f"max density residual = {max(result['density_residual']):.3e}, "
+              f"raw force-constant Hermiticity error = {result['hermiticity_error']:.3e} Ry/Bohr²")
+        print(f"Wrote {path} with {sum(result['valid_mode'])} normalized modes")
 
 
 if __name__ == "__main__":

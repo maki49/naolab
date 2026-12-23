@@ -1,0 +1,164 @@
+"""Primitive-cell q stars, Cartesian displacement orbits and band-gauge restoration."""
+from dataclasses import dataclass
+
+import numpy as np
+
+
+def _same(q, p):
+    delta = q-p
+    return np.max(abs(delta-np.rint(delta))) < 1e-8
+
+
+def image_q(op, q):
+    return np.linalg.solve(op.w.T, q)
+
+
+def displacement(op, q):
+    """Map polar displacements from q to W^-T q, using cell phases only."""
+    phases = np.exp(-2j*np.pi*(op.shift @ image_q(op, q)))
+    return np.kron(np.diag(phases)[np.argsort(op.perm)], op.q)
+
+
+def orbital_map(op, k):
+    """AO map on the ordered source mesh, including the target-k cell phases."""
+    phase = np.exp(-2j*np.pi*(k[op.targets] @ op.row_shift.T))
+    return phase[:, :, None]*op.orbital_map.toarray()
+
+
+@dataclass
+class CellOperation:
+    """An operation preserving a displacement line in the folded cell."""
+    primitive: object
+    character: complex
+    translation: np.ndarray
+    w: np.ndarray
+    perm: np.ndarray
+    shift: np.ndarray
+
+
+def cell_operations(wave, cell, atom, axis, period=None):
+    """Actions preserving a single perturbation up to a phase in this cell layout."""
+    repeat = cell.repeat
+    for op in wave.little_group:
+        if op.perm[atom] != atom or abs(abs(op.q[axis, axis])-1) > 1e-10:
+            continue
+        # A diagonal commensurate supercell can be larger than the primitive
+        # translation kernel of q. Require a genuine automorphism of both tori.
+        scaled = op.w*repeat
+        if np.any(scaled % repeat[:, None]):
+            continue
+        w = scaled//repeat[:, None]
+        if period is not None and np.any((w*period) % period[:, None]):
+            continue
+        moved = (cell.cells @ op.w.T)[:, None, :] + op.shift
+        for translation in cell.cells:
+            phase = np.exp(-2j*np.pi*(wave.q @ (op.shift[atom]+translation)))
+            if abs(phase.imag) < 1e-8:
+                phase = np.sign(phase.real)
+            character = np.sign(op.q[axis, axis])*phase
+            xyz = moved + translation
+            images = np.ravel_multi_index(np.moveaxis(xyz % repeat, -1, 0), repeat)
+            perm = (images*len(op.perm) + op.perm).ravel()
+            yield CellOperation(op, character, translation, w, perm, (xyz//repeat).reshape(-1, 3))
+
+
+def _operations(g):
+    from dft.src.symmetry import _compatible
+
+    if g.nspin != 1:
+        raise ValueError("Spatial DFPT reduction requires nspin=1")
+    # Use the SCF intersection of the crystal, k and FFT groups. Include
+    # fractional translations, but no antiunitary operations in a q star.
+    for op in _compatible(g, g.basis, 1, 1e-6):
+        if not op.anti:
+            u = orbital_map(op, g.k)
+            if not np.allclose(u @ g.p @ u.conj().swapaxes(-1, -2), g.p[op.targets],
+                               atol=1e-6, rtol=1e-6):
+                raise ValueError("Ground-state density breaks crystal symmetry; disable DFPT symmetry")
+            yield op
+
+
+def _seeds(little):
+    """Select atom/direction columns spanning the displacement representation."""
+    nat = len(little[0].perm)
+    # An operation can mix axes, but never mixes two sites. Work with
+    # three-dimensional spans at the individual sites to avoid a large SVD.
+    spans = [np.empty((3, 0)) for _ in range(nat)]
+    selected = []
+    for atom in range(nat):
+        for axis in range(3):
+            if np.linalg.norm(np.eye(3)[:, axis]-spans[atom] @ spans[atom][axis]) < 1e-8:
+                continue
+            selected.append(3*atom+axis)
+            for op in little:
+                i = op.perm[atom]
+                basis = spans[i]
+                v = op.q[:, axis]
+                v = v - basis @ (basis.T @ v)
+                if np.linalg.norm(v) > 1e-8:
+                    spans[i] = np.column_stack((basis, v/np.linalg.norm(v)))
+    if any(s.shape[1] != 3 for s in spans):
+        raise ValueError("Incomplete Cartesian displacement orbits")
+    return np.array(selected)
+
+
+@dataclass
+class Star:
+    source: int
+    seeds: np.ndarray
+    images: dict  # requested q index -> all operations from the representative
+
+    @property
+    def little(self):
+        return self.images[self.source]
+
+
+def stars(g, points, repeats, symmetry):
+    """Cover just the requested points. Prefer small force cells and few solves."""
+    if not symmetry:
+        return [Star(i, np.arange(3*len(g.sites)), {i: ()}) for i in range(len(points))]
+    ops = list(_operations(g))
+    if not ops:
+        raise ValueError("No mesh-compatible crystal operations")
+    pending = set(range(len(points)))
+    result = []
+    while pending:
+        q = points[min(pending)]
+        members = sorted(i for i in pending if any(_same(image_q(op, q), points[i]) for op in ops))
+        choices = []
+        for i in members:
+            seeds = _seeds([op for op in ops if _same(image_q(op, points[i]), points[i])])
+            choices.append((np.prod(repeats[i]), len(seeds), i, seeds))
+        _, _, source, seeds = min(choices)
+        images = {i: [op for op in ops if _same(image_q(op, points[source]), points[i])]
+                  for i in members}
+        result.append(Star(source, seeds, images))
+        pending.difference_update(members)
+    return result
+
+
+def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics):
+    """Expand force columns and fixed-orbital vertices into one target q."""
+    # Each rotated seed is a linear combination of target Cartesian directions.
+    # A right inverse both resolves the components and averages redundant images.
+    maps = [displacement(op, q) for op in ops]
+    basis = np.concatenate([d[:, seeds] for d in maps], axis=1)
+    weights = np.linalg.pinv(basis, rcond=1e-9)
+    n = len(basis)
+    if not np.allclose(basis @ weights, np.eye(n), atol=1e-8):
+        raise ValueError("Incomplete symmetry expansion of DFPT displacements")
+    phi = np.zeros((n, n), complex)
+    D = np.zeros((n, *vertices.shape[1:]), complex)
+    errors = np.zeros((n, 3))
+    for op, d, coeff in zip(ops, maps, np.split(weights, len(ops))):
+        phi += d @ columns @ coeff
+        # C(gk) T(k) = U(k) C(k). Keep both band maps, including arbitrary
+        # phases and rotations in degenerate spaces at the two endpoints.
+        t = np.linalg.solve(g.c[op.targets], orbital_map(op, g.k) @ g.c)
+        left, right = t[partner], t.conj().swapaxes(-1, -2)
+        for v, row, residual in zip(vertices, coeff, diagnostics[:, 1:]):
+            rotated = left @ v @ right
+            for j in np.flatnonzero(abs(row) > 1e-12):
+                D[j, op.targets] += row[j]*rotated
+                errors[j] = np.maximum(errors[j], residual)
+    return phi, D, errors

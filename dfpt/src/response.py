@@ -84,12 +84,13 @@ class _RealSpace:
 
 
 class WaveVector:
-    def __init__(self, ground, q, *, real_gmres=True):
+    def __init__(self, ground, q, *, real_gmres=True, little_group=()):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
         self.q = q - np.floor(q + 0.5)
         self.g = ground
+        self.little_group = little_group
         self.self_inverse = np.max(abs(2*self.q-np.rint(2*self.q))) < 1e-10
         # Closed-shell full-range exchange requires a full unshifted product mesh.
         self.real_gmres = real_gmres and ground.alpha and self.self_inverse
@@ -168,7 +169,7 @@ class WaveVector:
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
         return field, kb + np.array([self.project_field(v) for v in field])
 
-    def _screen(self, rhs, tol):
+    def _screen(self, rhs, tol, atom, axis):
         """Solve for dP, returning the induced exchange at the accepted iterate."""
         zero = np.zeros_like(self.g.ints.s)
         iterations = []
@@ -191,28 +192,38 @@ class WaveVector:
             result = (dp - response).ravel()
             return result.copy()
 
-        def gmres(action, b, initial):
+        def gmres(exchange, initial, space=None):
+            def action(y):
+                if space is None:
+                    return matvec(y, exchange)
+                return space.encode(matvec(space.decode(y), exchange))
+
+            b = rhs.ravel()
+            if space is not None:
+                b, initial = space.encode(b), space.encode(initial)
             op = LinearOperator((b.size, b.size), matvec=action, dtype=b.dtype)
-            return solve_linear(op, b, method="gmres", initial_guess=initial,
-                                tol=tol, atol=tol*1e-3, callback=iterations.append)
+            y = solve_linear(op, b, method="gmres", initial_guess=initial,
+                             tol=tol, atol=tol*1e-3, callback=iterations.append)
+            return y if space is None else space.decode(y)
 
         b = rhs.ravel()
         x = np.zeros_like(b)
-        if self.real_gmres:
-            space = _RealSpace(self.g)
-            full = self.exchange.real_induced
-            # Project only the real Krylov solve. Test the unprojected complex
-            # equation as well, including any leaked imaginary component.
-            def action(y):
-                return space.encode(matvec(space.decode(y), full))
-
-            y = gmres(action, space.encode(b), space.encode(x))
-            x = space.decode(y)
-            if np.linalg.norm(matvec(x, full)-b) <= tol*max(np.linalg.norm(b), 1e-3)*(1+1e-8):
-                return x.reshape(rhs.shape), fock, len(iterations)
-
         exchange = self.exchange.induced if self.exchange is not None else None
-        x = gmres(lambda z: matvec(z, exchange), b, x)
+        space = _RealSpace(self.g) if self.real_gmres else None
+        full = self.exchange.real_induced if self.real_gmres else exchange
+        limit = tol*max(np.linalg.norm(b), 1e-3)*(1+1e-8)
+        # Projected operators are used only inside GMRES. Accept a solution
+        # only after testing all output sectors in the complex equation.
+        if self.little_group and self.exchange is not None:
+            reduced = self.exchange.reduced_action(self, atom, axis)
+            x = gmres(reduced, x, space)
+            if np.linalg.norm(matvec(x, full)-b) <= limit:
+                return x.reshape(rhs.shape), fock, len(iterations)
+        if space is not None:
+            x = gmres(full, x, space)
+            if np.linalg.norm(matvec(x, full)-b) <= limit:
+                return x.reshape(rhs.shape), fock, len(iterations)
+        x = gmres(exchange, x)
         return x.reshape(rhs.shape), fock, len(iterations)
 
     def solve(self, atom, axis, tol=1e-9):
@@ -244,7 +255,7 @@ class WaveVector:
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)
         try:
-            dp, fock, iterations = self._screen(rhs, tol)
+            dp, fock, iterations = self._screen(rhs, tol, atom, axis)
         except RuntimeError as error:
             raise RuntimeError(f"Screening failed for atom {atom}, direction {axis}: {error}") from error
         n = self.normalize_response(basis_density + self.density(dp))

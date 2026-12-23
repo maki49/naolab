@@ -13,6 +13,7 @@ from linalg import hermitian_eigenpairs
 from xc.fields import LocalXC
 from xc.core import CoreCharge
 from .fields import FourierGrid
+from .symmetry import cell_operations, orbital_map
 
 
 def folded_kpoints(kpoints, repeat):
@@ -67,16 +68,23 @@ class Supercell:
                                     self.bloch[k])/n for k, K in enumerate(partner)])
 
 
+def force_repeat(q, max_cells):
+    """Diagonal period. Limit the volume only on a cell actually built."""
+    if max_cells < 1:
+        raise ValueError("Force supercell limit must be positive")
+    fractions = [Fraction(x).limit_denominator(max_cells) for x in q]
+    repeat = np.array([x.denominator for x in fractions])
+    if np.max(abs(q-np.array([float(x) for x in fractions]))) > 2e-8:
+        raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
+    return repeat
+
+
 class ForceResponse(Supercell):
     """Differentiate the KS force along the DFPT tangent (R,P,W); no displaced SCF."""
     def __init__(self, wave, max_cells=64):
         self.wave, g = wave, wave.g
-        if max_cells < 1:
-            raise ValueError("Force supercell limit must be positive")
-        fractions = [Fraction(x).limit_denominator(max_cells) for x in wave.q]
-        repeat = np.array([x.denominator for x in fractions])
-        if (np.max(abs(wave.q-np.array([float(x) for x in fractions]))) > 2e-8
-                or prod(map(int, repeat)) > max_cells):
+        repeat = force_repeat(wave.q, max_cells)
+        if prod(map(int, repeat)) > max_cells:
             raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
         super().__init__(g, repeat)
         self.phase = np.exp(2j*np.pi*(self.cells @ wave.q))
@@ -118,6 +126,29 @@ class ForceResponse(Supercell):
         return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
                                         p.sum(axis=0), w.sum(axis=0))
 
+    def _reverse(self, atom, axis, response, plus):
+        """Transform the positive-step force when the entire tangent reverses."""
+        # A primitive translation with phase -1 reverses every folded tangent.
+        opposite = np.flatnonzero(abs(self.phase+1) < 1e-10)
+        if len(opposite):
+            src = (self.cells-self.cells[opposite[0]]) % self.repeat
+            order = np.ravel_multi_index(src.T, self.repeat)
+            return plus.reshape(len(self.cells), -1, 3)[order].reshape(-1, 3)
+
+        for action in cell_operations(self.wave, self, atom, axis):
+            if action.character != -1:
+                continue
+            op = action.primitive
+            u = orbital_map(op, self.g.k)
+            phase = np.exp(-2j*np.pi*(self.wave.q @ action.translation))
+            left, right = phase*u[self.wave.partner], u.conj().swapaxes(-1, -2)
+            if all(np.allclose(left @ d @ right, -d[op.targets], atol=1e-6, rtol=1e-6)
+                   for d in (response.dp, response.dw)):
+                minus = np.empty_like(plus)
+                minus[action.perm] = plus @ op.q.T
+                return minus
+        return None
+
     def column(self, atom, axis, response, step):
         if not np.isfinite(step) or step <= 0:
             raise ValueError("Force differentiation step must be finite and positive (Bohr)")
@@ -129,7 +160,9 @@ class ForceResponse(Supercell):
         u[:, atom, axis] = self.phase.real
         u = u.reshape(-1, 3)
         plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw)
-        minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw)
+        minus = self._reverse(atom, axis, response, plus) if self.wave.little_group else None
+        if minus is None:
+            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw)
         df = (plus-minus).reshape(len(self.cells), -1) / (2*step)
         scale = 1 if self.self_inverse else 2
         return -scale * (self.phase.conj() @ df) / len(self.cells)

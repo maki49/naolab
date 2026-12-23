@@ -4,6 +4,7 @@ import numpy as np
 from ao import fold_blocks
 from ao.ri import bvk_mesh, density_blocks, fit_periodic
 from .phonons import Supercell
+from .symmetry import cell_operations
 
 
 def _screen(blocks, threshold):
@@ -29,12 +30,12 @@ class Fock:
             self.dc = [_screen(d, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
             self.dv = [_screen(d, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
 
-    def _operator(self, c, v):
+    def _operator(self, c, v, *, sectors=None):
         from pylri import PeriodicRIExchange
         # A derivative partition can be empty by symmetry (e.g. transverse
         # derivatives of s-only orbitals in a linear molecule).
         return PeriodicRIExchange(self.lattice, self.sites, np.diff(self.offsets), c, v, self.period,
-                                  partitioned=True)
+                                  partitioned=True, sectors=sectors)
 
     def _density(self, p):
         return dict(density_blocks(p/2, self.k, self.period, self.offsets, self.rows))
@@ -83,6 +84,61 @@ class Fock:
         return result
 
 
+class ExchangeSectors:
+    """Orbits of cell blocks for one displacement, including its translation character."""
+    def __init__(self, wave, cell, atom, axis):
+        self.period = cell.exx.period
+        actions = list(cell_operations(wave, cell, atom, axis, self.period))
+        if not actions:
+            raise ValueError("No compatible action for exchange reduction")
+        nat = len(cell.sites)
+        self.orbits = {}
+        seen = set()
+        for i, j, *r in np.ndindex(nat, nat, *self.period):
+            key = (i, j, tuple(r))
+            if key in seen:
+                continue
+            images = []
+            for action in actions:
+                a, b = action.perm[i], action.perm[j]
+                shift = action.w @ r + action.shift[j] - action.shift[i]
+                rot = action.primitive.rotations
+                # U dP U† = character * dP. Mapping a source block to the
+                # target thus requires the *inverse* displacement character.
+                left = np.conj(action.character)*rot[i % len(rot)]
+                right = rot[j % len(rot)]
+                images.append(((a, b, tuple(shift % self.period)), left, right, False))
+                if wave.real_gmres:
+                    images.append(((b, a, tuple(-shift % self.period)), left, right, True))
+            targets = {item[0] for item in images}
+            if key not in targets or not targets.isdisjoint(seen):
+                raise ValueError("Inconsistent DFPT exchange orbits")
+            seen.update(targets)
+            self.orbits[key] = images
+
+    def project(self, blocks):
+        """Average arbitrary Krylov probes into the displacement symmetry subspace."""
+        representatives = {}
+        for key, images in self.orbits.items():
+            value = np.zeros_like(blocks[key])
+            for target, left, right, transpose in images:
+                block = blocks[target]
+                value += left.conj().T @ (block.T if transpose else block) @ right
+            representatives[key] = value/len(images)
+        return self.restore(representatives)
+
+    def restore(self, blocks):
+        # LibRI can return nearest-image translations outside the residue box.
+        result = {}
+        for (i, j, r), block in blocks.items():
+            images = self.orbits[i, j, tuple(np.remainder(r, self.period))]
+            for target, left, right, transpose in images:
+                if target not in result:
+                    value = left @ block @ right.T
+                    result[target] = value.T if transpose else value
+        return result
+
+
 class ExchangeResponse(Supercell):
     """Only expand the phonon period. The remaining k mesh stays in LibRI."""
     def __init__(self, wave):
@@ -106,6 +162,29 @@ class ExchangeResponse(Supercell):
         p = len(self.super_k)*self.fold(dp, self.partner)
         h = self.exx._contract(self.exx.ri, self.exx._real_density(p))
         return self.unfold(h, self.partner)
+
+    def reduced_action(self, wave, atom, axis):
+        """Select native output blocks only for the induced exchange."""
+        stars = ExchangeSectors(wave, self, atom, axis)
+        f = self.exx
+        ri = f._operator(f.c, f.v, sectors=stars.orbits.keys())
+
+        def apply(dp):
+            p = len(self.super_k)*self.fold(dp, self.partner)
+            if wave.real_gmres:
+                blocks = ri.apply_exchange(stars.project(f._real_density(p)))
+            else:
+                density = stars.project(f._density(p))
+                blocks = ri.apply_exchange({k: x.real for k, x in density.items()})
+                if any(x.imag.any() for x in density.values()):
+                    imag = ri.apply_exchange({k: x.imag for k, x in density.items()})
+                    for key, value in imag.items():
+                        blocks[key] = blocks.get(key, 0.)+1j*value
+            blocks = stars.restore(blocks)
+            h = f.alpha*fold_blocks(blocks, f.lattice, f.k, f.offsets)
+            return self.unfold(h, self.partner)
+
+        return apply
 
     def explicit(self, atom, axis):
         """Moving-AO derivative and external-leg motion of the projected Fock operator."""

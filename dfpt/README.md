@@ -1,6 +1,6 @@
 # 给定 $q$ 的 LCAO DFPT
 
-从一次收敛的原胞 SCF 出发，计算一个声子波矢上的笛卡尔电子–声子顶角、谐振动力学矩阵和按模归一化的耦合。电子响应使用原胞复 Bloch 轨道，力常数使用同一份一阶电子响应。入口为 `python -m dfpt.run`。[驱动](src/run.py)
+从一次收敛的原胞 SCF 出发，计算一个或多个声子波矢上的笛卡尔电子–声子顶角、谐振动力学矩阵和按模归一化的耦合。电子响应使用原胞复 Bloch 轨道，力常数使用同一份一阶电子响应。入口为 `python -m dfpt.run`。[驱动](src/run.py)
 
 ## 从内存读取基态
 
@@ -9,6 +9,27 @@
 内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA 与 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
 
 基态只保留整网格的 Bloch AO 值。每个 `WaveVector` 首次求解时按格点块生成梯度，一次遍历合并所有原子和方向的基组移动密度及局域势单侧导数。后续位移和 GMRES 迭代复用这些投影，二阶有限位移仅构造基态时无需采样梯度。
+
+## 晶体对称性与多个波矢
+
+`calculate(ground, q, symmetry=True)` 在单个点使用小群约化。`calculate_many` 先把请求的点按 $q$ 星分组，再按输入顺序逐点返回完整结果。空间群约化需要 spglib 和 `nspin=1`，默认关闭。`--complex-gmres` 可独立关闭实数求解。以下命令将每个点写入 `out/q0.npz`、`out/q1.npz` 等文件。
+
+```bash
+printf '[[0,0,0],[0,0.5,0],[0.5,0,0],[0.5,0.5,0]]\n' > q.json
+.venv/bin/python -m dfpt.run scf.npz --q-file q.json --symmetry --output out
+```
+
+```python
+from dfpt.run import calculate_many
+
+for d in calculate_many(ground, points, symmetry=True):
+    print(d["q"], d["representative_q"], d["representative_directions"])
+```
+
+- [原胞约化](src/symmetry.py)沿用 SCF 中同时保持结构、电子网格和 FFT 网格的幺正操作，并检查占据投影。每个星优先选择对角相容超胞小、独立方向少的代表。其小群旋转原子和笛卡尔方向，允许一个方向映到多个分量的线性组合。重建顶角时用实际全带系数分别变换 $k+q$ 和 $k$ 两端。简并空间和单带相位均保留原始规范。
+- [诱导交换](src/exchange.py)只使用将单个扰动映回自身乘相位、且保持所用超胞和剩余 Born–von Kármán 周期的操作。先把 Krylov 输入投影到对应子空间，再让 LibRI 收缩独立输出块。实数路径还可用转置。收敛后用全部输出块检查原方程，超差时从当前解继续修正。显式交换积分导数沿用完整收缩。
+- [力常数](src/phonons.py)在存在相位为 $-1$ 的原胞平移，或有操作同时反转位移和响应矩阵时，从正向力恢复负向力。其余方向显式求两次力。`max_cells` 限制直接求力时构造的超胞体积。
+- `representative_q`、`representative_directions` 和 `force_supercell` 记录实际求解的波矢、从零编号的 $3\kappa+\alpha$ 和求力周期。`iterations` 对未直接求解的方向填零。重建方向的三组残差记录参与重建的代表响应中各项的最大值。每个点重新检查力常数厄米性，在 $\Gamma$ 施加所选的声学求和规则，然后进行声子对角化及按模投影。
 
 ## 闭壳层 PBE0 和固定比例 DDH
 
@@ -85,7 +106,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | 原胞基态 | Gint 对原始轨道做格点插值。双中心表使用单独的径向函数副本构造 $S,T$ 和轨道–KB 重叠。重建密度、局域势和 $H$，检查 $C^\dagger S C$ 和 $HC-SC\varepsilon$。[基态](src/ground.py) · [双中心 Bloch 和](../ao/two_center.py) |
 | 每个原子、每个笛卡尔方向 | 移动轨道和投影子导数给出 $H^{(1)},S^{(1)}$ 中的显式项。在完整广义本征基的空带空间分别解正向和伴随 Sternheimer 方程，由两端投影及占据子空间度量项重建 $\delta P,\delta W$。GMRES 求解线性化屏蔽自洽方程。[一阶方程](src/response.py) · [响应求解器](../linalg/README.md) |
 | 固定平衡轨道顶角 | `WaveVector.response_potential` 在自洽及最终投影中共用。对 $e^{-i\mathbf q\cdot\mathbf r}\delta n$ 做 FFT，以 $8\pi/\lvert\mathbf G+\mathbf q\rvert^2$ 求解 Ry 单位的 Hartree 响应。拼合 XC、局域和非局域赝势后计算 $D=C_{k+q}^\dagger B C_k$。[复格点场](src/fields.py) · [Bloch 轨道投影](../ao/grid.py) · [算符组装](src/response.py) |
-| 力响应与声子 | 在相容超胞内，沿一阶解给定的 $(u,\delta P,\delta W)$ 评估两次 KS 力，中心差分得到每一列力常数。每次评估包括重叠 Pulay、动能、非局域、局域势、轨道梯度、Hartree、XC 和 Ewald 贡献。质量加权后对角化，使用相同的声子本征矢收缩 $D$。[力常数与按模投影](src/phonons.py) |
+| 力响应与声子 | 在相容超胞内，沿一阶解给定的 $(u,\delta P,\delta W)$ 求正负步长的 KS 力，中心差分得到力常数列。每次评估包括重叠 Pulay、动能、非局域、局域势、轨道梯度、Hartree、XC 和 Ewald 贡献。质量加权后对角化，使用相同的声子本征矢收缩 $D$。[力常数与按模投影](src/phonons.py) |
 
 NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$\mathbf R$ 是整数晶胞平移。波函数规范沿用传入的基态 $C$。
 
