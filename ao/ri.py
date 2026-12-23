@@ -96,8 +96,14 @@ def density_blocks(p, k, period, offsets, rows):
     indices = tuple(np.rint(k*period).astype(int).T % period[:, None])
     slab[indices] = p[:, first:offsets[rows.stop]]
     slab = np.fft.fftn(slab, axes=(0, 1, 2))/len(k)
+    yield from split_blocks(slab, offsets, rows)
+
+
+def split_blocks(slab, offsets, rows):
+    """Yield atom-pair views of a periodic array with only the owned AO rows."""
+    first = offsets[rows.start]
     for i in rows:
         u = slice(offsets[i]-first, offsets[i+1]-first)
         for j in range(len(offsets)-1):
-            for r in np.ndindex(*period):
+            for r in np.ndindex(*slab.shape[:3]):
                 yield (i, j, r), slab[r][u, offsets[j]:offsets[j+1]]

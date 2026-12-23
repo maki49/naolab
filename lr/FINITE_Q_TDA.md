@@ -45,7 +45,7 @@ mpiexec -n 2 .venv/bin/python -m lr.finite_q "$work" --q 1/2 0 1/2 --nocc 3 --nv
     --groups 1,2 --stateid "$work/x.json"
 ```
 
-Python 中可以直接取得结果。下面两次求解共享基态的轨道、AO 重叠矩阵和格点采样，在匹配的杂化基态上也复用 LibRI 交换积分。MPI 下所有 rank 以相同顺序求解，特征标可以只在 rank 0 上计算。
+Python 中可以直接取得结果。下面两次求解共享基态的轨道、AO 重叠矩阵和格点采样，在匹配的杂化基态上，连续求解展开周期相同的动量时也复用 LibRI 交换积分。MPI 下所有 rank 以相同顺序求解，特征标可以只在 rank 0 上计算。
 
 ```python
 from lr.finite_q import FiniteQTDA, PeriodicOrbitals
@@ -83,9 +83,19 @@ $$
 +\alpha(K_{\rm x}X)_{kia}.
 $$
 
-最后一项用于 HF、PBE0 和 HSE。pyabacus 和 pylri 的实数 Γ 点交换入口作用在电子网格对应的 Born–von Kármán 超胞。把两端轨道以 $e^{2\pi i k\cdot R}/\sqrt{N_k}$ 折到超胞，构造有向的 $P=\sum_k C_{ok}^*X_k C_{vK}^T$，分别收缩实部和虚部，把同一复交换矩阵投影回 $(k,K)$。LibRI 返回的作用已含交换负号和 Ry 换算，外层乘一次杂化比例。该实现要求均匀、含 Γ 的完整直积电子网格。超胞有 $N_k N_{\rm atom}$ 个原子，AO 矩阵的每条边是 $N_k N_{\rm AO}$，这是密集 k 网格上杂化计算的主要成本。RPA/LDA/PBE 的格点作用始终在原胞中进行。[超胞交换](src/periodic_exchange.py)
+最后一项用于 HF、PBE0 和 HSE。Hartree 和半局域 XC 只需对单坐标响应场剥去 $q$ 相位，始终在原胞计算。精确交换依赖两个端点的有向跃迁密度，满足 $P_q(r+R,r'+R)=e^{2\pi i q\cdot R}P_q(r,r')$。周期 RI 接口按两个端点同时平移后矩阵不变来还原实空间块。因此只显式展开使 $q$ 相位为 1 的最小对角周期。均匀含 Γ 的完整直积网格上，若第 $j$ 轴有 $N_j$ 点且 $q_j=m_j/N_j$，该方向展开 $L_j=N_j/\gcd(N_j,m_j)$ 胞，保留 $M_j=N_j/L_j$ 个超胞动量。Spencer 截断仍按完整 Born–von Kármán 体积计算。
 
-MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何按第一原子分片，超胞 AO 矩阵按二维块循环分布。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题分批施加势，并用矩阵乘法投影得到稠密 TDA 矩阵。更大的问题按需计算矩阵向量乘。两种途径都只在本地保存格点轨道，其规模为 $N_k N_{\rm grid,local}N_{\rm bands}$。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
+记 $n=\prod_j L_j$，$M=\prod_j M_j$，$nM=N_k$。用 $e^{2\pi i k\cdot s}/\sqrt n$ 将两端轨道嵌入显式晶胞内的第 $s$ 个原胞，记为 $U(k)$。$k,K$ 折到同一超胞动量 $\kappa=[Lk]=[LK]$。空穴在左、电子在右，故相对平移 $T$ 的 Fourier 相位为正。
+
+$$
+P(0,T)=\frac1M\sum_\kappa e^{2\pi i\kappa\cdot T}
+\sum_{k\to\kappa}U_o(k)^*X_k U_v(K)^T,\qquad
+(K_{\rm x}X)_k=U_o(k)^T\left[\sum_T e^{-2\pi i\kappa\cdot T}H^x(0,T)\right]U_v(K)^* .
+$$
+
+[周期交换](src/periodic_exchange.py)分别收缩实部和虚部得到 $H^x$，已含交换负号和 Ry 换算，外层乘一次杂化比例。每份 AO 矩阵合计 $N_k n N_{\rm AO}^2$ 个元素。只缓存最近使用的布局，重访不同周期时重新拟合。
+
+MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何和有向 AO 矩阵都按第一原子分片。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题分批施加势，并用矩阵乘法投影得到稠密 TDA 矩阵。更大的问题按需计算矩阵向量乘。两种途径都只在本地保存格点轨道，其规模为 $N_k N_{\rm grid,local}N_{\rm bands}$。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
 
 ## LiF 的小群和激子特征标
 

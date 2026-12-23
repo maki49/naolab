@@ -9,10 +9,56 @@ import numpy as np
 from lr.domain import GridDomain, collective_roots
 from lr.finite_q import FiniteQTDA, TDARoots
 from lr.parallel import get_comm
-from lr.periodic_exchange import bvk_mesh
+from lr.periodic_exchange import PeriodicExchange, bvk_mesh
 
 
 class MomentumTDA(unittest.TestCase):
+    @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
+    def test_partial_period_against_full_bvk(self):
+        from pyabacus.ModuleRI import generate_ri_integrals
+        from pylri import RIExchange
+        from ao.ri import ri_options
+        from bloch import k_partners
+        from dft import run_scf
+        from lr.periodic_orbitals import PeriodicOrbitals
+
+        state = run_scf(Path(__file__).resolve().parents[2]/"dfpt/examples/h2-ddh")
+        g = PeriodicOrbitals.from_scf(state)
+        mesh = np.array([3, 2, 1])
+        cells = np.indices(mesh).reshape(3, -1).T
+        nk = len(cells)
+        g.k = cells[[3, 2, 5, 0, 4, 1]]/mesh
+        g.k -= np.rint(g.k)
+        g.weights = np.full(nk, 1/nk)
+        rng = np.random.default_rng(437)
+        g.c = rng.normal(size=(nk, 2, 2)) + 1j*rng.normal(size=(nk, 2, 2))
+        x = rng.normal(size=(nk, 1, 1)) + 1j*rng.normal(size=(nk, 1, 1))
+        # Reference uses the original dense, real-Gamma algorithm on COMM_SELF.
+        # The production route partitions AO rows across all participating ranks.
+        lattice = mesh[:, None]*g.lattice
+        sites = (g.sites + (cells @ g.lattice)[:, None]).reshape(-1, 3)
+        phase = np.exp(2j*np.pi*(g.k @ cells.T))/np.sqrt(nk)
+        c = (phase[:, :, None, None]*g.c[:, None]).reshape(nk, -1, 2)
+        for kernel in ("pbe0", "hse"):
+            if kernel == "hse":
+                g.input.update(exx_erfc_omega=.11, exx_singularity_correction="limits")
+            cs, vs, _, _ = generate_ri_integrals(lattice, sites, list(g.species)*nk, g.orbital_files,
+                                                derivatives=False, **ri_options(g.input, kernel, g.auxiliary))
+            full = RIExchange(lattice, sites, [1]*len(sites), cs, vs)
+            ex = PeriodicExchange(g, kernel)
+            for shift in ([0, 0, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [1, 1, 0], [0, 0, 0]):
+                partner = k_partners(g.k, g.weights, shift/mesh)
+                p = sum(c[k, :, :1].conj() @ x[k] @ c[K, :, 1:].T for k, K in enumerate(partner))
+                h = full.apply_exchange(p.real) + 1j*full.apply_exchange(p.imag)
+                ref = [c[k, :, :1].T @ h @ c[K, :, 1:].conj() for k, K in enumerate(partner)]
+                local = ex.apply(x, partner, slice(0, 1), slice(1, 2))
+                np.testing.assert_allclose(g.domain.sum(local), ref, atol=1e-11, rtol=1e-12)
+                np.testing.assert_array_equal(ex.repeat, np.where(shift, mesh, 1))
+                if shift == [1, 0, 0]:
+                    positive = ex.exchange
+                elif shift == [-1, 0, 0]:
+                    self.assertIs(ex.exchange, positive)
+
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
     def test_dielectric_hybrid(self):
         from dft import run_scf

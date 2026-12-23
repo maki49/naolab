@@ -1,9 +1,7 @@
 """Ground-state and finite-q exchange on a Gamma-centred BvK mesh."""
-from itertools import product
-
 import numpy as np
 
-from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options
+from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options, split_blocks
 
 
 def spencer_integrals(g, repeat, rows, options):
@@ -43,39 +41,67 @@ def ground_exchange_blocks(g, kernel):
 
 
 class PeriodicExchange:
-    """Fold both endpoints into real-space cell orbitals. Keep X complex and directed."""
+    """One active Q-compatible cell shared by all TDA sectors of this ground state."""
     def __init__(self, g, kernel):
-        from pyabacus.ModuleRI import generate_ri_integrals
-        from pylri import RIExchange
+        self.mesh = bvk_mesh(g.k, g.weights)
+        self.indices = np.rint(g.k*self.mesh).astype(int)
+        self.k, self.c, self.comm = g.k, g.c, g.comm
+        self.lattice, self.sites, self.species = g.lattice, g.sites, list(g.species)
+        self.counts = list(map(len, g.channels))
+        self.files = g.orbital_files
+        self.options = ri_options(g.input, kernel, g.auxiliary)
+        self.ct, self.vt = float(g.input["exx_c_threshold"]), float(g.input["exx_v_threshold"])
+        self.repeat = None
 
-        self.repeat = bvk_mesh(g.k, g.weights)
-        self.cells = np.array(list(product(*(range(n) for n in self.repeat))))
-        nk = len(self.cells)
-        lattice = self.repeat[:, None]*g.lattice
-        sites = ((self.cells @ g.lattice)[:, None, :] + g.sites).reshape(-1, 3)
-        species = list(g.species)*nk
-        counts = [len(c) for c in g.channels]*nk
-        inp = g.input
-        # The supercell volume also gives the native nk-dependent Spencer cutoff for HF.
-        cs, vs, _, _ = generate_ri_integrals(lattice, sites, species, g.orbital_files,
-                                            **ri_options(inp, kernel, g.auxiliary),
-                                            derivatives=False, partition=(g.comm.rank, g.comm.size))
-        layout = (dict(comm=g.comm, process_grid=g.domain.process_grid, block_size=int(inp.get("nb2d", 0)) or 8,
-                       partitioned=True) if g.comm.size > 1 else {})
-        self.exchange = RIExchange(lattice, sites, counts, cs, vs, c_threshold=float(inp["exx_c_threshold"]),
-                                   v_threshold=float(inp["exx_v_threshold"]), **layout)
-        phases = np.exp(2j*np.pi*(g.k @ self.cells.T))/np.sqrt(nk)
-        def embed(axis):
-            cells, ao = np.divmod(axis, g.c.shape[1])
-            return phases[:, cells, None]*g.c[:, ao, :]
-        full = np.arange(sum(counts))
-        self.hole = embed(self.exchange.rows if layout else full)
-        self.electron = embed(self.exchange.cols if layout else full)
+    def _prepare(self, partner):
+        from pylri import PeriodicRIExchange
+
+        # The Q numerator on each axis fixes the shortest diagonal repeat.
+        # A different Q with the same repeat only changes the band pairing.
+        delta = self.indices[partner[0]] - self.indices[0]
+        repeat = self.mesh//np.gcd(self.mesh, delta)
+        if np.array_equal(repeat, self.repeat):
+            return
+        # TDARoots retain their sectors. Keep only one fit even when all Q
+        # roots survive, and allow revisiting an earlier sector.
+        self.exchange = self.orbitals = self.repeat = None
+        self.period = self.mesh//repeat
+        cells = np.indices(repeat).reshape(3, -1).T
+        lattice = repeat[:, None]*self.lattice
+        sites = (self.sites + (cells @ self.lattice)[:, None]).reshape(-1, 3)
+        counts = self.counts*len(cells)
+        self.offsets = np.cumsum([0, *counts])
+        self.rows = atom_rows(len(sites), self.comm)
+        self.local = slice(self.offsets[self.rows.start], self.offsets[self.rows.stop])
+        # The remaining mesh times this cell still gives the full Spencer volume.
+        cs, vs, _, _ = fit_periodic(lattice, sites, self.species*len(cells), self.files,
+                                    self.period, self.options, self.comm)
+        self.exchange = PeriodicRIExchange(lattice, sites, counts, cs, vs, self.period,
+                                           comm=self.comm, partitioned=True,
+                                           c_threshold=self.ct, v_threshold=self.vt)
+        phase = np.exp(2j*np.pi*(self.k @ cells.T))/np.sqrt(len(cells))
+        self.orbitals = (phase[:, :, None, None]*self.c[:, None]).reshape(len(self.k), -1, self.c.shape[-1])
+        self.groups = [tuple(index % self.period) for index in self.indices]
+        self.repeat = repeat
 
     def apply(self, x, partner, occ, virt):
-        dm = np.zeros((self.hole.shape[1], self.electron.shape[1]), complex)
+        """Rank-local projection of the signed exchange action on directed X."""
+        self._prepare(partner)
+        c, rows = self.orbitals, self.local
+        dm = np.zeros((*self.period, rows.stop-rows.start, self.offsets[-1]), complex)
         for k, K in enumerate(partner):
-            dm += self.hole[k, :, occ].conj() @ x[k] @ self.electron[K, :, virt].T
-        h = self.exchange.apply_exchange(dm.real) + 1j*self.exchange.apply_exchange(dm.imag)
-        return np.array([self.hole[k, :, occ].T @ h @ self.electron[K, :, virt].conj()
+            dm[self.groups[k]] += c[k, rows, occ].conj() @ x[k] @ c[K, :, virt].T
+
+        # Hole on the left, electron on the right. Translation of the
+        # right endpoint gives +kappa.T, hence ifftn (including 1/N_kappa).
+        pairs = dict(split_blocks(np.fft.ifftn(dm, axes=(0, 1, 2)), self.offsets, self.rows))
+        dm.fill(0.)
+        for factor, part in ((1., np.real), (1j, np.imag)):
+            h = self.exchange.apply_exchange({key: part(p) for key, p in pairs.items()})
+            for (i, j, r), value in h.items():
+                u = slice(self.offsets[i]-rows.start, self.offsets[i+1]-rows.start)
+                v = slice(self.offsets[j], self.offsets[j+1])
+                dm[tuple(r % self.period)][u, v] += factor*value
+        h = np.fft.fftn(dm, axes=(0, 1, 2))
+        return np.array([c[k, rows, occ].T @ h[self.groups[k]] @ c[K, :, virt].conj()
                          for k, K in enumerate(partner)])
