@@ -15,7 +15,7 @@ from ao.two_center import bloch_block, image_phases
 from bloch import k_partners
 from dft import run_scf
 from .ground import GroundState
-from .phonons import folded_kpoints, inverse_sqrt_mass
+from .phonons import Supercell, inverse_sqrt_mass
 
 
 DEFAULT_STEP = .02 * angstrom / physical_constants["Bohr radius"][0]
@@ -35,8 +35,6 @@ class FiniteDisplacements:
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
                  mixing=.4, max_cells=64):
         self.g = g = ground
-        if g.alpha:
-            raise ValueError("PBE0 second derivatives require fixed-orbital Fock projection")
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
                 or not np.isfinite(q).all()):
@@ -54,9 +52,10 @@ class FiniteDisplacements:
             raise ValueError("Use a full Gamma-centred rectangular q mesh")
         self.plus = np.array([k_partners(q, np.ones(n)/n, t) for t in q])
         self.partner = np.array([k_partners(g.k, g.weights, t) for t in q])
-        self.cells = np.indices(rep).reshape(3, -1).T
+        self.sc = Supercell(g, rep)
+        self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
-        self.sites = g.sites[None] + (self.cells @ g.lattice)[:, None]
+        self.sites = self.sc.sites.reshape(n, -1, 3)
         self.step = float(step)
         self.scf_count = 0
         self._undistorted = None
@@ -66,7 +65,7 @@ class FiniteDisplacements:
         for i, ch in enumerate(g.channels):
             rho[i] = ch.rho.reshape(g.mesh)
         self.initial = np.tile(rho, (1, *rep))
-        k, group = folded_kpoints(g.k, rep)
+        k, group = self.sc.super_k, self.sc.groups
         weights = np.bincount(group, weights=g.weights)
         self.kpt = f"K_POINTS\n{len(k)}\nDirect\n" + _rows(np.column_stack((k, weights)))
         # run_scf also solves for the first empty band to check the gap.
@@ -74,6 +73,13 @@ class FiniteDisplacements:
                         smearing_method="fixed", nbands=max(g.counts)*n, ecutrho=g.cutoff,
                         pseudo_rcut=g.rcut, scf_thr=scf_tol, scf_nmax=maxiter, mixing_beta=mixing)
         controls.update(zip(("nx", "ny", "nz"), rep*g.mesh))
+        if g.functional == "pbe0":
+            controls["exx_fock_alpha"] = g.alpha
+            # Carry the resolved RI tables and screening into every refit.
+            for key in ("lcao_ecut", "lcao_dr", "lcao_dk", "lcao_rmax", "exx_singularity_correction",
+                        "exx_pca_threshold", "exx_cs_inv_thr", "exx_ccp_rmesh_times",
+                        "exx_c_threshold", "exx_v_threshold"):
+                controls[key] = g.exchange_input[key]
         if g.nspin == 2:
             controls["nupdown"] = n*(g.counts[0]-g.counts[1])
         if g.spinor:
@@ -88,10 +94,12 @@ class FiniteDisplacements:
             a = atoms[0]
             self.header += f"{g.symbols[a]} {g.masses[a]} {Path(path).resolve()}\n"
         self.header += "NUMERICAL_ORBITAL\n"+"".join(f"{Path(p).resolve()}\n" for p in g.orbitals)
+        if g.alpha and g.auxiliary:
+            self.header += "ABFS_ORBITAL\n"+"".join(f"{Path(p).resolve()}\n" for p in g.auxiliary)
         self.header += "LATTICE_CONSTANT\n1.0\nLATTICE_VECTORS\n"+_rows(rep[:, None]*g.lattice)
         self.header += "ATOMIC_POSITIONS\nCartesian\n"
 
-    def _local(self, u):
+    def _potentials(self, u):
         g = self.g
         stru = self.header
         for atoms in self.groups:
@@ -111,8 +119,45 @@ class FiniteDisplacements:
         v = state["local_potential_Ry"][:g.nchannels]
         # Interleaved (cell x, grid x, cell y, grid y, cell z, grid z).
         shape = np.column_stack((self.repeat, g.mesh)).ravel()
-        return v.reshape(g.nchannels, *shape).transpose(1, 3, 5, 0, 2, 4, 6).reshape(
+        local = v.reshape(g.nchannels, *shape).transpose(1, 3, 5, 0, 2, 4, 6).reshape(
             len(self.cells), g.nchannels, -1)
+        return local, self._fixed_exchange(state, u) if g.alpha else None
+
+    def _fixed_exchange(self, state, u):
+        """Project the displaced AO operator via S(u,u)^-1 S(u,0)."""
+        g, sc = self.g, self.sc
+        # The SCF groups atoms by species. Bloch folding uses cell-major order.
+        nao = len(g.ints.atoms)
+        order = np.argsort(np.concatenate([cell*nao+np.flatnonzero(g.ints.atoms == a)
+                                           for atoms in self.groups for cell in range(len(self.cells))
+                                           for a in atoms]))
+        f = state["exchange_potential_Ry"][:, order][:, :, order]
+        if not u.any():
+            return f
+        s = state["overlap"][:, order][:, :, order]
+        # For a stationary ket the mixed overlap equals S(u,u) exactly.
+        # Only the displaced columns require two-center integrals and solves.
+        t = g.tables
+        offsets = np.cumsum([0]+[len(t.orbitals[it]) for it in sc.species])
+        moved = np.flatnonzero(np.any(u.reshape(-1, 3) != 0, axis=1))
+        cols = np.concatenate([np.arange(offsets[j], offsets[j+1]) for j in moved])
+        cross = np.empty((len(s), s.shape[1], len(cols)), complex)
+        start = 0
+        for j in moved:
+            jt = sc.species[j]
+            stop = start+len(t.orbitals[jt])
+            for i, (it, site) in enumerate(zip(sc.species, (self.sites+u).reshape(-1, 3))):
+                reach = t.basis.rcut_max(it)+t.basis.rcut_max(jt)
+                r, phase = image_phases(sc.lattice, sc.sites[j]-site, reach, sc.super_k)
+                block, _ = bloch_block(t.s, t.orbitals[it], t.orbitals[jt], r, phase, gradients=False)
+                cross[:, offsets[i]:offsets[i+1], start:stop] = block
+            start = stop
+        change = np.linalg.solve(s, cross)
+        # Apply the nontrivial columns of the change of basis on both sides.
+        result = f.astype(complex, copy=True)
+        result[:, :, cols] = f @ change
+        result[:, cols, :] = change.conj().swapaxes(-1, -2) @ result
+        return result
 
     def _overlap(self, atom, shift):
         """<AO,k|beta,k> at a displaced projector centre with equilibrium AOs."""
@@ -137,12 +182,14 @@ class FiniteDisplacements:
         if u.shape != self.sites.shape or u.dtype.kind not in "fiu" or not np.isfinite(u).all():
             raise ValueError("Expected real finite displacements [cell,atom,axis]")
         if self._undistorted is None:
-            self._undistorted = self._local(np.zeros_like(self.sites))
-        local = self._local(u) - self._undistorted
+            self._undistorted = self._potentials(np.zeros_like(self.sites))
+        local0, fock0 = self._undistorted
+        local, fock = self._potentials(u)
+        local = local-local0
         local = np.einsum("tr,rsp->tsp", self.phase.conj(), local)
         # NC nonlocal terms are additive in the individual displaced centres.
         # Cross-atom screening enters through the displaced SCF above.
-        kb = np.zeros((len(self.q), *g.ints.s.shape), complex)
+        nonlocal_change = np.zeros((len(self.q), *g.ints.s.shape), complex)
         for cell, atom in np.argwhere(np.any(u != 0, axis=-1)):
             b0, _, d = g.ints.projectors[atom]
             b0 = g.ints.lift(b0)
@@ -150,14 +197,20 @@ class FiniteDisplacements:
             for t, partner in enumerate(self.partner):
                 delta = (b[partner] @ d @ b.conj().swapaxes(-1, -2)
                          - b0[partner] @ d @ b0.conj().swapaxes(-1, -2))
-                kb[t] += self.phase[t, cell].conj()*delta
+                nonlocal_change[t] += self.phase[t, cell].conj()*delta
+        if g.alpha:
+            # The local term already sums over cells. Undo the 1/N in the
+            # normalized Bloch projection for the nonlocal operator too.
+            change = fock-fock0
+            for t, partner in enumerate(self.partner):
+                nonlocal_change[t] += len(self.cells)*self.sc.unfold(change, partner)
         result = np.empty((len(self.q), *g.e.shape, g.e.shape[-1]), complex)
         for t, partner in enumerate(self.partner):
             blocks = []
             for ch, field in zip(g.channels, local[t]):
                 v = np.array([project_field(g.chi[K], field, g.chi[k], g.dv)
                               for k, K in enumerate(partner)])
-                blocks.append(ch.c[partner].conj().swapaxes(-1, -2) @ (g.ints.lift(v)+kb[t]) @ ch.c)
+                blocks.append(ch.c[partner].conj().swapaxes(-1, -2) @ (g.ints.lift(v)+nonlocal_change[t]) @ ch.c)
             result[t] = g.pack(blocks)
         return result
 
@@ -242,6 +295,9 @@ def calculate(ground, responses, **options):
     fd = FiniteDisplacements(ground, [d["q"] for d in data], **options)
     g = ground
     for i, d in enumerate(data):
+        if (str(d.get("functional", g.functional)) != g.functional
+                or float(d.get("exx_alpha", 0.)) != g.alpha):
+            raise ValueError("Inconsistent SCF functional or exchange fraction for second-order response")
         if int(d["nspin"]) != g.nspin or not np.array_equal(d["k_plus_q"], fd.partner[i]):
             raise ValueError("Incompatible spin channels or k+q partners")
         for key, value in (("k", g.k), ("k_weights", g.weights), ("band_energy_Ry", g.e),
@@ -255,7 +311,8 @@ def calculate(ground, responses, **options):
     second, first = fd.cartesian()
     g2 = _contract(second, z)
     return dict(q=fd.q, k=g.k, k_weights=g.weights, k_plus_q_qp=fd.partner[fd.plus],
-                nspin=g.nspin, band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
+                nspin=g.nspin, functional=g.functional, exx_alpha=g.alpha,
+                band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
                 supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count)

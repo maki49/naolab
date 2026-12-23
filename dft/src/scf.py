@@ -143,6 +143,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     a leading axis of length nspin (charge, x, y, z for spinors).
     return_potential adds local_potential_Ry in the same field convention,
     including local ionic, Hartree and XC contributions to the last KS solve.
+    With exact exchange it also returns the hybrid-scaled AO exchange
+    matrices (exchange_potential_Ry) and the AO metric (overlap) at each k.
     forces overrides INPUT cal_force. A converged calculation then returns
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
     exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
@@ -316,4 +318,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if return_potential:
         result["local_potential_Ry"] = (potential if comm.size == 1 else
                                         np.concatenate(comm.allgather(potential), axis=1))
+        if exchange:
+            f = sym.matrices(updated) if sym else updated
+            result["exchange_potential_Ry"] = f if g.nspin == 2 else f[0]
+            result["overlap"] = sym.matrices(orbitals.s[None])[0] if sym else orbitals.s
     return result

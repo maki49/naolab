@@ -29,6 +29,8 @@ print(state["energy_Ry"], state["eigenvalues_Ry"])
 
 ## 内存接口
 
+`run_scf(..., return_potential=True)` 返回 `local_potential_Ry`。含精确交换时另有已乘杂化比例的 AO 矩阵 `exchange_potential_Ry` 和同一组 $k$ 点上的重叠矩阵 `overlap`。它们供[二阶电子–声子有限位移](../dfpt/README.md#二阶电子声子矩阵元)在位移前后的 AO 基之间投影交换算符。计算投影前先确认 `converged`。
+
 [GW 和 BSE](../lr/BSE.md) 用 `run_scf(case, project_vxc=True)` 额外计算 `vxc_Ry`。它是最终 KS 轨道上的交换关联势对角元，包含空带，与 `eigenvalues_Ry` 的轴序相同。
 
 从 [H₃ 算例](examples/h3) 一次求得上下自旋分别有 2 条和 1 条占据带的基态，直接进行自旋守恒的 LR-TDA 和静态 DFPT。下列命令对应单进程 Python 程序。

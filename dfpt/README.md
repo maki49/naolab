@@ -114,6 +114,10 @@ $$
 
 质量和角频率取原子单位。`D2_Ry_per_bohr2[q,p,I,J,k,m,n]` 是未乘 $1/2$ 的 Hessian，`g2_Ry[q,p,nu,mu,k,m,n]` **已含 $1/2$**，任一模式被排除时置零。共线自旋在 $k$ 前另有自旋轴。`k_plus_q_qp[q,p,k]` 给出末态索引。`D_fd_Ry_per_bohr[q,I,k,m,n]` 来自同一批单坐标位移，供对照一阶 DFPT。内存接口 `dfpt.second_order.calculate(ground, responses, step=...)` 的 `responses` 依次提供各 $q$ 的 `dfpt.run.calculate` 结果，输出沿用此顺序。
 
+对闭壳层 PBE0，位移 SCF 继承原胞的交换比例、辅助基、径向网格和 RI 筛选设置。用移动 AO 的重叠 $S(u,u)$ 和交叉重叠 $S(u,0)$ 得到 $T=S(u,u)^{-1}S(u,0)$。在各超胞 $k$ 点对 $T^\dagger F(u)T-F(0)$ 解折叠，并乘回 $N$，这一项与局域势及 KB 的变化一起求差分。$F(u)$ 含交换比例。只有实际移动的 AO 列需要计算交叉重叠。此处的投影与一阶 DFPT 中扣除外侧轨道导数的约定一致。
+
+[杂化泛函回归](test/test_hybrid.py)使用四个电子 $k$ 点和两个声子 $q$ 点，检查相位、剩余超胞 $k$ 权重、二阶共轭关系和一阶导数。H₂ 上的 $\Gamma$ 点完整二阶差分另用 73 次 SCF 验证，采用上面的半格平移、$5\times10^{-4}$ Bohr 步长及 $10^{-13}$ SCF 阈值。与最大位移 $3.5\times10^{-4}$ Bohr 的独立集体位移相比，方向二阶导数最大差为 $4.27\times10^{-6}$ Ry/Bohr²。该小基组构型有虚频，仅用于方法验证。
+
 下面用仓库的 [H₂ 全带输入](../lr/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
 
 ```bash
