@@ -3,16 +3,7 @@ from itertools import product
 
 import numpy as np
 
-from ao.ri import atom_rows, bvk_mesh, fit_periodic
-
-
-def _ri_options(g, kernel):
-    inp = g.input
-    return dict(kernel=kernel, omega=float(inp["exx_erfc_omega"]) if kernel == "hse" else 0.,
-                singularity_correction=inp["exx_singularity_correction"], lcao_ecut=float(inp["lcao_ecut"]),
-                lcao_dk=float(inp["lcao_dk"]), lcao_dr=float(inp["lcao_dr"]), lcao_rmax=float(inp["lcao_rmax"]),
-                rmesh_times=float(inp["exx_ccp_rmesh_times"]), pca_threshold=float(inp["exx_pca_threshold"]),
-                cs_inv_thr=float(inp["exx_cs_inv_thr"]), auxiliary_files=g.auxiliary)
+from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options
 
 
 def spencer_integrals(g, repeat, rows, options):
@@ -45,7 +36,7 @@ def ground_exchange_blocks(g, kernel):
             for r in np.ndindex(*repeat):
                 density[i, j, r] = p[r][u, offsets[j]:offsets[j+1]]
     cs, vs, _, _ = fit_periodic(g.lattice, g.sites, g.species, g.orbital_files, repeat,
-                                _ri_options(g, kernel), g.comm)
+                                ri_options(g.input, kernel, g.auxiliary), g.comm)
     ri = PeriodicRIExchange(g.lattice, g.sites, counts, cs, vs, repeat, comm=g.comm, partitioned=True,
                             c_threshold=float(g.input["exx_c_threshold"]), v_threshold=float(g.input["exx_v_threshold"]))
     return ri.apply_exchange(density)
@@ -66,9 +57,10 @@ class PeriodicExchange:
         counts = [len(c) for c in g.channels]*nk
         inp = g.input
         # The supercell volume also gives the native nk-dependent Spencer cutoff for HF.
-        cs, vs, _, _ = generate_ri_integrals(lattice, sites, species, g.orbital_files, **_ri_options(g, kernel),
+        cs, vs, _, _ = generate_ri_integrals(lattice, sites, species, g.orbital_files,
+                                            **ri_options(inp, kernel, g.auxiliary),
                                             derivatives=False, partition=(g.comm.rank, g.comm.size))
-        layout = (dict(comm=g.comm, process_grid=g.domain.process_grid, block_size=int(inp["nb2d"]) or 8,
+        layout = (dict(comm=g.comm, process_grid=g.domain.process_grid, block_size=int(inp.get("nb2d", 0)) or 8,
                        partitioned=True) if g.comm.size > 1 else {})
         self.exchange = RIExchange(lattice, sites, counts, cs, vs, c_threshold=float(inp["exx_c_threshold"]),
                                    v_threshold=float(inp["exx_v_threshold"]), **layout)

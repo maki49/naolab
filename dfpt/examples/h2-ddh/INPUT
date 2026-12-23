@@ -1,0 +1,26 @@
+INPUT_PARAMETERS
+calculation scf
+basis_type lcao
+symmetry -1
+nspin 1
+nbands 2
+dft_functional pbe0
+smearing_method fixed
+ecutwfc 35
+nx 36
+ny 36
+nz 36
+scf_thr 1e-12
+scf_nmax 100
+mixing_beta 0.5
+pseudo_dir ../../../tests/PP_ORB
+orbital_dir ../../../tests/PP_ORB
+exx_fock_alpha 0.32
+exx_singularity_correction spencer
+exx_ccp_rmesh_times 1.5
+exx_separate_loop 0
+exx_c_threshold 0
+exx_v_threshold 0
+exx_c_grad_threshold 0
+exx_v_grad_threshold 0
+exx_dm_threshold 0

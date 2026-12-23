@@ -150,9 +150,9 @@ def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0.):
     return tuple((1-alpha)*left + right for left, right in zip(x, c))
 
 
-def pbe_derivatives(rho, sigma, libxc=None):
-    """PBE response coefficients (v_sigma, f_rhorho, f_rhosigma, f_sigmasigma)."""
-    return pbe_coefficients(rho, sigma, libxc, 2, 1e-14)[1:]
+def pbe_derivatives(rho, sigma, libxc=None, *, alpha=0.):
+    """PBE/PBE0 local response (v_sigma, f_rhorho, f_rhosigma, f_sigmasigma)."""
+    return pbe_coefficients(rho, sigma, libxc, 2, 1e-14, alpha=alpha)[1:]
 
 
 def hse_derivatives(rho, sigma, alpha, omega, libxc=None):

@@ -1,5 +1,6 @@
 """Independent phase, Coulomb and in-memory exciton symmetry checks."""
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
@@ -12,6 +13,29 @@ from lr.periodic_exchange import bvk_mesh
 
 
 class MomentumTDA(unittest.TestCase):
+    @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
+    def test_dielectric_hybrid(self):
+        from dft import run_scf
+        from lr.periodic_orbitals import PeriodicOrbitals
+
+        state = run_scf(Path(__file__).resolve().parents[2]/"dfpt/examples/h2-ddh")
+        g = PeriodicOrbitals.from_scf(state)
+        q = np.array([1/3, 0., 0.])
+        sector = FiniteQTDA(g, q)
+        self.assertEqual(sector.alpha, .32)
+        # The three eigenvalues of the +q sector of the native three-cell
+        # singlet Hamiltonian from verify_finite_q --kernels pbe0.
+        reference = [1.50995162, 1.54915131, 1.65940598]
+        for direction in (q, -q):
+            block = FiniteQTDA(g, direction)
+            self.assertIs(block.exchange, sector.exchange)
+            np.testing.assert_allclose(block.solve(3).energies_ry, reference, rtol=0, atol=2e-7)
+        for invalid in (dict(exx_erfc_alpha=.2), dict(exx_fock_alpha=1.1)):
+            with self.assertRaisesRegex(ValueError, "full-range"):
+                FiniteQTDA.from_scf({**state, **invalid}, q)
+        with self.assertRaisesRegex(ValueError, "matched hybrid"):
+            FiniteQTDA(g, q, kernel="hf")
+
     def test_shifted_coulomb_and_orbital_gauge(self):
         # Analytic plane waves. Folding the electron back into the BZ gives
         # a different reciprocal harmonic for one of the three transitions.

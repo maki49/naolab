@@ -10,7 +10,7 @@ from dfpt.test.verify_h2 import H2_EXAMPLE, scf
 from lr.finite_q import FiniteQTDA, PeriodicOrbitals
 
 
-KERNELS = ("rpa", "lda", "pbe", "hf", "hse")
+KERNELS = ("rpa", "lda", "pbe", "hf", "hse", "pbe0")
 
 
 def generate(work, abacus, pp_orb, kernel):
@@ -18,8 +18,12 @@ def generate(work, abacus, pp_orb, kernel):
     fields = read_input(sample/"INPUT")
     fields.update(pseudo_dir=pp_orb, orbital_dir=pp_orb, cal_force=0,
                   dft_functional="lda" if kernel == "rpa" else kernel)
-    if kernel in ("hf", "hse"):
+    if kernel in ("hf", "hse", "pbe0"):
         fields.update(exx_ccp_rmesh_times=1.5, exx_separate_loop=0)
+    if kernel == "pbe0":
+        # Exercise a dielectric-dependent fraction, distinct from standard PBE0.
+        fields.update(exx_fock_alpha=.32, exx_singularity_correction="spencer",
+                      exx_c_threshold=0, exx_v_threshold=0, exx_dm_threshold=0)
     stru = (sample/"STRU").read_text()
 
     def run(name, mesh, structure):

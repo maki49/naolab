@@ -11,6 +11,7 @@ import numpy as np
 
 from abacus_io import require_core_free_pseudo, save_result
 from ao import project_field
+from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
@@ -18,6 +19,10 @@ from xc.fields import LocalXC
 from lr.solvers import casida_roots
 from lr.parallel import root_call
 from lr.periodic_orbitals import PeriodicOrbitals
+
+
+HYBRIDS = ("hf", "hse", "pbe0")
+KERNELS = ("rpa", "lda", "pbe", *HYBRIDS)
 
 
 @dataclass(frozen=True)
@@ -70,12 +75,17 @@ class FiniteQTDA:
         inp = g.input
         native_lr = inp["esolver_type"] in ("ks-lr", "lr")
         self.kernel = (kernel or (inp["xc_kernel"] if native_lr else g.functional)).lower()
-        if self.kernel not in ("rpa", "lda", "pbe", "hf", "hse"):
-            raise ValueError("Select an RPA, LDA, PBE, HF or HSE kernel")
-        if self.kernel in ("hf", "hse") and g.functional != self.kernel:
+        if self.kernel not in KERNELS:
+            raise ValueError(f"Select a response kernel from {KERNELS}")
+        if self.kernel in HYBRIDS and g.functional != self.kernel:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
-        if self.kernel in ("hf", "hse") and getattr(g, "nspin", 1) == 2:
+        if self.kernel in HYBRIDS and getattr(g, "nspin", 1) == 2:
             raise ValueError("Hybrid LR currently requires a closed shell")
+        self.alpha = 0.
+        if self.kernel == "pbe0":
+            self.alpha = pbe0_fraction(inp)
+        elif self.kernel in ("hf", "hse"):
+            self.alpha = float(inp["exx_erfc_alpha"] if self.kernel == "hse" else inp["exx_fock_alpha"])
         self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
         self.fx = self.gga = self.exchange = self.xc = None
         self.spin_blocks = []
@@ -116,23 +126,26 @@ class FiniteQTDA:
         self.occ = slice(g.no-no, g.no)
         self.virt = slice(g.no, g.no+nv)
         self.gaps = g.e[self.partner, None, self.virt]-g.e[:, self.occ, None]
-        if self.xc is None and self.kernel in ("lda", "pbe", "hse"):
-            for path in g.upf:
-                require_core_free_pseudo(path)
+        if self.xc is None and self.kernel in ("lda", "pbe", "pbe0", "hse"):
+            if not hasattr(g, "nlcc"):
+                for path in g.upf:
+                    require_core_free_pseudo(path)
             rho = g.density.reshape(self.fft.phase.shape)
             if self.kernel == "lda":
                 _, self.fx = derivatives_lda(rho, libxc, order=2)
             else:
                 gamma = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=g.domain)
+                if getattr(g, "nlcc", False):
+                    core = CoreCharge(gamma, abs(np.linalg.det(g.lattice)), g.upf, g.input["pseudo_rcut"])
+                    rho = rho + core.density(g.sites, g.species)
                 self.grad0 = gamma.field((1j*gamma.g*gamma.keep[..., None])*gamma.spectrum(rho)[..., None]).real
                 sigma = np.sum(self.grad0**2, axis=-1)
                 if self.kernel == "hse":
                     self.gga = hse_derivatives(rho, sigma, float(inp["exx_erfc_alpha"]), float(inp["exx_erfc_omega"]), libxc)
                 else:
-                    self.gga = pbe_derivatives(rho, sigma, libxc)
+                    self.gga = pbe_derivatives(rho, sigma, libxc, alpha=self.alpha)
                 self.ig = 1j*self.fft.g*self.fft.keep[..., None]
-        if self.kernel in ("hf", "hse"):
-            self.alpha = float(inp["exx_erfc_alpha"] if self.kernel == "hse" else inp["exx_fock_alpha"])
+        if self.alpha:
             self.exchange = g.exchange
 
     def potential(self, density):
@@ -243,9 +256,9 @@ class FiniteQTDA:
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("case", type=Path)
+    cli.add_argument("case", type=Path, help="Scalar ABACUS SCF directory or naolab SCF NPZ")
     cli.add_argument("--q", type=reduced_coordinate, nargs=3, required=True, metavar=("Q1", "Q2", "Q3"))
-    cli.add_argument("--kernel", choices=("rpa", "lda", "pbe", "hf", "hse"))
+    cli.add_argument("--kernel", choices=KERNELS)
     cli.add_argument("--nocc", type=int)
     cli.add_argument("--nvirt", type=int)
     cli.add_argument("--nroots", type=int)
@@ -261,7 +274,13 @@ def main():
         cli.error("--groups is used with --stateid")
     if args.stateid and args.output and args.stateid.resolve() == args.output.resolve():
         cli.error("Choose distinct paths for the spectrum and the character report")
-    g = PeriodicOrbitals(args.case)
+    if args.case.is_file():
+        with np.load(args.case, allow_pickle=False) as state:
+            g = PeriodicOrbitals.from_scf(state)
+    else:
+        g = PeriodicOrbitals(args.case)
+    if g.nspin != 1:
+        cli.error("Use the Python interface for spin-resolved transitions")
     sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt, libxc=args.libxc)
     roots = sector.solve(args.nroots, tol=args.tol)
     def output():
@@ -270,6 +289,7 @@ def main():
             print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry")
         if args.output:
             save_result(args.output, dict(q=sector.q, k=g.k, k_weights=g.weights, electron_k_indices=sector.partner,
+                        kernel=sector.kernel, exx_alpha=sector.alpha,
                         occupied=np.arange(sector.occ.start, sector.occ.stop), virtual=np.arange(sector.virt.start, sector.virt.stop),
                         energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry))
         if args.stateid:

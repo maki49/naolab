@@ -1,18 +1,30 @@
 # 有限 $q$ 的 LR-TDA 与激子特征标
 
-用一次 ABACUS LCAO 基态计算不同总动量 $q$ 的电子–空穴激发。输入是闭壳层、整数占据、有带隙的标量基态。当前实现共振 TDA 块，提供 RPA（Hartree）、LDA（Slater/PZ）、PBE、HF 和 HSE 核。输出为激发能、复振幅和本征对残差。stateid 可以直接读取同次求解的数组，分析 $q$ 的小群和指定根子空间的特征标。[求解器](src/finite_q.py) · [内存适配](src/stateid_adapter.py)
+用一次 ABACUS LCAO 基态计算不同总动量 $q$ 的电子–空穴激发。输入是闭壳层、整数占据、有带隙的标量基态。当前实现共振 TDA 块，提供 RPA（Hartree）、LDA（Slater/PZ）、PBE、HF、PBE0 和 HSE 核。输出为激发能、复振幅和本征对残差。stateid 可以直接读取同次求解的数组，分析 $q$ 的小群和指定根子空间的特征标。[求解器](src/finite_q.py) · [内存适配](src/stateid_adapter.py)
 
 ## 从内存读取基态
 
-[`FiniteQTDA.from_scf(state, q)`](src/finite_q.py) 接受 [`run_scf` 返回的状态](../dft/README.md#内存接口)。同一基态算多个 $q$ 时，可先构造 `g = PeriodicOrbitals.from_scf(state)`，再调用 `FiniteQTDA(g, q)`。支持 LDA、PBE 和仅含 Hartree 核的 RPA。含 NLCC 时在价密度加芯密度上求核，激发过程中固定原子核。
+[`FiniteQTDA.from_scf(state, q)`](src/finite_q.py) 接受 [`run_scf` 返回的状态](../dft/README.md#内存接口)。同一基态算多个 $q$ 时，可先构造 `g = PeriodicOrbitals.from_scf(state)`，再调用 `FiniteQTDA(g, q)`。支持 LDA、PBE、仅含 Hartree 核的 RPA 和闭壳层 PBE0。含 NLCC 时在价密度加芯密度上求核，激发过程中固定原子核。
 
 `nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
+
+## 固定比例的介电依赖杂化泛函
+
+闭壳层全局 DDH 使用 `dft_functional pbe0` 和给定的 `exx_fock_alpha`。程序从 SCF 读取 $\alpha$，在所有 $Q$ 固定该值。局域核为 $(1-\alpha)f_x^{\rm PBE}+f_c^{\rm PBE}$，全程 Coulomb 核的 RI 交换乘一次 $\alpha$。文件和内存入口都按原生 LR 的密度和梯度计算 Libxc 二阶导数。DFPT 对基态 SCF 的分段势求导，使用基态的低密度、小梯度判据。当前没有求介电张量或对 $\alpha$ 求导。
+
+命令行也接受基态 NPZ。下例采用 $\alpha=0.32$ 的 [H₂ 输入](../dfpt/examples/h2-ddh)，与 DFPT 共用全带 KS 态。
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+.venv/bin/python -m dft dfpt/examples/h2-ddh --output h2-ddh.npz
+.venv/bin/python -m lr.finite_q h2-ddh.npz --kernel pbe0 --q 1/3 0 0 --output tda-ddh.npz
+```
 
 ## 运行
 
 以下命令使用 ABACUS 文件。
 
-基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。文件入口的 LDA、PBE 和 HSE 局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
+基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。文件入口的 LDA、PBE、PBE0 和 HSE 局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
 
 下面以岩盐 LiF 的 $4\times4\times4$ 网格为例。轨道和赝势目录采用 SG15 和 Orb-v2 的布局，可以把前两条路径改为本机的位置。只运行谱时，Python 环境需要 [pyabacus-int](../ao/README.md#安装)、NumPy、SciPy，以及对应核使用的 Libxc 或 pylri。计算特征标时再安装带有限 $q$ 支持的 stateid，本次验证使用提交 `f04ff36`。[LiF 输入](examples/lif/INPUT) · [原胞和轨道文件名](examples/lif/STRU) · [k 网格](examples/lif/KPT)
 
@@ -61,7 +73,7 @@ t_{kia}(r)=\psi_{ik}^*(r)\psi_{aK}(r),\qquad
 d_q(r)=\sum_{kia}\sqrt{w_k}\,t_{kia}(r)X_{kia}.
 $$
 
-把 $d_q=e^{i q_{\rm cart}\cdot r}\tilde d_q$ 的周期部分作 FFT。Hartree 在 Ry 中的乘子是 $8\pi/|G+q_{\rm cart}|^2$，使用基态电荷截断，只在总波矢为零时置零。非零 $q$ 的 $G=0$ 项参与计算。单重态的 Hartree 响应另乘 2。PBE/HSE 中对响应密度求梯度和对响应通量求散度都用 $i(G+q_{\rm cart})$，基态密度梯度用 $iG$。[FFT 与 Bloch 相位](../bloch.py) · [Libxc 导数](../xc/libxc.py)
+把 $d_q=e^{i q_{\rm cart}\cdot r}\tilde d_q$ 的周期部分作 FFT。Hartree 在 Ry 中的乘子是 $8\pi/|G+q_{\rm cart}|^2$，使用基态电荷截断，只在总波矢为零时置零。非零 $q$ 的 $G=0$ 项参与计算。单重态的 Hartree 响应另乘 2。PBE、PBE0 和 HSE 中对响应密度求梯度和对响应通量求散度都用 $i(G+q_{\rm cart})$，基态密度梯度用 $iG$。[FFT 与 Bloch 相位](../bloch.py) · [Libxc 导数](../xc/libxc.py)
 
 记单重态局域响应势为 $v_q[d]$。它包含上述 Hartree 项和选定泛函的绝热 XC 响应，本地密度核以 Hartree 给出时，LDA 项为 $4f_{\rm xc}(r)d_q(r)$。最终作用是
 
@@ -71,7 +83,7 @@ $$
 +\alpha(K_{\rm x}X)_{kia}.
 $$
 
-最后一项用于 HF/HSE。pyabacus 和 pylri 的实数 Γ 点交换入口作用在电子网格对应的 Born–von Kármán 超胞。把两端轨道以 $e^{2\pi i k\cdot R}/\sqrt{N_k}$ 折到超胞，构造有向的 $P=\sum_k C_{ok}^*X_k C_{vK}^T$，分别收缩实部和虚部，把同一复交换矩阵投影回 $(k,K)$。LibRI 返回的作用已含交换负号和 Ry 换算，外层乘一次杂化比例。该实现要求均匀、含 Γ 的完整直积电子网格。超胞有 $N_k N_{\rm atom}$ 个原子，AO 矩阵的每条边是 $N_k N_{\rm AO}$，这是密集 k 网格上杂化计算的主要成本。RPA/LDA/PBE 的格点作用始终在原胞中进行。[超胞交换](src/periodic_exchange.py)
+最后一项用于 HF、PBE0 和 HSE。pyabacus 和 pylri 的实数 Γ 点交换入口作用在电子网格对应的 Born–von Kármán 超胞。把两端轨道以 $e^{2\pi i k\cdot R}/\sqrt{N_k}$ 折到超胞，构造有向的 $P=\sum_k C_{ok}^*X_k C_{vK}^T$，分别收缩实部和虚部，把同一复交换矩阵投影回 $(k,K)$。LibRI 返回的作用已含交换负号和 Ry 换算，外层乘一次杂化比例。该实现要求均匀、含 Γ 的完整直积电子网格。超胞有 $N_k N_{\rm atom}$ 个原子，AO 矩阵的每条边是 $N_k N_{\rm AO}$，这是密集 k 网格上杂化计算的主要成本。RPA/LDA/PBE 的格点作用始终在原胞中进行。[超胞交换](src/periodic_exchange.py)
 
 MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何按第一原子分片，超胞 AO 矩阵按二维块循环分布。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题分批施加势，并用矩阵乘法投影得到稠密 TDA 矩阵。更大的问题按需计算矩阵向量乘。两种途径都只在本地保存格点轨道，其规模为 $N_k N_{\rm grid,local}N_{\rm bands}$。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
 
@@ -92,7 +104,7 @@ MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分�
 
 ## 超胞折叠验证
 
-独立参考是在 H₂ 三倍超胞运行原生 ABACUS v3.11.0-beta14 的 Γ 点 KS-LR/LAPACK。原胞每个 $q$ 有三个跃迁，$q=0,\pm1/3$ 的九根合起来覆盖超胞完整跃迁空间。令 $W_q=U_o^*\otimes U_v$，轨道重叠 $U$ 在两次独立 SCF 的规范间变换。除全部本征值外，还逐元素比较每个 $q$ 扇区的矩阵及 $A_{\rm sc}W_q-W_q A_q$，后者也检验扇区间的泄漏。[可重跑的折叠验证](test/verify_finite_q.py)
+独立参考是在 H₂ 三倍超胞运行原生 ABACUS 的 Γ 点 KS-LR/LAPACK。原胞每个 $q$ 有三个跃迁，$q=0,\pm1/3$ 的九根合起来覆盖超胞完整跃迁空间。令 $W_q=U_o^*\otimes U_v$，轨道重叠 $U$ 在两次独立 SCF 的规范间变换。除全部本征值外，还逐元素比较每个 $q$ 扇区的矩阵及 $A_{\rm sc}W_q-W_q A_q$，后者也检验扇区间的泄漏。[可重跑的折叠验证](test/verify_finite_q.py)
 
 | 核 | $\max\lvert A_q-W_q^\dagger A_{\rm sc}W_q\rvert$ (Ry) | 九个激发能的最大差 (Ry) |
 |---|---:|---:|
@@ -100,6 +112,7 @@ MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分�
 | LDA | $9.93\times10^{-9}$ | $4.81\times10^{-10}$ |
 | PBE | $9.88\times10^{-9}$ | $7.46\times10^{-10}$ |
 | HF | $1.99\times10^{-8}$ | $4.06\times10^{-9}$ |
+| PBE0，$\alpha=0.32$ | $1.24\times10^{-8}$ | $5.04\times10^{-9}$ |
 | HSE | $1.12\times10^{-8}$ | $1.05\times10^{-9}$ |
 
 ```bash
@@ -108,4 +121,4 @@ MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分�
 OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m lr.test.verify_finite_q --work build/h2-lr-fold --reuse
 ```
 
-两进程、每进程两线程的五种核通过相同对照。另一项解析平面波回归检验非零 $q$ 的 Coulomb 首项、跨区折回和独立轨道相位。内存接口的回归对占据/空轨道和二维简并根同时施加复数规范变换，并逐操作核对特征标。[相位与内存接口回归](test/test_finite_q.py)
+PBE0 使用 v3.11.0-beta13 本地构建，其他五种核使用 v3.11.0-beta14。双进程通过相同对照。另一项解析平面波回归检验非零 $q$ 的 Coulomb 首项、跨区折回和独立轨道相位。内存接口的回归对占据/空轨道和二维简并根同时施加复数规范变换，并逐操作核对特征标。[相位与内存接口回归](test/test_finite_q.py)
