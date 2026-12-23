@@ -299,6 +299,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                       exx_pca_threshold=g.ri["pca_threshold"], exx_cs_inv_thr=g.ri["cs_inv_thr"],
                       exx_ccp_rmesh_times=g.ri["rmesh_times"], exx_c_threshold=g.thresholds["c_threshold"],
                       exx_v_threshold=g.thresholds["v_threshold"],
+                      exx_c_grad_threshold=g.grad_thresholds["c_threshold"],
+                      exx_v_grad_threshold=g.grad_thresholds["v_threshold"],
                       auxiliary_files=np.array([str(p.resolve()) for p in g.ri["auxiliary_files"]], dtype=str))
     if g.nspin == 2:
         result.update(spin_density=out, magnetization=dv*(out[0]-out[1]).sum(),

@@ -35,6 +35,8 @@ class FiniteDisplacements:
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
                  mixing=.4, max_cells=64):
         self.g = g = ground
+        if g.alpha:
+            raise ValueError("PBE0 second derivatives require fixed-orbital Fock projection")
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
                 or not np.isfinite(q).all()):

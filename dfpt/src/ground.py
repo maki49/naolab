@@ -9,6 +9,7 @@ from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamm
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
 from ao import BlochIntegrals, TwoCenter, density_pair, project_field, sample_bloch
+from ao.ri import bvk_mesh, pbe0_fraction, ri_options
 from ao.spinor import spin_trace
 from xc.core import CoreCharge
 from xc.fields import LocalXC
@@ -32,8 +33,11 @@ class GroundState:
     def _from_memory(self, bands):
         if bands.nspin == 4 and np.max(abs(getattr(bands, "magnetization_density", 0.))) > 1e-8:
             raise ValueError("Spinor DFPT requires a nonmagnetic ground state with zero local magnetization")
-        if bands.functional not in ("lda", "pbe"):
-            raise ValueError("DFPT currently requires a semilocal ground state")
+        if bands.functional not in ("lda", "pbe", "pbe0"):
+            raise ValueError("DFPT requires LDA, PBE or closed-shell PBE0")
+        if bands.functional == "pbe0" and bands.nspin != 1:
+            raise ValueError("PBE0 DFPT requires a scalar closed shell")
+        self.exchange_input, self.auxiliary = bands.exchange, bands.auxiliary
         self.nspin, self.nlcc, self.functional = bands.nspin, bands.nlcc, bands.functional
         self.k, self.weights, self.mesh = bands.k, bands.weights, bands.mesh
         self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
@@ -46,15 +50,17 @@ class GroundState:
             self.c = self.c.reshape(len(self.k), -1, self.e.shape[-1])
 
     def _from_files(self, case):
-        self.nspin, self.nlcc, self.functional = 1, False, "lda"
+        self.nspin, self.nlcc = 1, False
         inp = read_input(case / "INPUT")
         out = case / ("OUT." + inp.get("suffix", "ABACUS"))
         fields = read_input(out / "INPUT.info")
         log = (out / "running_scf.log").read_text()
         if "#SCF IS CONVERGED#" not in log:
             raise ValueError("DFPT needs a converged SCF")
-        if (fields["basis_type"], fields["nspin"], fields["dft_functional"].lower()) != ("lcao", "1", "lda"):
-            raise ValueError("Use a scalar, closed-shell Slater/PZ LDA LCAO ground state")
+        self.functional = fields["dft_functional"].lower()
+        if (fields["basis_type"] != "lcao" or fields["nspin"] != "1"
+                or self.functional not in ("lda", "pbe", "pbe0")):
+            raise ValueError("Use a scalar, closed-shell LDA, PBE or PBE0 LCAO ground state")
         if fields["symmetry"] != "-1" and fields["gamma_only"] != "1":
             raise ValueError("Use symmetry -1 for the full k mesh")
         if (int(fields["nbspline"]) > 0 or fields["vdw_method"].lower() != "none"
@@ -75,6 +81,8 @@ class GroundState:
             charges.append(float(head["z_valence"]))
         self.charges = np.array(charges)[self.species]
         self.orbitals = [case / fields["orbital_dir"] / el["orb_file"] for el in elements]
+        self.exchange_input = fields
+        self.auxiliary = [case/el["abfs_file"] for el in elements if "abfs_file" in el]
         self.k, self.weights = read_k_mesh(out)
         self.mesh = read_charge_mesh(log)
         self.cutoff = float(fields["ecutrho"])
@@ -159,7 +167,14 @@ class GroundState:
         core = 0.
         if self.nlcc:
             core = CoreCharge(fft, self.volume, self.upf, self.rcut).density(self.sites, self.species)
-        self.xc = LocalXC(rho+core/self.nchannels, fft, self.functional, self.libxc, response=True)
+        self.alpha = pbe0_fraction(self.exchange_input) if self.functional == "pbe0" else 0.
+        if self.alpha:
+            from .exchange import Fock
+            self.period = bvk_mesh(self.k, self.weights)
+            self.ri = ri_options(self.exchange_input, self.functional, self.auxiliary)
+            self.fock = Fock(self, self.lattice, self.sites, self.species, self.k).apply(self.channels[0].p)
+        self.xc = LocalXC(rho+core/self.nchannels, fft, self.functional, self.libxc,
+                          response=True, alpha=self.alpha)
         common = ions.field.ravel() + fft.hartree(rho.sum(axis=0)).real
         self.metric_error = self.ks_error = 0.
         for ch, vxc in zip(self.channels, self.xc.v):
@@ -169,6 +184,8 @@ class GroundState:
                 local = project_field(self.chi[k], ch.v, self.chi[k], self.dv)
                 h = self.ints.t[k] + self.ints.lift(local)
                 h += self.ints.nonlocal_matrix(k)
+                if self.alpha:
+                    h += self.fock[k]
                 ch.h[k] = h
                 s = self.ints.s[k]
                 self.metric_error = max(self.metric_error, np.max(abs(c.conj().T @ s @ c - np.eye(len(c)))))

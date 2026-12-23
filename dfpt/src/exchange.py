@@ -1,0 +1,120 @@
+"""Closed-shell, static full-range Fock response in a commensurate cell."""
+import numpy as np
+
+from ao import fold_blocks
+from ao.ri import bvk_mesh, density_blocks, fit_periodic
+from .phonons import Supercell
+
+
+def _periodic(blocks, period, threshold):
+    """Like LibRI, screen after summing all images in a residue class."""
+    result = {}
+    for (i, j, r), value in blocks.items():
+        key = i, j, tuple(r % period)
+        result[key] = result[key]+value if key in result else value
+    return {key: value for key, value in result.items() if np.max(abs(value)) > threshold}
+
+
+class Fock:
+    """Unweighted, spin-summed P(k) in, alpha K[P/2] in Ry out."""
+    def __init__(self, g, lattice, sites, species, k, *, derivatives=False):
+        self.alpha, self.lattice, self.sites, self.k = g.alpha, lattice, sites, k
+        self.offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in species])
+        self.period = bvk_mesh(k, np.full(len(k), 1/len(k)))
+        self.rows = range(len(sites))
+        cs, vs, dc, dv = fit_periodic(lattice, sites, species, g.orbitals, self.period, g.ri,
+                                       None, derivatives=derivatives, rows=self.rows)
+        inp = g.exchange_input
+        ct, vt = float(inp["exx_c_threshold"]), float(inp["exx_v_threshold"])
+        self.c = _periodic(cs, self.period, ct)
+        self.v = _periodic(vs, self.period, vt)
+        self.ri = self._operator(self.c, self.v)
+        if derivatives:
+            self.dc = [_periodic(d, self.period, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
+            self.dv = [_periodic(d, self.period, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
+
+    def _operator(self, c, v):
+        from pylri import PeriodicRIExchange
+        # A derivative partition can be empty by symmetry (e.g. transverse
+        # derivatives of s-only orbitals in a linear molecule).
+        return PeriodicRIExchange(self.lattice, self.sites, np.diff(self.offsets), c, v, self.period,
+                                  partitioned=True)
+
+    def _density(self, p):
+        return dict(density_blocks(p/2, self.k, self.period, self.offsets, self.rows))
+
+    def _contract(self, ri, blocks):
+        return self.alpha*fold_blocks(ri.apply_exchange(blocks), self.lattice, self.k, self.offsets)
+
+    def apply(self, p):
+        # GMRES probes are complex and need not obey Hermiticity or time reversal.
+        d = self._density(p)
+        h = self._contract(self.ri, {k: x.real for k, x in d.items()})
+        if any(x.imag.any() for x in d.values()):
+            h += 1j*self._contract(self.ri, {k: x.imag for k, x in d.items()})
+        return h
+
+    def _real_density(self, p):
+        d = self._density(p)
+        if any(np.max(abs(x.imag)) > 1e-7 for x in d.values()):
+            raise ValueError("Static PBE0 DFPT needs a time-reversal invariant real-space density")
+        return {key: x.real for key, x in d.items()}
+
+    def force(self, p):
+        self.ri.set_derivatives(self.dc, self.dv)
+        return 2*self.alpha*self.ri.exchange_force(self._real_density(p))
+
+    def derivative(self, p, u, axis):
+        """Exact directional derivative at fixed P, for a real displacement."""
+        d = self._real_density(p)
+
+        def tangent(gradient):
+            return {(i, j, r): (u[j]-u[i])*x for (i, j, r), x in gradient[axis].items()
+                    if u[j] != u[i]}
+
+        dc, dv = tangent(self.dc), tangent(self.dv)
+        result = np.zeros_like(p, dtype=complex)
+        # The contraction is quadratic in C and linear in V. Polarization
+        # gives both dC terms exactly, without a displacement step or refit.
+        if dc:
+            for sign in (1, -1):
+                c = self.c.copy()
+                for key, value in dc.items():
+                    c[key] = c.get(key, 0.) + sign*value
+                result += sign*.5*self._contract(self._operator(c, self.v), d)
+        if dv:
+            result += self._contract(self._operator(self.c, dv), d)
+        return result
+
+
+class ExchangeResponse(Supercell):
+    """Only expand the phonon period. The remaining k mesh stays in LibRI."""
+    def __init__(self, wave):
+        g = wave.g
+        indices = np.rint(g.period*wave.q).astype(int)
+        super().__init__(g, g.period//np.gcd(g.period, indices))
+        self.partner = wave.partner
+        self.exx = Fock(g, self.lattice, self.sites, self.species, self.super_k, derivatives=True)
+        # Supercell.fold includes the supercell k weight. LibRI takes unweighted P.
+        self.p = len(self.super_k)*self.fold(g.p, np.arange(len(g.k)))
+        self.cosine = np.cos(2*np.pi*(self.cells @ wave.q))
+        self.scale = 1 if np.all(self.repeat <= 2) else 2
+        self.dual = np.linalg.solve(g.ints.s, g.fock)
+
+    def induced(self, dp):
+        p = len(self.super_k)*self.fold(dp, self.partner)
+        return self.unfold(self.exx.apply(p), self.partner)
+
+    def explicit(self, atom, axis):
+        """Moving-AO derivative and external-leg motion of the projected Fock operator."""
+        g, K = self.g, self.partner
+        u = np.zeros((len(self.cells), len(g.sites)))
+        u[:, atom] = self.cosine
+        total = self.scale*self.unfold(self.exx.derivative(self.p, u.ravel(), axis), K)
+        # The finite-basis operator is Phi S^-1 F S^-1 Phi^H. Remove the
+        # bra and ket derivatives from dF only for the fixed-orbital vertex.
+        mask = g.ints.atoms == atom
+        ket = g.ints.ds[K, axis]*mask[None, None, :]
+        bra = -g.ints.ds[:, axis]*mask[None, :, None]
+        external = bra @ self.dual + self.dual[K].conj().swapaxes(-1, -2) @ ket
+        return total, external

@@ -30,36 +30,19 @@ def folded_kpoints(kpoints, repeat):
     return np.array(reps), np.asarray(group)
 
 
-class ForceResponse:
-    """Differentiate the KS force along the DFPT tangent (R,P,W); no displaced SCF."""
-    def __init__(self, wave, max_cells=64):
-        self.wave = wave
-        self.g = g = wave.g
-        if max_cells < 1:
-            raise ValueError("Force supercell limit must be positive")
-        fractions = [Fraction(x).limit_denominator(max_cells) for x in wave.q]
-        self.repeat = np.array([x.denominator for x in fractions])
-        if (np.max(abs(wave.q-np.array([float(x) for x in fractions]))) > 2e-8
-                or prod(map(int, self.repeat)) > max_cells):
-            raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
+class Supercell:
+    """Fold density matrices and unfold operators with the same Bloch phases."""
+    def __init__(self, g, repeat):
+        self.g, self.repeat = g, repeat
         cells = np.array(list(product(*(range(n) for n in self.repeat))))
         self.cells = cells
-        self.phase = np.exp(2j*np.pi*(cells @ wave.q))
-        self.self_inverse = np.max(abs(2*wave.q-np.rint(2*wave.q))) < 2e-8
         self.sites = (g.sites[None, :, :] + (cells @ g.lattice)[:, None, :]).reshape(-1, 3)
         self.species = g.species * len(cells)
-        self.charges = np.tile(g.charges, len(cells))
         self.lattice = self.repeat[:, None]*g.lattice
-        self.mesh = tuple(self.repeat*g.mesh)
-        self.fft = FourierGrid(self.mesh, self.lattice, g.cutoff, np.zeros(3))
         # At fixed supercell k, Fourier-transform the primitive density matrix onto cell pairs.
         # Weights are embedded in the matrices, including when several supercell k points remain.
         self.super_k, self.groups = folded_kpoints(g.k, self.repeat)
         self.bloch = np.exp(2j*np.pi*(g.k @ cells.T))
-        self.p = np.array([self.fold(ch.p, np.arange(len(g.k))) for ch in g.channels])
-        self.w = np.array([self.fold(ch.w, np.arange(len(g.k))) for ch in g.channels])
-        self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
-                     if g.nlcc else None)
 
     def fold(self, blocks, partner):
         g = self.g
@@ -74,6 +57,37 @@ class ForceResponse:
             folded = np.einsum("ij,satb->siatjb", phase, block, order="C")
             result[self.groups[k]] += g.weights[k]*folded.reshape(n, n)
         return result
+
+    def unfold(self, matrices, partner):
+        """Project scalar operators onto (k+q,k), without any k weights."""
+        n = len(self.cells)
+        nao = len(self.g.ints.atoms)
+        blocks = matrices.reshape(len(self.super_k), n, nao, n, nao)
+        return np.array([np.einsum("i,iajb,j->ab", self.bloch[K].conj(), blocks[self.groups[k]],
+                                    self.bloch[k])/n for k, K in enumerate(partner)])
+
+
+class ForceResponse(Supercell):
+    """Differentiate the KS force along the DFPT tangent (R,P,W); no displaced SCF."""
+    def __init__(self, wave, max_cells=64):
+        self.wave, g = wave, wave.g
+        if max_cells < 1:
+            raise ValueError("Force supercell limit must be positive")
+        fractions = [Fraction(x).limit_denominator(max_cells) for x in wave.q]
+        repeat = np.array([x.denominator for x in fractions])
+        if (np.max(abs(wave.q-np.array([float(x) for x in fractions]))) > 2e-8
+                or prod(map(int, repeat)) > max_cells):
+            raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
+        super().__init__(g, repeat)
+        self.phase = np.exp(2j*np.pi*(self.cells @ wave.q))
+        self.self_inverse = np.max(abs(2*wave.q-np.rint(2*wave.q))) < 2e-8
+        self.charges = np.tile(g.charges, len(self.cells))
+        self.mesh = tuple(self.repeat*g.mesh)
+        self.fft = FourierGrid(self.mesh, self.lattice, g.cutoff, np.zeros(3))
+        self.p = np.array([self.fold(ch.p, np.arange(len(g.k))) for ch in g.channels])
+        self.w = np.array([self.fold(ch.w, np.arange(len(g.k))) for ch in g.channels])
+        self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
+                     if g.nlcc else None)
 
     def force(self, sites, p, w):
         g = self.g
@@ -90,13 +104,17 @@ class ForceResponse:
         ions = LocalIonicPotential(self.lattice, sites, self.species, self.mesh, g.upf,
                                    g.cutoff, pseudo_rcut=g.rcut)
         core = self.core.density(sites, self.species) if self.core is not None else 0.
-        xc = LocalXC(rho+core/g.nchannels, self.fft, g.functional, g.libxc)
+        xc = LocalXC(rho+core/g.nchannels, self.fft, g.functional, g.libxc, alpha=g.alpha)
         common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
         force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
         for vxc, dm in zip(xc.v, packed):
             force += fvl(grid, common+vxc, dm, packed=True)
         if self.core is not None:
             force += self.core.force(sites, self.species, xc.v.mean(axis=0))
+        if g.alpha:
+            from .exchange import Fock
+            exx = Fock(g, self.lattice, sites, self.species, self.super_k, derivatives=True)
+            force += exx.force(p[0]*len(self.super_k))
         return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
                                         p.sum(axis=0), w.sum(axis=0))
 

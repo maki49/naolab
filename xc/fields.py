@@ -62,8 +62,8 @@ class LocalXC:
         self.nspin = len(rho)
         self.gga = functional in ("pbe", "pbe0", "hse")
         self.kernel = None
-        if response and functional not in ("lda", "pbe"):
-            raise ValueError("LocalXC response requires LDA or PBE")
+        if response and functional not in ("lda", "pbe", "pbe0"):
+            raise ValueError("LocalXC response requires LDA, PBE or the local part of PBE0")
         if functional == "hf":
             self.eps = np.zeros_like(rho[0])
             self.v = np.zeros_like(rho)
@@ -83,7 +83,8 @@ class LocalXC:
             if response:
                 if self.gga:
                     active = (r > 1e-6) & (sigma >= 1e-10)
-                    _, _, rr, rs, ss = pbe_coefficients(abs(r), np.where(active, sigma, 0.), library, 2, 1e-10)
+                    _, _, rr, rs, ss = pbe_coefficients(abs(r), np.where(active, sigma, 0.), library, 2,
+                                                        1e-10, alpha=alpha)
                     self.kernel = (vs, rr, rs*active, ss*active)
                 else:
                     self.kernel = derivatives_lda(abs(r), library, order=2, density_cutoff=1e-10)[1]

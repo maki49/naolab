@@ -6,7 +6,8 @@ import subprocess
 
 import numpy as np
 
-from abacus_io import native_tables, read_cube, read_input, read_k_wavefunctions, read_stru, save_result
+from abacus_io import (native_tables, read_complex_matrix, read_cube, read_gamma_wavefunctions,
+                       read_input, read_k_wavefunctions, read_stru, save_result)
 from bloch import translations
 from dfpt.fields import project
 from dfpt.ground import GroundState
@@ -29,18 +30,32 @@ def scf(path, abacus, inputs):
     return out
 
 
-def generate(work, executable, pp_orb, step):
+def generate(work, executable, pp_orb, step, ddh=False):
     sample = H2_EXAMPLE
     inp = (sample/"INPUT").read_text() + f"pseudo_dir {pp_orb}\norbital_dir {pp_orb}\n"
+    if ddh:
+        inp = inp.replace("dft_functional lda", "dft_functional pbe0")
+        options = read_input(sample.parent/"h2-ddh"/"INPUT")
+        inp += "".join(f"{k} {v}\n" for k, v in options.items() if k.startswith("exx_"))
+        inp += "out_ndigits 16\n"
     structure = (sample/"STRU").read_text()
-    scf(work/"primitive", executable, dict(INPUT=inp, STRU=structure, KPT=(sample/"KPT").read_text()))
+    if ddh:
+        # Translate by half an FFT spacing. At the exact bond midpoint a
+        # finite step would cross the ground-state PBE |grad rho|^2 cutoff.
+        for x in ("3.239579014303", "4.760420985697"):
+            structure = structure.replace(x, f"{float(x)+8/(2*36):.12f}")
+    kpt = "K_POINTS\n0\nGamma\n3 1 1 0 0 0\n" if ddh else (sample/"KPT").read_text()
+    scf(work/"primitive", executable, dict(INPUT=inp, STRU=structure, KPT=kpt))
     fields = read_input(work/"primitive"/"INPUT")
     for key, value in dict(nx=108, nbands=6, out_pot="1 12", out_chg="1 12").items():
         fields[key] = value
+    if ddh:
+        fields.update(gamma_only=1, out_mat_exxk="1 16")
     input_sc = "INPUT_PARAMETERS\n" + "".join(f"{key} {val}\n" for key, val in fields.items())
     head, xyz = structure.rsplit("\n2\n", 1)
     head = head.replace("8 0 0\n", "24 0 0\n") + "\n6\n"
     positions = np.array([list(map(float, line.split()[:3])) for line in xyz.splitlines()])
+    super_kpt = "K_POINTS\n0\nGamma\n1 1 1 0 0 0\n" if ddh else "K_POINTS\n1\nDirect\n0 0 0 1\n"
     for atom in range(2):
         for axis in range(3):
             for sign in (-1, 1):
@@ -50,7 +65,7 @@ def generate(work, executable, pp_orb, step):
                     sites[2*cell+atom, axis] += sign*step*np.cos(2*np.pi*cell/3)
                 rows = "".join(" ".join(f"{x:.14f}" for x in row)+" 1 1 1\n" for row in sites)
                 scf(work/f"H{atom}{'xyz'[axis]}_{sign:+d}", executable,
-                    dict(INPUT=input_sc, STRU=head+rows, KPT="K_POINTS\n1\nDirect\n0 0 0 1\n"))
+                    dict(INPUT=input_sc, STRU=head+rows, KPT=super_kpt))
 
 
 def fixed_kb(g, lattice, ao_sites, beta_sites):
@@ -68,6 +83,22 @@ def fixed_kb(g, lattice, ao_sites, beta_sites):
     return result
 
 
+def fixed_exchange(g, lattice, equilibrium, moved, out):
+    """Project the native displaced Gamma exchange matrix onto equilibrium H 1s orbitals."""
+    def overlap(bra):
+        s = np.zeros((6, 6))
+        orbitals = g.tables.orbitals[0]
+        for i, a in enumerate(bra):
+            for j, b in enumerate(moved):
+                r = [r for _, r in translations(lattice, b-a, 2*g.basis.rcut_max())]
+                if r:
+                    s[i, j] = g.tables.s.calculate_batch(orbitals, orbitals, np.array(r), cal_grad=False)[0].sum()
+        return s
+    change = np.linalg.solve(overlap(moved), overlap(equilibrium).T)
+    fock = read_complex_matrix(out/"vexxk_nao.txt", (6, 6))
+    return change.T @ fock @ change
+
+
 def reference(work, g, wave, atom, axis, step):
     cells = np.arange(3)
     qphase = np.exp(2j*np.pi*cells/3)
@@ -80,10 +111,14 @@ def reference(work, g, wave, atom, axis, step):
         f = native_tables((out/"running_scf.log").read_text(), "TOTAL-FORCE (eV/Angstrom)", 6)[-1]
         field = read_cube(out/"pot.cube")
         density = read_cube(out/"chg.cube")
-        c, e, occ = read_k_wavefunctions(out/"wfk1_nao.txt")
         beta_sites = ao_sites.copy()
         beta_sites[atom::2, axis] += sign*step*qphase.real
         kb = fixed_kb(g, sc_lattice, ao_sites, beta_sites)
+        if g.alpha:
+            c, e, occ = read_gamma_wavefunctions(out/"wf_nao.txt")
+            kb = kb + fixed_exchange(g, sc_lattice, ao_sites, beta_sites, out)
+        else:
+            c, e, occ = read_k_wavefunctions(out/"wfk1_nao.txt")
         data.append((f*0.5291770/13.605698, field, density, (c*occ) @ c.conj().T,
                      (c*(e*occ)) @ c.conj().T, kb))
     df, dv, drho, dp, dw, dk = [(p-m)/(2*step) for m, p in zip(*data)]
@@ -100,8 +135,10 @@ def reference(work, g, wave, atom, axis, step):
     return phi, D, field, density, unfold(dp), unfold(dw)
 
 
-def check(work, step, libxc):
+def check(work, step, libxc, ddh=False):
     g = GroundState(work/"primitive", libxc)
+    if ddh and (g.functional != "pbe0" or g.alpha != .32):
+        raise ValueError("--ddh requires the PBE0 reference with exx_fock_alpha=0.32")
     q = np.array([1/3, 0., 0.])
     xyz = read_stru(work/"H0x_+1"/"STRU")["species"][0]["atom"][0]["coord"]
     if abs(xyz[0] - g.sites[0, 0] - step) > 1e-10:
@@ -161,17 +198,20 @@ def main():
     parser.add_argument("--pp-orb", type=Path, help="ABACUS tests/PP_ORB")
     parser.add_argument("--abacus", help="ABACUS executable for the reference SCFs")
     parser.add_argument("--libxc")
-    parser.add_argument("--step", type=float, default=1e-3, help="Native finite displacement in Bohr")
+    parser.add_argument("--step", type=float, help="Displacement in Bohr (LDA 0.001, DDH 0.0005)")
+    parser.add_argument("--ddh", action="store_true", help="Generate PBE0 reference with 32%% full-range exchange")
     parser.add_argument("--reuse", action="store_true", help="Check existing SCFs generated with the same step")
     args = parser.parse_args()
+    if args.step is None:
+        args.step = 5e-4 if args.ddh else 1e-3
     if not np.isfinite(args.step) or args.step <= 0:
         parser.error("--step must be positive")
     if not args.reuse:
         executable = shutil.which(args.abacus or "abacus")
         if executable is None or args.pp_orb is None:
             parser.error("Supply --abacus and --pp-orb to generate reference SCFs")
-        generate(args.work, Path(executable).resolve(), args.pp_orb.resolve(), args.step)
-    check(args.work, args.step, args.libxc)
+        generate(args.work, Path(executable).resolve(), args.pp_orb.resolve(), args.step, args.ddh)
+    check(args.work, args.step, args.libxc, args.ddh)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ class Fock:
                                      comm=orbitals.comm, partitioned=True, backend=backend,
                                      device=device if cuda_compiled else "cpu", **options, **g.thresholds)
         if g.cal_force:
-            self.ri.set_derivatives(dc, dv, **g.thresholds)
+            self.ri.set_derivatives(dc, dv, **g.grad_thresholds)
         self.gamma = orbitals.gamma
 
     def _blocks(self, component):

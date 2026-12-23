@@ -8,6 +8,37 @@
 
 内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA 与 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
 
+## 闭壳层 PBE0 和固定比例 DDH
+
+全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv/bin/python -m dft dfpt/examples/h2-ddh --output h2-ddh.npz
+.venv/bin/python -m dfpt.run h2-ddh.npz --q 1/3 0 0 --force-step 2e-5 --output q-ddh.npz
+.venv/bin/python -m lr.finite_q h2-ddh.npz --q 1/3 0 0 --kernel pbe0 --output lr-ddh.npz
+```
+
+设 $P$ 是自旋求和的 AO 密度矩阵，$K$ 含负号和 Ry 换算。基态重建加入 $F=\alpha K[P/2]$。局域核是 $(1-\alpha)f_x^{\rm PBE}+f_c^{\rm PBE}$。在[响应方程](src/response.py)中，已知项含 $\alpha (\partial_R K)[P/2]$，每次 GMRES 矩阵作用均加入 $\alpha K[\delta P/2]$。非局域响应进入 `D`，`field` 仅表示局域势。
+
+[交换模块](src/exchange.py)只显式展开 $q$ 的对角周期，保留剩余超胞 $k$ 网格及完整电子网格的 Spencer 截断体积。实部、虚部分开收缩，保留 $k+q,k$ 有向块。固定 $P$ 时记 RI 作用为 $K(C,V)$，$C$ 为拟合系数，$V$ 为辅助基度量。利用对 $C$ 的二次性和对 $V$ 的线性，有
+
+$$
+\partial_R K = \tfrac12 [K(C+\partial_R C,V)-K(C-\partial_R C,V)] + K(C,\partial_R V).
+$$
+
+这里使用解析的相对位移导数，等式不涉及数值差分步长。力常数仍沿 $(R,P,W)$ 的响应方向差分，包含两自旋的显式 RI 交换力。拟合系数、度量与各自的梯度筛选阈值均由基态传入。检验导数时建议关闭筛选，另检查有限步长是否跨过 PBE 梯度截断。
+
+固定平衡轨道的顶角采用有限 NAO 子空间中的投影算符 $\Phi S^{-1}F S^{-1}\Phi^\dagger$，$\Phi$ 的列为移动 AO。求解广义本征方程时使用完整的 $\delta F$。输出顶角时减去两侧外部轨道的移动，即 $\delta\Phi^\dagger\Phi S^{-1}F+F S^{-1}\Phi^\dagger\delta\Phi$。此定义只用基组内的交换矩阵，基组外分量需要通过基组收敛测试评估。
+
+在 H₂ 上用 $\alpha=0.32$、$q=(1/3,0,0)$，对六个位移方向分别跑两次原生三胞 SCF。`--ddh` 需要可输出 `vexxk_nao.txt` 的 ABACUS。把分子整体沿键平移半个 FFT 格距，避开键中心格点在正负位移间切换 $|\nabla\rho|^2=10^{-10}$ 的分段判据。步长 $5\times10^{-4}$ Bohr 下，固定轨道顶角、力常数和简并组耦合范数的最大差分别为 $6.84\times10^{-8}$ Ry/Bohr、$9.31\times10^{-8}$ Ry/Bohr² 和 $1.13\times10^{-8}$ Ry。[原生验收](test/verify_h2.py)直接读取位移后的交换矩阵，用双中心重叠投影到平衡轨道。另在原位置用 $2\times10^{-5}$ Bohr 检查 Γ 点响应。
+
+```bash
+.venv/bin/python -m unittest dfpt.test.test_hybrid
+.venv/bin/python -m dfpt.test.verify_h2 --ddh --abacus /path/to/abacus \
+    --pp-orb tests/PP_ORB --work build/dfpt-h2-ddh
+```
+
 ## 非磁 SOC
 
 从仓库根目录运行[全相对论 Si 算例](examples/si-soc)。它使用 $3\times1\times1$ 完整 $k$ 网格、26 个空间轨道和 52 条旋量带，其中 8 条占据。已有的 [DFT Γ 点示例](../dft/examples/si-soc) 只求了 16 条带，不能直接用于全带 DFPT。
@@ -25,7 +56,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 ## 输入与运行
 
-从 naolab 根目录运行。先按 [积分库安装说明](../ao/README.md#安装) 配置环境，并安装 [Libxc](../xc/README.md)。ABACUS 文件入口的基态使用标量、闭壳层、绝缘、总电荷为零的 Slater/PZ LDA，以及无 NLCC 的数值型模守恒 UPF2。设置 `out_wfc_lcao 1`、`nbands = nao`，使用默认的输出布局。STRU 提供质量、晶格及原子位置，INPUT.info 指定轨道和赝势目录。使用完整 $k$ 网格，每个 $k$ 都要有同权的 $k+q$ 伙伴。多 $k$ 点基态设 `symmetry -1`。$q$ 的三个分量是倒格矢分数坐标。可用 `--libxc` 指定动态库。[基态读取与一致性检查](src/ground.py)
+从 naolab 根目录运行。先按 [积分库安装说明](../ao/README.md#安装) 配置环境，并安装 [Libxc](../xc/README.md)。ABACUS 文件入口的基态使用标量、闭壳层、绝缘、总电荷为零的 Slater/PZ LDA、PBE 或 PBE0，以及无 NLCC 的数值型模守恒 UPF2。设置 `out_wfc_lcao 1`、`nbands = nao`，使用默认的输出布局。STRU 提供质量、晶格及原子位置，INPUT.info 指定轨道和赝势目录。使用完整 $k$ 网格，每个 $k$ 都要有同权的 $k+q$ 伙伴。多 $k$ 点基态设 `symmetry -1`。$q$ 的三个分量是倒格矢分数坐标。可用 `--libxc` 指定动态库。[基态读取与一致性检查](src/ground.py)
 
 对已有基态目录 `scf` 执行
 
@@ -63,7 +94,7 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 | `eigenvectors[I,nu]`、`valid_mode[nu]`、`g_Ry[nu,k,m,n]` | 每列是归一化的质量加权本征向量。角频率高于 `--frequency-floor` 的模式输出复数 $g$，其余写入 NaN。简并模按子空间比较。 |
 | `iterations`、`sternheimer_residual`、`dm_residual`、`density_residual` | 每个 $J$ 的 GMRES 次数、投影的原始 AO 方程最大残差、密度矩阵与网格密度的自洽残差。 |
 
-首版面向单进程 CPU 的小体系。电子部分按 $k$ 缓存原胞 Bloch AO 及梯度。力部分显式构造相容对角超胞的 AO 密度矩阵，矩阵大小随超胞 AO 数的平方增长。力的数值微分步长由 `--force-step` 控制，默认 $10^{-3}$ Bohr，`--max-cells` 默认 64。移位倒空间壳层的局域赝势形状因子通过当前 pyabacus 的内部函数 `ModuleGint._local_ionic._species_shells` 取得。只取 $D$ 时可直接调用 `WaveVector(GroundState(case), q).solve(atom, axis).D`，这个入口仅用原胞。当前使用绝热、零宏观电场约定，极性材料 Γ 点的方向依赖 LO–TO 极限需要另行处理。
+首版面向单进程 CPU 的小体系。电子部分按 $k$ 缓存原胞 Bloch AO 及梯度。力部分显式构造相容对角超胞的 AO 密度矩阵，矩阵大小随超胞 AO 数的平方增长。力的数值微分步长由 `--force-step` 控制，默认 $10^{-3}$ Bohr，`--max-cells` 默认 64。移位倒空间壳层的局域赝势形状因子通过当前 pyabacus 的内部函数 `ModuleGint._local_ionic._species_shells` 取得。只取 $D$ 时可直接调用 `WaveVector(GroundState(case), q).solve(atom, axis).D`，半局域泛函的这个入口仅用原胞，PBE0 另需相容超胞的 RI 收缩。当前使用绝热、零宏观电场约定，极性材料 Γ 点的方向依赖 LO–TO 极限需要另行处理。
 
 ## 二阶电子–声子矩阵元
 

@@ -174,6 +174,8 @@ class System:
                            auxiliary_files=[case/el["abfs_file"] for el in elements if "abfs_file" in el])
             self.thresholds = dict(c_threshold=float(inp.get("exx_c_threshold", 1.e-4)),
                                    v_threshold=float(inp.get("exx_v_threshold", .1)))
+            self.grad_thresholds = dict(c_threshold=float(inp.get("exx_c_grad_threshold", self.thresholds["c_threshold"])),
+                                        v_threshold=float(inp.get("exx_v_grad_threshold", self.thresholds["v_threshold"])))
 
         if inp.get("gamma_only", "0").lower() in ("1", "true", "t", ".true."):
             self.k, self.weights = np.zeros((1, 3)), np.ones(1)

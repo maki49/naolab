@@ -2,6 +2,8 @@
 
 DFT、LR 和 DFPT 共用 `xc`。[Libxc 接口](libxc.py)按 Hartree 返回能量和密度导数。[`LocalXC`](fields.py) 将能量、势和核作用换成 Ry，直接用于 SCF 和内存响应。原有[格点核收缩](response.py)仍采用 Hartree。
 
+`LocalXC(..., "pbe0", response=True, alpha=alpha)` 对基态的 $(1-\alpha)E_x^{\rm PBE}+E_c^{\rm PBE}$ 求导，沿用 SCF 判定的梯度有效区。固定 $\alpha$ 的非局域交换另在 [DFPT](../dfpt/src/exchange.py) 和[有限动量 TDA](../lr/src/finite_q.py) 中收缩。
+
 `LocalXC` 的首轴是显式自旋，`nspin 2` 的 PBE 梯度变量依次为 $\nabla n_\uparrow\cdot\nabla n_\uparrow$、$\nabla n_\uparrow\cdot\nabla n_\downarrow$ 和 $\nabla n_\downarrow\cdot\nabla n_\downarrow$。`apply` 同时收缩异自旋的二阶导数和梯度项。需要 [NLCC](core.py) 时，在上述密度中各加入一半芯密度。
 
 ## Libxc 接口

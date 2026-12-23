@@ -1,5 +1,6 @@
 """Insulating static Sternheimer response in a complete finite NAO basis."""
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
@@ -79,6 +80,11 @@ class WaveVector:
 
         self.core = CoreCharge(self.fft, ground.volume, ground.upf, ground.rcut) if ground.nlcc else None
 
+    @cached_property
+    def exchange(self):
+        from .exchange import ExchangeResponse
+        return ExchangeResponse(self) if self.g.alpha else None
+
     def density(self, dp):
         if self.g.nchannels == 1 and dp.ndim == 3:
             return self.density(dp[None])[0]
@@ -144,6 +150,10 @@ class WaveVector:
                 local = (project_field(eta_minus, ch.v, g.chi[k], g.dv)
                          + project_field(g.chi[K], ch.v, eta_plus, g.dv))
                 moving[i, k] = core - fixed[k] + g.ints.lift(local)
+        if self.exchange is not None:
+            total, external = self.exchange.explicit(atom, axis)
+            moving[0] += external
+            fixed += total - external
         n0 = self.normalize_response(basis_density)
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)
@@ -153,6 +163,8 @@ class WaveVector:
             dp = vector.reshape(rhs.shape)
             dn = self.normalize_response(self.density(dp))
             _, induced = self.response_potential(dn, 0., 0.)
+            if self.exchange is not None:
+                induced[0] += self.exchange.induced(dp[0])
             response, _, _ = self._solve_channels(induced, zero)
             return (dp - response).ravel()
 
@@ -166,6 +178,8 @@ class WaveVector:
         dp = coeff.reshape(rhs.shape)
         n = self.normalize_response(basis_density + self.density(dp))
         field, b = self.response_potential(n, ionic, fixed, dc)
+        if self.exchange is not None:
+            b[0] += self.exchange.induced(dp[0])
         updated, dw, eq_error = self._solve_channels(moving + b, s, check=True)
         dm_error = np.max(abs(updated-dp))
         n_error = np.max(abs(self.normalize_response(self.density(updated-dp))))

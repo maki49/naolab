@@ -42,6 +42,7 @@ def calculate(ground, q, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_f
                 lattice_bohr=ground.lattice, positions_bohr=ground.sites, masses_u=ground.masses,
                 atomic_symbols=ground.symbols, fft_mesh=ground.mesh, ecutrho_Ry=ground.cutoff, response_tol=tol,
                 band_energy_Ry=ground.e, nocc=ground.no, nspin=ground.nspin,
+                functional=ground.functional, exx_alpha=ground.alpha,
                 D_Ry_per_bohr=vertices.reshape(nat, 3, *vertices.shape[1:]),
                 phi_raw_Ry_per_bohr2=phi, phi_used_Ry_per_bohr2=phi_used,
                 dynamical_au=dyn, omega2_au=omega2, signed_frequency_THz=omega/(2*np.pi*time*1e12),
