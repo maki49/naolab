@@ -67,13 +67,32 @@ def sternheimer(ground, partner, h, s, *, check_residual=False):
     return p, w, residual
 
 
+class _RealSpace:
+    """Isometry from time-reversal paired density matrices to real cell blocks."""
+    def __init__(self, g):
+        self.indices = tuple(np.rint(g.k*g.period).astype(int).T % g.period[:, None])
+        self.shape = (*g.period, *g.p.shape[-2:])
+
+    def encode(self, vector):
+        cells = np.empty(self.shape, complex)
+        cells[self.indices] = vector.reshape(-1, *self.shape[-2:])
+        return np.fft.fftn(cells, axes=(0, 1, 2), norm="ortho").real.ravel()
+
+    def decode(self, vector):
+        cells = vector.reshape(self.shape)
+        return np.fft.ifftn(cells, axes=(0, 1, 2), norm="ortho")[self.indices].ravel()
+
+
 class WaveVector:
-    def __init__(self, ground, q):
+    def __init__(self, ground, q, *, real_gmres=True):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
         self.q = q - np.floor(q + 0.5)
         self.g = ground
+        self.self_inverse = np.max(abs(2*self.q-np.rint(2*self.q))) < 1e-10
+        # Closed-shell full-range exchange requires a full unshifted product mesh.
+        self.real_gmres = real_gmres and ground.alpha and self.self_inverse
         self.partner = k_partners(ground.k, ground.weights, self.q)
         self.fft = FourierGrid(ground.mesh, ground.lattice, ground.cutoff, self.q)
         self.shells = self.fft.ionic_shells(ground.upf, ground.volume, ground.rcut)
@@ -149,6 +168,53 @@ class WaveVector:
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
         return field, kb + np.array([self.project_field(v) for v in field])
 
+    def _screen(self, rhs, tol):
+        """Solve for dP, returning the induced exchange at the accepted iterate."""
+        zero = np.zeros_like(self.g.ints.s)
+        iterations = []
+        last = result = fock = None
+
+        def matvec(x, exchange):
+            nonlocal last, result, fock
+            # SciPy, the true-residual check and final assembly use the same x.
+            # Own a copy since GMRES can overwrite a work vector in place.
+            if last is not None and exchange == last[0] and np.array_equal(x, last[1]):
+                return result.copy()
+            dp = x.reshape(rhs.shape)
+            dn = self.normalize_response(self.density(dp))
+            _, induced = self.response_potential(dn, 0., 0.)
+            if exchange is not None:
+                fock = exchange(dp[0])
+                induced[0] += fock
+            response, _, _ = self._solve_channels(induced, zero)
+            last = exchange, x.copy()
+            result = (dp - response).ravel()
+            return result.copy()
+
+        def gmres(action, b, initial):
+            op = LinearOperator((b.size, b.size), matvec=action, dtype=b.dtype)
+            return solve_linear(op, b, method="gmres", initial_guess=initial,
+                                tol=tol, atol=tol*1e-3, callback=iterations.append)
+
+        b = rhs.ravel()
+        x = np.zeros_like(b)
+        if self.real_gmres:
+            space = _RealSpace(self.g)
+            full = self.exchange.real_induced
+            # Project only the real Krylov solve. Test the unprojected complex
+            # equation as well, including any leaked imaginary component.
+            def action(y):
+                return space.encode(matvec(space.decode(y), full))
+
+            y = gmres(action, space.encode(b), space.encode(x))
+            x = space.decode(y)
+            if np.linalg.norm(matvec(x, full)-b) <= tol*max(np.linalg.norm(b), 1e-3)*(1+1e-8):
+                return x.reshape(rhs.shape), fock, len(iterations)
+
+        exchange = self.exchange.induced if self.exchange is not None else None
+        x = gmres(lambda z: matvec(z, exchange), b, x)
+        return x.reshape(rhs.shape), fock, len(iterations)
+
     def solve(self, atom, axis, tol=1e-9):
         if not np.isfinite(tol) or tol <= 0:
             raise ValueError("Response tolerance must be positive and finite")
@@ -177,29 +243,14 @@ class WaveVector:
         n0 = self.normalize_response(basis_density)
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)
-        zero = np.zeros_like(s)
-
-        def matvec(vector):
-            dp = vector.reshape(rhs.shape)
-            dn = self.normalize_response(self.density(dp))
-            _, induced = self.response_potential(dn, 0., 0.)
-            if self.exchange is not None:
-                induced[0] += self.exchange.induced(dp[0])
-            response, _, _ = self._solve_channels(induced, zero)
-            return (dp - response).ravel()
-
-        iterations = []
-        op = LinearOperator((rhs.size, rhs.size), matvec=matvec, dtype=complex)
         try:
-            coeff = solve_linear(op, rhs.ravel(), method="gmres", initial_guess=np.zeros(rhs.size, dtype=rhs.dtype),
-                                 tol=tol, atol=tol*1e-3, callback=iterations.append)
+            dp, fock, iterations = self._screen(rhs, tol)
         except RuntimeError as error:
             raise RuntimeError(f"Screening failed for atom {atom}, direction {axis}: {error}") from error
-        dp = coeff.reshape(rhs.shape)
         n = self.normalize_response(basis_density + self.density(dp))
         field, b = self.response_potential(n, ionic, fixed, dc)
-        if self.exchange is not None:
-            b[0] += self.exchange.induced(dp[0])
+        if fock is not None:
+            b[0] += fock
         updated, dw, eq_error = self._solve_channels(moving + b, s, check=True)
         dm_error = np.max(abs(updated-dp))
         n_error = np.max(abs(self.normalize_response(self.density(updated-dp))))
@@ -210,4 +261,4 @@ class WaveVector:
         vertex = [ch.c[self.partner].conj().transpose(0, 2, 1) @ block @ ch.c
                   for ch, block in zip(g.channels, b)]
         return Response(g.pack(vertex), g.pack(dp), g.pack(dw), g.pack(n), g.pack(field),
-                        len(iterations), n_error, dm_error, eq_error)
+                        iterations, n_error, dm_error, eq_error)

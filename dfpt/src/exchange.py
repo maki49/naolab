@@ -101,6 +101,12 @@ class ExchangeResponse(Supercell):
         p = len(self.super_k)*self.fold(dp, self.partner)
         return self.unfold(self.exx.apply(p), self.partner)
 
+    def real_induced(self, dp):
+        """For real-space GMRES only. The folded single-spin input is real by construction."""
+        p = len(self.super_k)*self.fold(dp, self.partner)
+        h = self.exx._contract(self.exx.ri, self.exx._real_density(p))
+        return self.unfold(h, self.partner)
+
     def explicit(self, atom, axis):
         """Moving-AO derivative and external-leg motion of the projected Fock operator."""
         g, K = self.g, self.partner

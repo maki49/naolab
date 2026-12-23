@@ -3,6 +3,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -32,6 +33,7 @@ class HybridResponse(unittest.TestCase):
             GroundState.from_scf(dict(self.state, exx_fock_alpha=.25))
         q = np.array([1/3, 0., 0.])
         plus, minus = WaveVector(g, q), WaveVector(g, -q)
+        self.assertFalse(plus.real_gmres)
         x = plus.solve(1, 0, tol=1e-10)
         y = minus.solve(1, 0, tol=1e-10)
         for name in ("dp", "dw", "D"):
@@ -82,8 +84,18 @@ class HybridResponse(unittest.TestCase):
         fd = FiniteDisplacements(g, q, step=.0005, scf_tol=1e-13)
         second, first = fd.derivative(0, 0, 0)
         for i, point in enumerate(q):
-            expected = WaveVector(g, point).solve(0, 0, tol=1e-11).D
-            np.testing.assert_allclose(first[i], expected, atol=5e-7, rtol=0)
+            wave = WaveVector(g, point)
+            self.assertTrue(wave.real_gmres)
+            exchange = wave.exchange
+            with patch.object(exchange, "real_induced", wraps=exchange.real_induced) as apply:
+                actual = wave.solve(0, 0, tol=1e-11)
+            # One action per Krylov vector and one final check. Repeated residual
+            # checks and assembly must reuse the previous exchange.
+            self.assertEqual(apply.call_count, actual.iterations+1)
+            reference = WaveVector(g, point, real_gmres=False).solve(0, 0, tol=1e-11)
+            for name in ("dp", "dw", "density", "field", "D"):
+                np.testing.assert_allclose(getattr(actual, name), getattr(reference, name), atol=1e-10, rtol=0)
+            np.testing.assert_allclose(first[i], actual.D, atol=5e-7, rtol=0)
             reverse = second[i, fd.partner[i]].conj().swapaxes(-1, -2)
             np.testing.assert_allclose(second[i], reverse, atol=2e-8, rtol=0)
         self.assertGreater(np.max(abs(second)), 1.)

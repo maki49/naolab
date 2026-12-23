@@ -23,7 +23,9 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 设 $P$ 是自旋求和的 AO 密度矩阵，$K$ 含负号和 Ry 换算。基态重建加入 $F=\alpha K[P/2]$。局域核是 $(1-\alpha)f_x^{\rm PBE}+f_c^{\rm PBE}$。在[响应方程](src/response.py)中，已知项含 $\alpha (\partial_R K)[P/2]$，每次 GMRES 矩阵作用均加入 $\alpha K[\delta P/2]$。非局域响应进入 `D`，`field` 仅表示局域势。
 
-[交换模块](src/exchange.py)只显式展开 $q$ 的对角周期，保留剩余超胞 $k$ 网格及完整电子网格的 Spencer 截断体积。实部、虚部分开收缩，保留 $k+q,k$ 有向块。固定 $P$ 时记 RI 作用为 $K(C,V)$，$C$ 为拟合系数，$V$ 为辅助基度量。利用对 $C$ 的二次性和对 $V$ 的线性，有
+[交换模块](src/exchange.py)只显式展开 $q$ 的对角周期，保留剩余超胞 $k$ 网格及完整电子网格的 Spencer 截断体积。一般复算符分别收缩实部与虚部，保留 $k+q,k$ 有向块。对闭壳层混合泛函的静态扰动，若 $2q$ 是倒格矢，$\delta P(-k)=\delta P(k)^*$。默认对 $k$ 轴做酉 Fourier 变换，在实空间用实数 GMRES，每步只做一次实数交换收缩。解码后检查未投影的复方程残差，超差时用复数 GMRES 续解。`WaveVector(ground, q, real_gmres=False)` 可强制走复数路径。每个扰动内部缓存最近一次算符作用，复用相同输入的残差检查和最终诱导交换。
+
+固定 $P$ 时记 RI 作用为 $K(C,V)$，$C$ 为拟合系数，$V$ 为辅助基度量。利用对 $C$ 的二次性和对 $V$ 的线性，有
 
 $$
 \partial_R K = \tfrac12 [K(C+\partial_R C,V)-K(C-\partial_R C,V)] + K(C,\partial_R V).
