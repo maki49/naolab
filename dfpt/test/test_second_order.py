@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.constants import physical_constants
 
-from ao import density_pair, project_field, sample_bloch
+from ao.test.sampled import density_pair, project_field, sample_bloch
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.second_order import FiniteDisplacements, calculate, project_modes
@@ -22,10 +22,10 @@ class SecondOrderTest(unittest.TestCase):
     def test_tiled_basis_motion(self):
         g = self.g
         self.assertFalse(hasattr(g, "grad"))
-        chi, grad, dv = sample_bloch(g.lattice, g.sites, g.species, g.basis, g.mesh, g.k)
+        chi, grad, dv = sample_bloch(g.grid.integrator, g.k, g.grid.npoints, gradients=True)
         wave = WaveVector(g, g.k[1])
         density, ket = wave._basis_motion
-        self.assertNotIn("chi", vars(g))
+        self.assertFalse(hasattr(g, "chi"))
         for atom, axis in np.ndindex(len(g.sites), 3):
             mask = g.ints.atoms == atom
             eta = -grad[:, axis]*mask
@@ -79,7 +79,7 @@ class SecondOrderTest(unittest.TestCase):
         g = self.g
         fd = FiniteDisplacements(g, g.k, step=.002)
         second, first = fd.derivative(0, 0, 0)
-        self.assertNotIn("chi", vars(g))
+        self.assertFalse(hasattr(g, "chi"))
         self.assertEqual(fd.scf_count, 3)
         self.assertGreater(np.max(abs(second)), .1)
         for t, q in enumerate(g.k):

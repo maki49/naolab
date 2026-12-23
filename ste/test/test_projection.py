@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+from ao.test.sampled import SampledGrid
 from lr.excitons import ExcitonBasis, ExcitonSector
 from ste import carrier_densities, from_dfpt
 
@@ -16,8 +17,9 @@ class ProjectionTest(unittest.TestCase):
 
         # Two spin channels with different valence and conduction windows.
         self.k = np.arange(3)[:, None]*np.array([[1/3, 0., 0.]])
-        psi = np.linalg.qr(random((2, 3, 4, 3)))[0]
-        g = SimpleNamespace(nspin=2, k=self.k, weights=np.ones(3)/3, psi=psi, e=np.zeros((2, 3, 3)))
+        coeff = np.linalg.qr(random((2, 3, 4, 3)))[0]
+        g = SimpleNamespace(nspin=2, k=self.k, weights=np.ones(3)/3, c=coeff, e=np.zeros((2, 3, 3)),
+                            grid=SampledGrid(self.k, np.tile(np.eye(4), (3, 1, 1))))
         self.roots = []
         for i, q in enumerate(self.k):
             blocks = [(s, None, slice(0, n), slice(n, 3), None) for s, n in enumerate((1, 2))]
@@ -88,7 +90,8 @@ class ProjectionTest(unittest.TestCase):
         phase = np.exp(2j*np.pi*self.k @ cells.T)/np.sqrt(3)
         rho = np.zeros((12, 12))
         for spin, no in enumerate((1, 2)):
-            psi = self.roots[0].sector.g.psi[spin]
+            g = self.roots[0].sector.g
+            psi = g.grid.chi @ g.c[spin]
             phi = (phase[:, :, None, None]*psi[:, None]).reshape(3, 12, 3)
             wave = np.zeros_like(rho, complex)
             for Q, root in enumerate(self.roots):
@@ -113,13 +116,15 @@ class ProjectionTest(unittest.TestCase):
         def random(shape):
             return rng.normal(size=shape) + 1j*rng.normal(size=shape)
 
-        psi = np.linalg.qr(random((3, 8, 4)))[0].reshape(3, 2, 4, 4)
-        g = SimpleNamespace(nspin=4, k=self.k, weights=np.ones(3)/3, psi=psi, no=2,
+        coeff = np.linalg.qr(random((3, 8, 4)))[0].reshape(3, 2, 4, 4)
+        g = SimpleNamespace(nspin=4, k=self.k, weights=np.ones(3)/3, c=coeff, no=2,
+                            grid=SampledGrid(self.k, np.tile(np.eye(4), (3, 1, 1))),
                             e=np.tile([-2., -1., 1., 2.], (3, 1)), lattice=np.eye(3),
                             sites=np.zeros((1, 3)))
         roots = []
         cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
         phase = np.exp(2j*np.pi*self.k @ cells.T)/np.sqrt(3)
+        psi = g.grid.chi[:, None] @ g.c
         phi = (phase[:, :, None, None, None]*psi[:, None]).reshape(3, 24, 4)
         wave = np.zeros((24, 24), complex)
         for i, q in enumerate(g.k):

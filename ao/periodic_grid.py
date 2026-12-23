@@ -40,6 +40,12 @@ class _Tile:
         angle = 2*np.pi*(self.cells @ q)
         return np.cos(angle) if real else np.exp(1j*angle)
 
+    def accumulate(self, data, block, q):
+        """Apply the bra image phase before combining equal relative translations."""
+        phase = self.phases(q, real=not np.iscomplexobj(data))
+        block = phase.conj()[self.image, None]*block
+        np.add.at(data, self.indices().ravel(), block.ravel())
+
 
 class PeriodicGrid:
     """Weighted density and unweighted potential projection on a primitive grid.
@@ -177,9 +183,21 @@ class PeriodicGrid:
             b = a.T @ (a*f.real)
             if np.iscomplexobj(f) and f.imag.any():
                 b = b + 1j*(a.T @ (a*f.imag))
-            block = tile.phases(q, real).conj()[tile.image, None]*b
-            np.add.at(data, tile.indices().ravel(), block.ravel())
+            tile.accumulate(data, b, q)
         return self._fold(data*self.integrator.grid_weight)
+
+    def project_momentum(self, field, q=(0., 0., 0.)):
+        """Project (p.F + F.p)/2 from k to k+q for a full Bloch vector field."""
+        q = _transfer(q)
+        field = np.asarray(field).reshape(self.npoints, 3)
+        data = np.zeros(self.size+1, complex)
+        for tile, grad in self._sample(gradients=True):
+            derivative = np.einsum("pd,dpj->pj", field[tile.points], grad)
+            right = tile.phi.T @ derivative
+            # The image orbitals are real. The left derivative uses the
+            # very same complex field, so transpose before applying phases.
+            tile.accumulate(data, right-right.T, q)
+        return self._fold(data*(self.integrator.grid_weight/(2j)))
 
     def basis_density(self, dm, weights, q):
         """Centre derivatives for a Hermitian ground-state density per spin."""

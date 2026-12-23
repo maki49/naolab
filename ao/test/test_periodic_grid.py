@@ -6,7 +6,8 @@ import numpy as np
 from pyabacus.ModuleGint import GridIntegrator
 
 from abacus_io import load_orbitals
-from ao import PeriodicGrid, density_pair, project_field, sample_bloch
+from ao import PeriodicGrid
+from ao.test.sampled import density_pair, project_field, sample_bloch
 
 
 class PeriodicGridTest(unittest.TestCase):
@@ -23,7 +24,8 @@ class PeriodicGridTest(unittest.TestCase):
         cls.w = np.full(4, .25)
         cls.offsets = np.cumsum([0, *[len(cls.basis.orbital_indices(i)) for i in cls.species]])
         cls.args = cls.lattice, cls.sites, cls.species, cls.basis, cls.mesh
-        cls.chi, cls.grad, cls.dv = sample_bloch(*cls.args, cls.k)
+        cls.chi, cls.grad, cls.dv = sample_bloch(GridIntegrator(*cls.args), cls.k, np.prod(cls.mesh),
+                                                gradients=True)
         rng = np.random.default_rng(71)
         shape = (len(cls.k), cls.offsets[-1], cls.offsets[-1])
         cls.p = rng.normal(size=shape)+1j*rng.normal(size=shape)
@@ -34,7 +36,7 @@ class PeriodicGridTest(unittest.TestCase):
         # The last transfer has no commensurate supercell or partner mesh.
         for qx in (0., -.5, .25, -1/3, np.sqrt(2)/7):
             q = np.array([qx, 0., 0.])
-            left = sample_bloch(*self.args, self.k+q, gradients=False)[0]
+            left = sample_bloch(grid.integrator, self.k+q, grid.npoints)[0]
             weights = np.array([.12, .19, .45, .24])
             rho = sum(w*density_pair(a, p, b) for w, a, p, b in zip(weights, left, self.p, self.chi))
             v = np.array([project_field(a, self.f, b, self.dv) for a, b in zip(left, self.chi)])
@@ -46,6 +48,18 @@ class PeriodicGridTest(unittest.TestCase):
                                        np.einsum("k,kij,kij->", weights, self.p.conj(), h), atol=2e-12, rtol=0)
         with self.assertRaises(ValueError):
             grid.density(self.p, self.w, q, real=True)
+
+    def test_momentum_projection(self):
+        grid = PeriodicGrid(GridIntegrator(*self.args), self.mesh, self.k, self.offsets)
+        field = np.column_stack([self.f, np.roll(self.f, 1), self.f.conj()])
+        for q in ([0., 0., 0.], [-.5, 0., 0.], [.25, -.1, .3]):
+            left, grad, _ = sample_bloch(grid.integrator, self.k+q, grid.npoints, gradients=True)
+            ref = np.zeros_like(self.p)
+            for k, d in np.ndindex(len(self.k), 3):
+                ref[k] += project_field(left[k], field[:, d], self.grad[k, d], self.dv)
+                ref[k] -= project_field(grad[k, d], field[:, d], self.chi[k], self.dv)
+            np.testing.assert_allclose(grid.project_momentum(field, q), ref/(2j), atol=2e-12, rtol=0)
+        self.assertIsNone(grid._tiles)
 
     def test_grid_slices_and_no_cache(self):
         full = PeriodicGrid(GridIntegrator(*self.args), self.mesh, self.k, self.offsets)

@@ -116,6 +116,7 @@ class TestGW(unittest.TestCase):
         cls.gw = cls.model.g0w0()
 
     def test_vxc_and_exchange(self):
+        from ao.test.sampled import sample_psi
         from lr.periodic_orbitals import PeriodicOrbitals
         from xc.fields import LocalXC
 
@@ -124,7 +125,7 @@ class TestGW(unittest.TestCase):
         # density is renormalized after quadrature, unlike each orbital.
         g = PeriodicOrbitals.from_scf(state)
         v = LocalXC(g.spin_density, None, "lda", os.getenv("LIBXC")).v.ravel()
-        diag = g.dv*g.domain.sum(np.einsum("kpj,p->kj", abs(g.psi)**2, v))
+        diag = g.dv*g.domain.sum(np.einsum("kpj,p->kj", abs(sample_psi(g))**2, v))
         np.testing.assert_allclose(diag, state["vxc_Ry"], atol=1e-9, rtol=0.)
         b = model.products[:, :, :, :model.no]
         x = -np.einsum("klijP,klPQ,klijQ->ki", b.conj(), model.vq[model.transfer], b)/model.nk

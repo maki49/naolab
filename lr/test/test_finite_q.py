@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 
+from ao.test.sampled import SampledGrid, sample_psi
 from lr.domain import GridDomain, collective_roots
 from lr.finite_q import FiniteQTDA, TDARoots
 from lr.parallel import get_comm
@@ -23,10 +24,10 @@ class MomentumTDA(unittest.TestCase):
         sector = FiniteQTDA(g, [.5, 0., 0.], nocc=2, nvirt=3)
         x = rng.normal(size=sector.gaps.size)+1j*rng.normal(size=sector.gaps.size)
         y = sector.apply(x)
-        self.assertNotIn("psi", vars(g))
+        self.assertFalse(hasattr(g, "psi"))
         # Build the same local action directly from band orbitals. The two
         # windows have unequal sizes so a transposed transition fails here.
-        psi, occ, virt = g.psi, sector.occ, sector.virt
+        psi, occ, virt = sample_psi(g), sector.occ, sector.virt
         pair = x.reshape(sector.gaps.shape)
         rho = sum(sector.sqrtw[k]*np.einsum("pi,ia,pa->p", psi[k, :, occ].conj(), pair[k],
                                             psi[K, :, virt]) for k, K in enumerate(sector.partner))
@@ -35,13 +36,13 @@ class MomentumTDA(unittest.TestCase):
                           (field[:, None]*psi[K, :, virt].conj())) for k, K in enumerate(sector.partner)])
         np.testing.assert_allclose(y, sector.gaps.ravel()*x+g.domain.sum(local).ravel(), atol=2e-11, rtol=0)
 
-    def test_small_local_solve_is_lazy(self):
+    def test_small_local_solve_without_sampled_orbitals(self):
         from dft import run_scf
 
         state = run_scf(Path(__file__).resolve().parents[1]/"examples/bse_h2")
         sector = FiniteQTDA.from_scf(state, [1/3, 0., 0.])
         sector.solve(2)
-        self.assertNotIn("psi", vars(sector.g))
+        self.assertFalse(hasattr(sector.g, "psi"))
 
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
     def test_partial_period_against_full_bvk(self):
@@ -125,10 +126,11 @@ class MomentumTDA(unittest.TestCase):
         x = np.broadcast_to(x[:, None, None], (len(x), *mesh[1:])).ravel()
         wave = k[:, 0, None] + [0., 1.]
         phases = np.exp(1j*np.array([[.24, -.7], [1.34, -.4], [.83, .18]]))
-        psi = np.exp(2j*np.pi*x[None, :, None]*wave[:, None, :])*phases[:, None, :]/length**1.5
+        chi = np.exp(2j*np.pi*x[None, :, None]*wave[:, None, :])/length**1.5
         g = SimpleNamespace(k=k, weights=np.full(3, 1/3), lattice=np.eye(3)*length, mesh=mesh,
                             domain=domain, comm=comm, dv=length**3/np.prod(mesh), cutoff=12., no=1,
-                            input={"esolver_type": "ksdft"}, functional="lda", psi=psi,
+                            input={"esolver_type": "ksdft"}, functional="lda", c=phases[:, None, :]*np.eye(2),
+                            grid=SampledGrid(k, chi, length**3/np.prod(mesh)),
                             e=np.array([[-1., 1.5], [-.7, 1.2], [-.4, .8]]))
         for q, partner in ((1/3, [1, 2, 0]), (-1/3, [2, 0, 1]), (4/3, [1, 2, 0])):
             sector = FiniteQTDA(g, [q, 0, 0], kernel="rpa")

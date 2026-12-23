@@ -1,8 +1,7 @@
-"""Primitive-cell AO samples and Fourier fields for a scalar perturbation at q."""
+"""Primitive-cell Fourier fields for a scalar perturbation at q."""
 import numpy as np
 from pyabacus.ModuleGint._local_ionic import _species_shells
 
-from ao.grid import bloch_tiles, density_pair, project_field as project, sample_bloch
 from bloch import FourierGrid as BlochGrid
 
 

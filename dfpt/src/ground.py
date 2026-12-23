@@ -9,7 +9,7 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
-from ao import BlochIntegrals, PeriodicGrid, TwoCenter, sample_bloch
+from ao import BlochIntegrals, PeriodicGrid, TwoCenter
 from ao.ri import bvk_mesh, pbe0_fraction, ri_options
 from ao.spinor import spin_trace
 from xc.core import CoreCharge
@@ -130,12 +130,6 @@ class GroundState:
             reversed_p = np.block([[pk[n:, n:], -pk[n:, :n]], [-pk[:n, n:], pk[:n, :n]]]).conj()
             if not np.allclose(p[hits[0]], reversed_p, rtol=1e-7, atol=1e-8):
                 raise ValueError("Spinor DFPT requires a time-reversal invariant occupied subspace")
-
-    @cached_property
-    def chi(self):
-        """Dense reference orbitals, only for callers explicitly requesting them."""
-        return sample_bloch(self.lattice, self.sites, self.species, self.basis,
-                            self.mesh, self.k, gradients=False)[0]
 
     @cached_property
     def local_ket(self):

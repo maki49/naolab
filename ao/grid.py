@@ -1,4 +1,4 @@
-"""Local fields in the AO basis, using native real Gint or sampled Bloch orbitals."""
+"""Local fields in the AO basis using native real Gint."""
 import numpy as np
 
 
@@ -113,41 +113,3 @@ def fvl(grid, field, dm, *, offsets=None, packed=False):
     if hasattr(grid, "basis_force"):
         return grid.basis_force(field, dm)
     return grid.cal_gint_fvl(field, pack_density(grid, dm, offsets))
-
-
-def bloch_tiles(grid, kpoints, *, gradients=False):
-    """Yield local native AO samples summed over images with the ABACUS cell phase."""
-    for tile in grid.tiles(512, gradients=gradients):
-        size = tile.points.stop-tile.points.start
-        chi = np.zeros((len(kpoints), size, grid.nao), complex)
-        grad = np.zeros((len(kpoints), 3, size, grid.nao), complex) if gradients else None
-        for image in tile.images:
-            phase = np.exp(2j*np.pi*(kpoints @ image.translation))
-            chi[:, :, image.orbitals] += phase[:, None, None]*image.values
-            if gradients:
-                grad[:, :, :, image.orbitals] += phase[:, None, None, None]*image.gradients
-        yield tile.points, chi, grad
-
-
-def sample_bloch(lattice, sites, species, basis, mesh, kpoints, *, gradients=True):
-    """Sample Bloch AOs on the whole mesh. Return None for gradients if omitted."""
-    from pyabacus.ModuleGint import GridIntegrator
-
-    grid = GridIntegrator(lattice, sites, species, basis, mesh)
-    chi = np.empty((len(kpoints), np.prod(mesh), grid.nao), complex)
-    grad = np.empty((len(kpoints), 3, np.prod(mesh), grid.nao), complex) if gradients else None
-    for points, values, derivatives in bloch_tiles(grid, kpoints, gradients=gradients):
-        chi[:, points] = values
-        if gradients:
-            grad[:, :, points] = derivatives
-    return chi, grad, grid.grid_weight
-
-
-def project_field(bra, field, ket, weight):
-    """Return <bra,K|field_q|ket,k> from cell samples, including their full Bloch phases."""
-    return weight * (bra.conj().T @ (np.asarray(field).reshape(-1, 1) * ket))
-
-
-def density_pair(left, dm, right):
-    """Pointwise diagonal of left @ dm @ right^H on this grid slice."""
-    return np.einsum("pi,pi->p", left @ dm, right.conj())

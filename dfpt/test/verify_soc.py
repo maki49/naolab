@@ -7,8 +7,8 @@ import numpy as np
 from pyabacus.ModuleGint import LocalIonicPotential
 
 from abacus_io import read_input, read_stru
-from ao import project_field
 from ao.spinor import spin_diagonal
+from ao.test.sampled import project_field, sample_bloch
 from ao.two_center import bloch_block, image_phases
 from bloch import FourierGrid
 from dfpt.ground import GroundState
@@ -94,7 +94,8 @@ def check(case, step, upf):
     def component(x):
         return (2/3)*phase @ x.reshape(3, -1)
 
-    u = np.array([spin_diagonal(np.kron(np.exp(2j*np.pi*k[0]*cells)[:, None], np.eye(g.chi.shape[-1])))
+    chi = sample_bloch(g.grid.integrator, g.k, g.grid.npoints)[0]
+    u = np.array([spin_diagonal(np.kron(np.exp(2j*np.pi*k[0]*cells)[:, None], np.eye(chi.shape[-1])))
                   for k in g.k])/np.sqrt(3)
     def unfold(matrix):
         return 2*u[wave.partner].conj().swapaxes(-1, -2) @ matrix @ u
@@ -102,7 +103,7 @@ def check(case, step, upf):
     field = component(dv)
     b = (fixed_kb(g, wave.partner, step) - fixed_kb(g, wave.partner, -step))/(2*step)
     for k, K in enumerate(wave.partner):
-        b[k] += spin_diagonal(project_field(g.chi[K], field, g.chi[k], g.dv))
+        b[k] += spin_diagonal(project_field(chi[K], field, chi[k], g.dv))
     vertex = g.c[wave.partner].conj().swapaxes(-1, -2) @ b @ g.c
     for name, value, reference, tol in (
             ("P", response.dp, unfold(dp), 1e-6), ("W", response.dw, unfold(dw), 1e-6),

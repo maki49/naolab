@@ -51,38 +51,28 @@ def _phase(g, q):
     return np.exp(-2j*np.pi*(q[0]*x + q[1]*y + q[2]*z)).ravel()
 
 
+def _ks_vertex(g, minus, matrix):
+    """Transform the local AO contribution to KS pairs before the MPI sum."""
+    return g.domain.sum(g.c[minus].conj().swapaxes(-1, -2) @ matrix @ g.c)
+
+
 def density_vertex(g, q):
     """Project exp(-iq.r) onto all KS pairs, with bra at [k-q]."""
     _singlet(g)
     q = _vector(q, "momentum", real=True)
     minus = k_partners(g.k, g.weights, -q)
-    phase = _phase(g, q)
-    p = np.empty((len(g.k), g.e.shape[1], g.e.shape[1]), complex)
-    for k, K in enumerate(minus):
-        p[k] = g.psi[K].conj().T @ (phase[:, None]*g.psi[k])
-    return g.domain.sum(p)*g.dv
+    return _ks_vertex(g, minus, g.grid.project(_phase(g, q), -q))
 
 
 def kinetic_vertex(g, q, field):
     """Integrate {p,F}/2 for a local emission field F, including its Bloch phase."""
-    from ao import bloch_tiles
-
     _singlet(g)
     q = _vector(q, "momentum", real=True)
     minus = k_partners(g.k, g.weights, -q)
-    nk, nr, nb = g.psi.shape
     field = np.asarray(field)
-    if field.shape != (nr, 3) or not np.isfinite(field).all():
+    if field.shape != (g.grid.npoints, 3) or not np.isfinite(field).all():
         raise ValueError("Expected field[local grid point, xyz]")
-    p = np.zeros((nk, nb, nb), complex)
-    for points, _, grad in bloch_tiles(g.grid_integrator(), g.k, gradients=True):
-        f = field[points]
-        for k, K in enumerate(minus):
-            ket, bra = g.psi[k, points], g.psi[K, points]
-            right = np.einsum("pd,dpj->pj", f, grad[k] @ g.c[k])
-            left = np.einsum("pd,dpi->pi", f, (grad[K] @ g.c[K]).conj())
-            p[k] += bra.conj().T @ right - left.T @ ket
-    return g.domain.sum(p)*g.dv/(2j)
+    return _ks_vertex(g, minus, g.grid.project_momentum(field, -q))
 
 
 def plane_wave_kinetic(g, q, pol):

@@ -8,8 +8,8 @@ import numpy as np
 
 from abacus_io import (native_tables, read_complex_matrix, read_cube, read_gamma_wavefunctions,
                        read_input, read_k_wavefunctions, read_stru, save_result)
+from ao.test.sampled import project_field, sample_bloch
 from bloch import translations
-from dfpt.fields import project
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.run import calculate
@@ -99,7 +99,7 @@ def fixed_exchange(g, lattice, equilibrium, moved, out):
     return change.T @ fock @ change
 
 
-def reference(work, g, wave, atom, axis, step):
+def reference(work, g, wave, atom, axis, step, chi):
     cells = np.arange(3)
     qphase = np.exp(2j*np.pi*cells/3)
     ao_sites = (g.sites + np.outer(cells, g.lattice[0])[:, None, :]).reshape(6, 3)
@@ -130,7 +130,7 @@ def reference(work, g, wave, atom, axis, step):
         return np.array([2*fourier[K].conj().T @ matrix @ fourier[k] for k, K in enumerate(wave.partner)])
     bare = unfold(dk)
     for k, K in enumerate(wave.partner):
-        bare[k] += project(g.chi[K], field, g.chi[k], g.dv)
+        bare[k] += project_field(chi[K], field, chi[k], g.dv)
     D = g.c[wave.partner].conj().transpose(0, 2, 1) @ bare @ g.c
     return phi, D, field, density, unfold(dp), unfold(dw)
 
@@ -148,13 +148,14 @@ def check(work, step, libxc, ddh=False):
     errors = {}
     def compare(key, a, b):
         errors[key] = max(errors.get(key, 0.), np.max(abs(a-b)))
+    chi = sample_bloch(g.grid.integrator, g.k, g.grid.npoints)[0]
     phi_fd = []
     vertices_fd = []
     for atom in range(2):
         for axis in range(3):
             response = wave.solve(atom, axis)
             minus = reverse.solve(atom, axis)
-            reference_phi, D, field, density, dp, dw = reference(work, g, wave, atom, axis, step)
+            reference_phi, D, field, density, dp, dw = reference(work, g, wave, atom, axis, step, chi)
             phi_fd.append(reference_phi)
             vertices_fd.append(D)
             compare("field_Ry/Bohr", response.field, field)

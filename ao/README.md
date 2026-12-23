@@ -38,7 +38,7 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 | `vlocal(grid, field)`、`dvlocal(grid, field)` | 实 $\Gamma$ 点分别返回 $\langle\mu\vert v\vert\nu\rangle$ 和 $\langle\mu\vert v\vert\nabla_{\!r}\nu\rangle$。后者求右轨道的空间导数，右轨道中心导数带负号。场本身的导数通过 `vlocal(grid, dfield)` 投影。`gamma_local_derivatives` 将这项与两侧轨道中心导数组合成完整的局域离子势 AO 导数。 |
 | `two_center_force(tables, lattice, sites, species, kpoints, p, w)` | 输入已乘权重的厄米密度矩阵与能量密度矩阵，逐块收缩 $\mathrm{Tr}[W\,\partial S-P\,\partial(T+V_{\rm nl})]$，返回各原子的双中心力（Ry/Bohr）。 |
 | `fvl(grid, field, dm)`、`density(grid, dm)` | `fvl` 直接返回各原子的 AO 基组力，单位为 Ry/Bohr（场以 Ry 计）。对有向密度矩阵，它返回两倍的右端收缩。两者都可复用 `pack_density` 得到的原生实空间块，传 `packed=True` 即可。 |
-| `project_field(bra, field, ket, weight)` | 有限 $q$ 时，传入含完整 Bloch 相位的 bra、格点场和 ket，计算 $\langle\chi_{\mu,K}\vert v_q\vert\chi_{\nu,k}\rangle$，其中 $K=[k+q]$。把 ket 换成其空间梯度即可求对应的单侧导数。`bloch_tiles` 可按当前 rank 的网格分块提供轨道值和梯度。 |
+| `PeriodicGrid.project(field, q)`、`PeriodicGrid.project_momentum(field, q)` | 分别投影局域标量场和对称化动量算符，得到 $k+q,k$ 间的 AO 矩阵。输入格点场已含完整的 Bloch 相位。 |
 
 在 `DistributedGridIntegrator` 上，`vlocal` 返回本 rank 的二维 AO 块，`density` 和 `fvl` 接受同一分布的密度矩阵，`fvl` 在积分器内部归约原子力。显式 `dvlocal` 矩阵目前使用 `GridIntegrator` 的 CPU 接口，对给定网格切片只累加该切片。[积分测试](test/verify_integrals.py)用 H 和 Si 的真实轨道检查右导数、非局域离子势、有限位移、有向力收缩和多 $k$ 密度的 Fourier 相位。
 
@@ -89,7 +89,7 @@ $$
 
 ### 有限动量的原胞积分
 
-DFPT 和有限 $Q$ TDA 共用 [`PeriodicGrid`](periodic_grid.py)。构造参数为原胞 `GridIntegrator`、本地格点盒形状、完整的分数坐标 `kpoints` 和按原子排列的 AO 偏移。`density(P, weights, q)` 返回本地格点上的完整 Bloch 场，`project(field, q)` 返回各 $k$ 上的局域算符贡献，两端依次是 $k+q$ 和 $k$。投影已含格点体积，$k$ 权重和 MPI 归并由调用方按物理量处理。
+DFPT、有限 $Q$ TDA、STE 载流子密度和 QED 光场矩阵元共用 [`PeriodicGrid`](periodic_grid.py)。构造参数为原胞 `GridIntegrator`、本地格点盒形状、完整的分数坐标 `kpoints` 和按原子排列的 AO 偏移。`density(P, weights, q)` 返回本地格点上的完整 Bloch 场，`project(field, q)` 返回各 $k$ 上的局域算符贡献，两端依次是 $k+q$ 和 $k$。投影已含格点体积，$k$ 权重和 MPI 归并由调用方按物理量处理。
 
 令 $\phi_{iT}$ 为原子 $i$ 在平移 $T$ 上的实轨道，$R=U-T$ 为两端的相对平移。格点循环前按 `block_layout` 形成
 
@@ -109,6 +109,8 @@ V_{ij}(k+q,k)&=\sum_R e^{2\pi i k\cdot R}v_{ij}(R).
 $$
 
 这里 $\phi_{iT}$ 按行排列。$\Gamma$ 点直接调用 `cal_gint_rho` 和 `cal_gint_vl`。有限动量下，`GridIntegrator.tiles()` 给出原子像的绝对平移 $T$，在每个空间小块内乘上相应相位，再合并到有向块。积分只遍历原胞一次，$N_k$ 因子留在积分外的矩阵变换里。格点映射本身不要求 $q$ 与超胞相容，实际响应求解仍需完整的 $k+q$ 伙伴。
+
+对矢量场 $\mathbf F_q$，`project_momentum` 计算 $(\mathbf p\cdot\mathbf F_q+\mathbf F_q\cdot\mathbf p)/2$。在每个格点块上，用实原子像轨道构造 $B_{ij}=\sum_r\phi_i(r)\mathbf F_q(r)\cdot\nabla\phi_j(r)$。先取 $(B-B^T)/(2i)$，再乘上与标量投影相同的相位和格点体积。两项都含同一个复场，转置时无需取共轭。完整的 Bloch AO 和 KS 波函数采样仅用于[测试对照](test/sampled.py)。
 
 不同 $q$ 共用实轨道小块，单个 `PeriodicGrid` 默认最多缓存 1 GiB 的数组，超限后逐块采样。设置 `cache_bytes=0` 关闭缓存。移动基组项的梯度始终随块释放。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
 

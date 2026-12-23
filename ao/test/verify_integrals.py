@@ -6,7 +6,8 @@ import numpy as np
 from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 
 from abacus_io import load_orbitals
-from ao.grid import density, dvlocal, fvl, gamma_local_derivatives, pack_density, project_field, sample_bloch, vlocal
+from ao.grid import density, dvlocal, fvl, gamma_local_derivatives, pack_density, vlocal
+from ao.test.sampled import project_field, sample_bloch
 from ao.two_center import BlochIntegrals, TwoCenter, nonlocal_matrices, overlap_matrices, two_center_derivatives
 from ao.velocity import core_matrices, semilocal_velocity
 
@@ -23,7 +24,7 @@ def check(pp_orb):
     tables = TwoCenter(load_orbitals(orbitals), upf)
     ints = BlochIntegrals(tables, lattice, sites, species, kpoints)
     grid = GridIntegrator(lattice, sites, species, basis, mesh)
-    chi, grad, weight = sample_bloch(lattice, sites, species, basis, mesh, kpoints)
+    chi, grad, weight = sample_bloch(grid, kpoints, np.prod(mesh), gradients=True)
     def compare(label, value, reference, atol):
         np.testing.assert_allclose(value, reference, atol=atol, rtol=0, err_msg=label)
         print(f"{label:40s} {np.max(np.abs(value-reference)):.3e}")

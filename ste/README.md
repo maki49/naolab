@@ -50,7 +50,7 @@ roots = [ExcitonSector.from_bse(g, states, 3)
          for states in gw.solve_many(qp, g.k, tda=True)]
 ```
 
-含 SOC 时，`GWScreening` 自动选择 `spinor` 通道。`ExcitonSector.from_bse` 使用一套旋量带和一组 `X[root,k,v,c]` 振幅。`PeriodicOrbitals.from_scf` 返回的 `psi` 为 `(k, 2, grid, band)`，载流子密度在每个旋量分量内先相干叠加各 $Q$ 的贡献，再对两个分量的概率求和。只做耦合投影时可将 `gw.g` 传给 `from_bse`，省去实空间采样。
+含 SOC 时，`GWScreening` 自动选择 `spinor` 通道。`ExcitonSector.from_bse` 使用一套旋量带和一组 `X[root,k,v,c]` 振幅。`PeriodicOrbitals.from_scf` 的旋量系数 `c` 形状为 `(k, 2, AO, band)`。两个旋量分量共用同一组激子振幅，计算密度时对 AO 密度矩阵的自旋指标求迹。只做耦合投影时可将 `gw.g` 传给 `from_bse`。
 
 对保持时间反演的非磁绝缘体，可将上例的输入换成 [Si SOC 全带算例](../dfpt/examples/si-soc)，让 GW–BSE 和 [DFPT](../dfpt/README.md#非磁-soc) 共用同一次 SCF 的旋量波函数。每个 $q$ 的 [`calculate`](../dfpt/src/run.py) 结果保留 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。每个矩阵元已经包含两个旋量分量，无需额外的自旋轴或简并因子。该算例的粗网格会产生负的 BSE 激发能，仅用于检验投影与自洽接口。
 
@@ -147,7 +147,18 @@ $$
 | `s.emission_ry` | $\varepsilon=E_{\rm STE}-E_{\rm dist}$，畸变构型的垂直跃迁能 |
 | `s.stokes_shift_ry(absorption_ry)` | $E_{\rm abs}-\varepsilon$。显式给定亮态吸收能以计入亮暗态能差。这里未计算发光概率或线形 |
 
-`energy_surface` 在缩放因子 $x$ 下重新对角化 $E+xV^{(1)}+x^2V^{(2)}$，返回基态弹性能和包含弹性能的最低若干条绝热势能面，按能量排序。[实空间性质](src/properties.py)中 `u[cell,atom,axis]` 使用 $-2 B_{q\nu}e_{q\nu}\exp(2\pi i q\cdot R)/N$ 乘以零点位移并求和。电子和空穴密度先把 $a_{Qn}X^{nQ}_{kvc}$ 相干叠加，再迹掉另一粒子和自旋。返回形状为 `(cell, local_grid_point)`，单位为 Bohr⁻³。完整周期的两种积分各为 1，允许格点积分误差。
+`energy_surface` 在缩放因子 $x$ 下重新对角化 $E+xV^{(1)}+x^2V^{(2)}$，返回基态弹性能和包含弹性能的最低若干条绝热势能面，按能量排序。[实空间性质](src/properties.py)中 `u[cell,atom,axis]` 使用 $-2 B_{q\nu}e_{q\nu}\exp(2\pi i q\cdot R)/N$ 乘以零点位移并求和。
+
+`carrier_densities` 将 $[X_i(k)]_{vc}=\sum_n a_{Q_i n}X^{nQ_i}_{kvc}$ 视为行标为 $v$、列标为 $c$ 的矩阵。对每个 $q=Q_i-Q_j$，电子和空穴的约化密度矩阵分别累加
+
+$$
+\begin{aligned}
+D_e(p,q)&=\sum_{i,j:\,Q_i-Q_j=q}X_i(p-Q_j)^T X_j(p-Q_j)^*,\\
+D_h(p,q)&=\sum_{i,j:\,Q_i-Q_j=q}X_j(p+q)^* X_i(p)^T .
+\end{aligned}
+$$
+
+两式左侧的第一个参数都是右端动量 $p$。用导带或价带系数构造 $C(p+q)D(p,q)C(p)^\dagger$，再由 [`PeriodicGrid.density`](../ao/README.md#有限动量的原胞积分) 收缩到原胞格点。振幅已含 $k$ 权重。各胞的密度为 $\rho(r+R)=N_Q^{-1}\sum_q e^{2\pi i q\cdot R}\rho_q(r)$，保留了不同 $Q$ 之间的干涉。共轭的一对 $q,-q$ 仅积分一侧，$2q=G$ 的项只计一次。返回形状为 `(cell, local_grid_point)`，单位为 Bohr⁻³。完整周期的两种积分各为 1，允许格点积分误差。
 
 基态弹性能保持谐性，未包含激发态相互作用核的位移导数。若每个 $Q$ 保留 $S$ 根、每个 $q$ 有 $M$ 个模，一阶和二阶稠密耦合分别占 $N^2MS^2$ 和 $N^3M^2S^2$ 个复数。每步对角化 $NS$ 维激子矩阵，启用二阶时还需求解至多 $NM$ 维的晶格方程。有限网格上的能量降低还需结合密度、位移随网格的收敛来判断是否自陷。
 

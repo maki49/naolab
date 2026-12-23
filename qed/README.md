@@ -48,6 +48,8 @@ def momentum_block(g, roots, q, omega, a0, *, ncells, nph, total_q):
 
 `vertex[k,i,j]` 为从 $|j,k\rangle$ 到 $|i,[k-q]\rangle$ 的发射矩阵元，含偏振的复共轭和空间相位，场幅在组装时乘一次。此时初态激子动量 $Q$ 变成 $[Q-q]$。同一组块也包含基态和激子的相互转换。可参照 [Troisi 等的有限动量耦合](https://www.nature.com/articles/s41467-025-67570-2) 选择可达激子态，同时检查电子网格、裸根和光子数截断的收敛。
 
+[密度和动量矩阵元](src/vertices.py)先在 [AO 层](../ao/README.md#有限动量的原胞积分)投影完整光场，再用 $C([k-q])^\dagger V_{[k-q],k}C(k)$ 变换到能带表象，并对各 MPI 分片求和。发射对应的动量转移为 $-q$。胞内场 $e^{-2\pi i q\cdot r}$ 使用未折叠的 $q$，因而 $q$ 与 $q+G$ 可有不同的矩阵元。
+
 **适用范围**　均匀模可省略 `vertex`。有限动量必须显式提供矩阵元。上例 `plane_wave_kinetic` 只算动能贡献，使用非局域赝势或交换时还需提供相应的电流修正。内置二次项采用局域最小耦合，投影 $q_\alpha-q_\beta$ 和 $q_\alpha+q_\beta$ 处的密度，包含基态背景。没有实现非局域势的二阶场导数。若输入光子频率已吸收抗磁项，需要先处理重复计数。
 
 ## 联合 Casida 响应

@@ -9,7 +9,7 @@ from pyabacus.ModuleGint import GridIntegrator
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru)
 from abacus_io.scf import SCFBands
-from ao import PeriodicGrid, bloch_tiles, overlap_matrices
+from ao import PeriodicGrid, overlap_matrices
 from lr.domain import GridDomain
 from lr.parallel import get_comm
 
@@ -149,16 +149,6 @@ class PeriodicOrbitals(ScalarOrbitals):
         slab = self.domain.real_slice[0]
         shape = (slab.stop-slab.start, *self.mesh[1:])
         return PeriodicGrid(self.grid_integrator(), shape, self.k, np.cumsum([0, *map(len, self.channels)]))
-
-    @cached_property
-    def psi(self):
-        """Sample all bands only for consumers requesting real-space orbitals."""
-        psi = np.empty((*self.c.shape[:-2], self.grid.npoints, self.c.shape[-1]), complex)
-        for points, chi, _ in bloch_tiles(self.grid.integrator, self.k):
-            if self.nspin == 4:
-                chi = chi[:, None]
-            psi[..., points, :] = chi @ self.c
-        return psi
 
     @cached_property
     def density(self):

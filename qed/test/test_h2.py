@@ -5,11 +5,13 @@ import unittest
 
 import numpy as np
 
+from ao.test.sampled import sample_bloch
+from bloch import k_partners
 from dft import run_scf
 from dft.test.verify_scf import prepare
 from lr.finite_q import FiniteQTDA, PeriodicOrbitals
 from lr.velocity import ks_velocity
-from qed import (PlaneWaveMode, dense_casida, density_m, exciton_m, finite_m,
+from qed import (PlaneWaveMode, dense_casida, density_m, density_vertex, exciton_m, finite_m,
                  optical_pairs, plane_wave_h, plane_wave_kinetic, polariton_h)
 
 
@@ -75,6 +77,25 @@ class HydrogenTest(unittest.TestCase):
         np.testing.assert_allclose(primitive, folded, atol=1e-9, rtol=0)
         np.testing.assert_allclose(primitive, [.000463337, .78921080, .79013747, .78921066,
                                               .79013733, .78921066, .79013733], atol=1e-8, rtol=0)
+
+    def test_vertices_against_sampled_bands(self):
+        g = self.primitive
+        # Keep the unreduced photon wave vector in the intra-cell phase.
+        q = np.array([2/3, 0., 0.])
+        pol = np.array([1j, 1., 0.])/np.sqrt(2)
+        minus = k_partners(g.k, g.weights, -q)
+        x = np.arange(g.mesh[0])[g.domain.real_slice[0]]/g.mesh[0]
+        phase = np.repeat(np.exp(-2j*np.pi*q[0]*x), np.prod(g.mesh[1:]))[:, None]
+        chi, grad, dv = sample_bloch(g.grid.integrator, g.k, g.grid.npoints, gradients=True)
+        psi = chi @ g.c
+        derivative = grad @ g.c[:, None]
+        bra = psi[minus].conj().swapaxes(1, 2)
+        density = bra @ (phase*psi)
+        current = sum(pol[d].conj()*(bra @ (phase*derivative[:, d])
+                      - derivative[minus, d].conj().swapaxes(1, 2) @ (phase*psi)) for d in range(3))
+        np.testing.assert_allclose(density_vertex(g, q), dv*g.domain.sum(density), atol=2e-12, rtol=0)
+        np.testing.assert_allclose(plane_wave_kinetic(g, q, pol), dv*g.domain.sum(current)/(2j),
+                                   atol=2e-12, rtol=0)
 
     def test_momentum_blocks(self):
         g = self.primitive

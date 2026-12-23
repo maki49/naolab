@@ -4,7 +4,6 @@ from fractions import Fraction
 
 import numpy as np
 
-from ao.grid import bloch_tiles
 from ao.two_center import image_phases, translations
 
 

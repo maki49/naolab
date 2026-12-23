@@ -10,7 +10,6 @@ import sys
 import numpy as np
 
 from abacus_io import require_core_free_pseudo, save_result
-from ao import project_field
 from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
@@ -170,11 +169,6 @@ class FiniteQTDA:
 
     def _density(self, x, occ, virt, spin=None):
         g = self.g
-        if not hasattr(g, "grid"):
-            # Also accept explicitly supplied orbitals without an AO basis.
-            psi = g.psi if spin is None else g.psi[spin]
-            return sum(self.sqrtw[k]*np.einsum("pa,pa->p", psi[k, :, occ].conj() @ x[k], psi[K, :, virt])
-                       for k, K in enumerate(self.partner))
         c = g.c if spin is None else g.c[spin]
         # Electron on the left. X is stored in (hole, electron) order.
         p = c[self.partner, :, virt] @ x.swapaxes(1, 2) @ c[:, :, occ].conj().swapaxes(1, 2)
@@ -182,10 +176,6 @@ class FiniteQTDA:
 
     def _project(self, field, occ, virt, spin=None):
         g = self.g
-        if not hasattr(g, "grid"):
-            psi = g.psi if spin is None else g.psi[spin]
-            return np.array([self.sqrtw[k]*project_field(psi[K, :, virt], field, psi[k, :, occ], g.dv).T
-                             for k, K in enumerate(self.partner)])
         c = g.c if spin is None else g.c[spin]
         v = g.grid.project(field, self.q)
         local = c[self.partner, :, virt].conj().swapaxes(1, 2) @ v @ c[:, :, occ]

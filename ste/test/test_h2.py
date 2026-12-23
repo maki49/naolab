@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from ao.test.sampled import sample_psi
+from bloch import k_partners
 from dfpt.ground import GroundState
 from dfpt.run import calculate
 from dfpt.second_order import FiniteDisplacements, calculate as two_phonon
@@ -47,6 +49,34 @@ class HydrogenTest(unittest.TestCase):
     def test_lda(self):
         s = self.check_solution(self.roots)
         self.assertAlmostEqual(s.energy_ry, 1.10053554, delta=2e-6)
+
+    def test_coherent_carriers_against_sampled_bands(self):
+        # A shifted, unordered k mesh. The two opposite Q sectors interfere
+        # at half a reciprocal vector, even though that sector is absent.
+        g = PeriodicOrbitals.from_scf(self.state)
+        g.k = np.array([.125, -.375, -.125, .375])[:, None]*np.array([1., 0., 0.])
+        g.weights = np.full(4, .25)
+        rng = np.random.default_rng(375)
+        g.c = rng.normal(size=(4, 2, 2))+1j*rng.normal(size=(4, 2, 2))
+        cells = np.array([[-1, 0, 0], [0, 0, 0], [2, 0, 0]])
+        a = np.array([[1j], [.5], [-.5j]])/np.sqrt(1.5)
+        roots = []
+        pairs = np.zeros((4, 4), complex)
+        for i, qx in enumerate((.25, 0., -.25)):
+            q = np.array([qx, 0., 0.])
+            partner = k_partners(g.k, g.weights, q)
+            x = rng.normal(size=4)+1j*rng.normal(size=4)
+            x /= np.linalg.norm(x)
+            channel = (0, slice(0, 1), slice(1, 2), x[None, :, None, None])
+            roots.append(ExcitonSector(g, q, partner, np.ones(1), [channel]))
+            pairs[np.arange(4), partner] = a[i, 0]*x
+        electron, hole = carrier_densities(roots, a, cells)
+        psi = sample_psi(g)
+        for j, z in enumerate(np.exp(2j*np.pi*cells @ g.k.T)):
+            e = (psi[:, :, 1].T*z) @ pairs.T
+            h = (psi[:, :, 0].T*z).conj() @ pairs
+            np.testing.assert_allclose(electron[j], (abs(e)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
+            np.testing.assert_allclose(hole[j], (abs(h)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
 
     def test_project_before_fourier(self):
         # A real potential with a mixed derivative between adjacent cells.
