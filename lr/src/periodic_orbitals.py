@@ -9,7 +9,7 @@ from pyabacus.ModuleGint import GridIntegrator
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru)
 from abacus_io.scf import SCFBands
-from ao import bloch_tiles, overlap_matrices
+from ao import PeriodicGrid, bloch_tiles, overlap_matrices
 from lr.domain import GridDomain
 from lr.parallel import get_comm
 
@@ -81,7 +81,7 @@ class ScalarOrbitals:
 
 
 class PeriodicOrbitals(ScalarOrbitals):
-    """KS data, AO metrics and sampled orbitals shared by calculations at different q."""
+    """KS data and primitive grid shared by calculations at different q."""
     def __init__(self, case, *, comm=None):
         if isinstance(case, SCFBands):
             self._from_memory(case, comm)
@@ -89,7 +89,8 @@ class PeriodicOrbitals(ScalarOrbitals):
             super().__init__(case, comm=comm)
             self.nspin = 1
             self._check_occupations()
-        self._sample()
+        self.dv = abs(np.linalg.det(self.lattice))/np.prod(self.mesh)
+        self._check_metric()
 
     @classmethod
     def from_scf(cls, state, *, comm=None):
@@ -132,16 +133,7 @@ class PeriodicOrbitals(ScalarOrbitals):
                 or np.min(self.e[:, self.no:]) <= np.max(self.e[:, :self.no])):
             raise ValueError("Save occupied and empty bands of a gapped, integer-occupied ground state")
 
-    def _sample(self):
-        domain = self.domain
-        grid = self.grid_integrator()
-        self.dv = grid.grid_weight
-        nr = (domain.real_slice[0].stop - domain.real_slice[0].start)*self.mesh[1]*self.mesh[2]
-        self.psi = np.empty((*self.c.shape[:-2], nr, self.c.shape[-1]), complex)
-        for points, chi, _ in bloch_tiles(grid, self.k):
-            if self.nspin == 4:
-                chi = chi[:, None]
-            self.psi[..., points, :] = chi @ self.c
+    def _check_metric(self):
         # Keep self.basis on its original mesh for later Gint calls.
         self.s = overlap_matrices(load_orbitals(self.orbital_files), self.lattice, self.sites, self.species, self.k)
         s = self.s[:, None] if self.nspin == 4 else self.s
@@ -153,9 +145,24 @@ class PeriodicOrbitals(ScalarOrbitals):
             raise ValueError(f"Ground-state C†SC error {err:.3g}. Check the AO basis and k mesh")
 
     @cached_property
+    def grid(self):
+        slab = self.domain.real_slice[0]
+        shape = (slab.stop-slab.start, *self.mesh[1:])
+        return PeriodicGrid(self.grid_integrator(), shape, self.k, np.cumsum([0, *map(len, self.channels)]))
+
+    @cached_property
+    def psi(self):
+        """Sample all bands only for consumers requesting real-space orbitals."""
+        psi = np.empty((*self.c.shape[:-2], self.grid.npoints, self.c.shape[-1]), complex)
+        for points, chi, _ in bloch_tiles(self.grid.integrator, self.k):
+            if self.nspin == 4:
+                chi = chi[:, None]
+            psi[..., points, :] = chi @ self.c
+        return psi
+
+    @cached_property
     def density(self):
-        rho = 2*np.einsum("k,kpi,kpi->p", self.weights, self.psi[:, :, :self.no].conj(),
-                          self.psi[:, :, :self.no]).real
+        rho = self.grid.density(self.density_matrices(), self.weights, real=True)
         return rho * (2*self.no/(self.dv*self.domain.sum(rho.sum())))
 
     @cached_property

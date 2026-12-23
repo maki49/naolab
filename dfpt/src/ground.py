@@ -1,14 +1,15 @@
 """Converged insulating, norm-conserving LCAO ground state for static DFPT."""
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from pyabacus.ModuleGint import LocalIonicPotential
+from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
-from ao import BlochIntegrals, TwoCenter, density_pair, project_field, sample_bloch
+from ao import BlochIntegrals, PeriodicGrid, TwoCenter, sample_bloch
 from ao.ri import bvk_mesh, pbe0_fraction, ri_options
 from ao.spinor import spin_trace
 from xc.core import CoreCharge
@@ -130,6 +131,16 @@ class GroundState:
             if not np.allclose(p[hits[0]], reversed_p, rtol=1e-7, atol=1e-8):
                 raise ValueError("Spinor DFPT requires a time-reversal invariant occupied subspace")
 
+    @cached_property
+    def chi(self):
+        """Dense reference orbitals, only for callers explicitly requesting them."""
+        return sample_bloch(self.lattice, self.sites, self.species, self.basis,
+                            self.mesh, self.k, gradients=False)[0]
+
+    @cached_property
+    def local_ket(self):
+        return np.stack([self.grid.ket_derivative(ch.v) for ch in self.channels])
+
     def _build(self):
         self.spinor = self.nspin == 4
         self.nchannels = 2 if self.nspin == 2 else 1
@@ -140,9 +151,10 @@ class GroundState:
         # Two-center tabulation resamples its radial functions. Keep Gint's mesh intact.
         self.tables = TwoCenter(load_orbitals(self.orbitals), self.upf, spinor=self.spinor)
         self.ints = BlochIntegrals(self.tables, self.lattice, self.sites, self.species, self.k)
-        self.chi, _, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis,
-                                            self.mesh, self.k, gradients=False)
-        if self.c.shape[-1] != self.ints.s.shape[-1] or self.chi.shape[2] != len(self.ints.atoms):
+        grid = GridIntegrator(self.lattice, self.sites, self.species, self.basis, self.mesh)
+        self.grid = PeriodicGrid(grid, self.mesh, self.k, self.ints.offsets)
+        self.dv = grid.grid_weight
+        if self.c.shape[-1] != self.ints.s.shape[-1] or grid.nao != len(self.ints.atoms):
             raise ValueError("SCF band count differs from the AO basis size")
         self.channels = []
         d = 2 if self.nspin == 1 else 1
@@ -153,8 +165,7 @@ class GroundState:
             if self.spinor:
                 self._check_time_reversal(p)
             p_charge = self.charge_matrix(p)
-            rho = sum(weight*density_pair(a, dm, a).real
-                      for weight, a, dm in zip(self.weights, self.chi, p_charge))
+            rho = self.grid.density(p_charge, self.weights, real=True)
             norm = d*n/(self.dv*rho.sum()) if n else 1.
             self.channels.append(SimpleNamespace(c=c, e=e, no=n, o=o, p=p, p_charge=p_charge, w=w, ne=d*n,
                                                  norm=norm, rho=norm*rho, ints=self.ints, degeneracy=d))
@@ -181,9 +192,9 @@ class GroundState:
         for ch, vxc in zip(self.channels, self.xc.v):
             ch.v = common + vxc.ravel()
             ch.h = np.empty_like(self.ints.s)
+            local = self.grid.project(ch.v)
             for k, c in enumerate(ch.c):
-                local = project_field(self.chi[k], ch.v, self.chi[k], self.dv)
-                h = self.ints.t[k] + self.ints.lift(local)
+                h = self.ints.t[k] + self.ints.lift(local[k])
                 h += self.ints.nonlocal_matrix(k)
                 if self.alpha:
                     h += self.fock[k]

@@ -8,7 +8,9 @@
 
 内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA 与 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
 
-基态只保留整网格的 Bloch AO 值。每个 `WaveVector` 首次求解时按格点块生成梯度，一次遍历合并所有原子和方向的基组移动密度及局域势单侧导数。后续位移和 GMRES 迭代复用这些投影，二阶有限位移仅构造基态时无需采样梯度。
+基态重建、`WaveVector` 和二阶有限位移的局域势投影共用 [原胞格点积分](../ao/README.md#有限动量的原胞积分)。$k$ 求和在格点收缩前完成，反向投影在积分后恢复各个 $k+q,k$ 块。只有显式访问 `ground.chi` 才采样完整的 Bloch AO 数组。局域格点积分不展开超胞，交换、力常数差分和二阶位移 SCF 仍沿用各自的周期。
+
+每个代表 $q$ 首次求解时按格点块生成梯度，一次遍历得到所有原子和方向的基组移动密度。对厄米基态密度矩阵，交换两端并把 $k+q$ 重标为 $k$ 后，两个导数项合为实空间密度矩阵实部的两倍，乘上移动原子像的 $q$ 相位。`cal_gint_dvlocal` 给出固定基态势下的 ket 空间导数，取负并折叠到各 $k$ 后供所有 $q$ 复用。实数 GMRES 的格点收缩只算实部，最终残差仍用复数密度和局域势投影检查。
 
 ## 晶体对称性与多个波矢
 
@@ -105,7 +107,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | --- | --- |
 | 原胞基态 | Gint 对原始轨道做格点插值。双中心表使用单独的径向函数副本构造 $S,T$ 和轨道–KB 重叠。重建密度、局域势和 $H$，检查 $C^\dagger S C$ 和 $HC-SC\varepsilon$。[基态](src/ground.py) · [双中心 Bloch 和](../ao/two_center.py) |
 | 每个原子、每个笛卡尔方向 | 移动轨道和投影子导数给出 $H^{(1)},S^{(1)}$ 中的显式项。在完整广义本征基的空带空间分别解正向和伴随 Sternheimer 方程，由两端投影及占据子空间度量项重建 $\delta P,\delta W$。GMRES 求解线性化屏蔽自洽方程。[一阶方程](src/response.py) · [响应求解器](../linalg/README.md) |
-| 固定平衡轨道顶角 | `WaveVector.response_potential` 在自洽及最终投影中共用。对 $e^{-i\mathbf q\cdot\mathbf r}\delta n$ 做 FFT，以 $8\pi/\lvert\mathbf G+\mathbf q\rvert^2$ 求解 Ry 单位的 Hartree 响应。拼合 XC、局域和非局域赝势后计算 $D=C_{k+q}^\dagger B C_k$。[复格点场](src/fields.py) · [Bloch 轨道投影](../ao/grid.py) · [算符组装](src/response.py) |
+| 固定平衡轨道顶角 | `WaveVector.response_potential` 在自洽及最终投影中共用。对 $e^{-i\mathbf q\cdot\mathbf r}\delta n$ 做 FFT，以 $8\pi/\lvert\mathbf G+\mathbf q\rvert^2$ 求解 Ry 单位的 Hartree 响应。拼合 XC、局域和非局域赝势后计算 $D=C_{k+q}^\dagger B C_k$。[复格点场](src/fields.py) · [原胞格点投影](../ao/periodic_grid.py) · [算符组装](src/response.py) |
 | 力响应与声子 | 在相容超胞内，沿一阶解给定的 $(u,\delta P,\delta W)$ 求正负步长的 KS 力，中心差分得到力常数列。每次评估包括重叠 Pulay、动能、非局域、局域势、轨道梯度、Hartree、XC 和 Ewald 贡献。质量加权后对角化，使用相同的声子本征矢收缩 $D$。[力常数与按模投影](src/phonons.py) |
 
 NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$\mathbf R$ 是整数晶胞平移。波函数规范沿用传入的基态 $C$。

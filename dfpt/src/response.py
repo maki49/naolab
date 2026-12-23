@@ -5,7 +5,6 @@ from functools import cached_property
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from ao import bloch_tiles, density_pair, project_field
 from bloch import k_partners
 from linalg import solve_linear
 from xc.core import CoreCharge
@@ -105,12 +104,11 @@ class WaveVector:
         from .exchange import ExchangeResponse
         return ExchangeResponse(self) if self.g.alpha else None
 
-    def density(self, dp):
+    def density(self, dp, *, real=False):
         if self.g.nchannels == 1 and dp.ndim == 3:
-            return self.density(dp[None])[0]
+            return self.density(dp[None], real=real)[0]
         g = self.g
-        return np.array([sum(g.weights[k]*density_pair(g.chi[K], block[k], g.chi[k])
-                             for k, K in enumerate(self.partner)) for block in g.charge_matrix(dp)])
+        return np.array([g.grid.density(block, g.weights, self.q, real=real) for block in g.charge_matrix(dp)])
 
     def normalize_response(self, density):
         if self.g.nchannels == 1 and density.ndim == 1:
@@ -130,43 +128,27 @@ class WaveVector:
 
     def project_field(self, field):
         g = self.g
-        local = np.array([project_field(g.chi[K], field, g.chi[k], g.dv) for k, K in enumerate(self.partner)])
-        return g.ints.lift(local)
+        return g.ints.lift(g.grid.project(field, self.q))
 
     @cached_property
     def _basis_motion(self):
         """Accumulate all moving-AO sources in one gradient pass per q."""
-        from pyabacus.ModuleGint import GridIntegrator
-
         g = self.g
-        nk, nr, nao = g.chi.shape
-        grid = GridIntegrator(g.lattice, g.sites, g.species, g.basis, g.mesh)
-        density = np.zeros((g.nchannels, len(g.sites), 3, nr), complex)
-        ket = np.zeros((g.nchannels, nk, 3, nao, nao), complex)
-        for points, chi, grad in bloch_tiles(grid, g.k, gradients=True):
-            for i, ch in enumerate(g.channels):
-                # P_charge is Hermitian. The two moving endpoints carry
-                # different Bloch phases but the same atomic displacement.
-                occupied = chi @ ch.p_charge
-                for k, K in enumerate(self.partner):
-                    pair = grad[K]*occupied[k].conj() + occupied[K]*grad[k].conj()
-                    by_atom = np.add.reduceat(pair, g.ints.offsets[:-1], axis=-1)
-                    density[i, :, :, points] -= g.weights[k]*by_atom.transpose(2, 0, 1)
-                    # Store <chi_k|v| -grad chi_k>. Its adjoint gives the bra term.
-                    bra = chi[k].conj().T * ch.v[points]
-                    ket[i, k] -= g.dv*(bra @ grad[k])
-        return density, ket
+        density = g.grid.basis_density([ch.p_charge for ch in g.channels], g.weights, self.q)
+        return density, g.local_ket
 
-    def response_potential(self, density, ionic, kb, core=0.):
+    def response_potential(self, density, ionic, kb, core=0., *, real=False):
         """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
         g = self.g
         if g.nchannels == 1 and density.ndim == 1:
-            field, b = self.response_potential(density[None], ionic, kb, core)
+            field, b = self.response_potential(density[None], ionic, kb, core, real=real)
             return field[0], b[0]
         # Static displacements preserve time reversal in a nonmagnetic spinor
         # ground state. Only the charge responds, including for a complex q mode.
         dvxc = g.xc.apply((density+core/g.nchannels).reshape(g.xc.v.shape), self.fft)
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
+        if real:
+            field = field.real
         return field, kb + np.array([self.project_field(v) for v in field])
 
     def _screen(self, rhs, tol, atom, axis):
@@ -175,20 +157,24 @@ class WaveVector:
         iterations = []
         last = result = fock = None
 
-        def matvec(x, exchange):
+        def matvec(x, exchange, real=False):
             nonlocal last, result, fock
             # SciPy, the true-residual check and final assembly use the same x.
             # Own a copy since GMRES can overwrite a work vector in place.
-            if last is not None and exchange == last[0] and np.array_equal(x, last[1]):
+            same = last is not None and exchange == last[0] and np.array_equal(x, last[1])
+            if same and real == last[2]:
                 return result.copy()
             dp = x.reshape(rhs.shape)
-            dn = self.normalize_response(self.density(dp))
-            _, induced = self.response_potential(dn, 0., 0.)
+            dn = self.normalize_response(self.density(dp, real=real))
+            _, induced = self.response_potential(dn, 0., 0., real=real)
             if exchange is not None:
-                fock = exchange(dp[0])
+                # A complex residual check can reuse exchange, but must
+                # re-evaluate both grid maps without the real restriction.
+                if not same:
+                    fock = exchange(dp[0])
                 induced[0] += fock
             response, _, _ = self._solve_channels(induced, zero)
-            last = exchange, x.copy()
+            last = exchange, x.copy(), real
             result = (dp - response).ravel()
             return result.copy()
 
@@ -196,7 +182,7 @@ class WaveVector:
             def action(y):
                 if space is None:
                     return matvec(y, exchange)
-                return space.encode(matvec(space.decode(y), exchange))
+                return space.encode(matvec(space.decode(y), exchange, real=True))
 
             b = rhs.ravel()
             if space is not None:

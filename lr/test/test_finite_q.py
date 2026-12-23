@@ -13,6 +13,36 @@ from lr.periodic_exchange import PeriodicExchange, bvk_mesh
 
 
 class MomentumTDA(unittest.TestCase):
+    def test_primitive_grid_against_sampled_orbitals(self):
+        from dft import run_scf
+        from lr.periodic_orbitals import PeriodicOrbitals
+
+        state = run_scf(Path(__file__).resolve().parents[2]/"dft/examples/si")
+        g = PeriodicOrbitals.from_scf(state)
+        rng = np.random.default_rng(191)
+        sector = FiniteQTDA(g, [.5, 0., 0.], nocc=2, nvirt=3)
+        x = rng.normal(size=sector.gaps.size)+1j*rng.normal(size=sector.gaps.size)
+        y = sector.apply(x)
+        self.assertNotIn("psi", vars(g))
+        # Build the same local action directly from band orbitals. The two
+        # windows have unequal sizes so a transposed transition fails here.
+        psi, occ, virt = g.psi, sector.occ, sector.virt
+        pair = x.reshape(sector.gaps.shape)
+        rho = sum(sector.sqrtw[k]*np.einsum("pi,ia,pa->p", psi[k, :, occ].conj(), pair[k],
+                                            psi[K, :, virt]) for k, K in enumerate(sector.partner))
+        field = sector.potential(rho.reshape(sector.fft.phase.shape)).ravel()
+        local = np.array([sector.sqrtw[k]*g.dv*(psi[k, :, occ].T @
+                          (field[:, None]*psi[K, :, virt].conj())) for k, K in enumerate(sector.partner)])
+        np.testing.assert_allclose(y, sector.gaps.ravel()*x+g.domain.sum(local).ravel(), atol=2e-11, rtol=0)
+
+    def test_small_local_solve_is_lazy(self):
+        from dft import run_scf
+
+        state = run_scf(Path(__file__).resolve().parents[1]/"examples/bse_h2")
+        sector = FiniteQTDA.from_scf(state, [1/3, 0., 0.])
+        sector.solve(2)
+        self.assertNotIn("psi", vars(sector.g))
+
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
     def test_partial_period_against_full_bvk(self):
         from pyabacus.ModuleRI import generate_ri_integrals

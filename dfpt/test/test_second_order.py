@@ -23,9 +23,9 @@ class SecondOrderTest(unittest.TestCase):
         g = self.g
         self.assertFalse(hasattr(g, "grad"))
         chi, grad, dv = sample_bloch(g.lattice, g.sites, g.species, g.basis, g.mesh, g.k)
-        np.testing.assert_allclose(chi, g.chi)
         wave = WaveVector(g, g.k[1])
         density, ket = wave._basis_motion
+        self.assertNotIn("chi", vars(g))
         for atom, axis in np.ndindex(len(g.sites), 3):
             mask = g.ints.atoms == atom
             eta = -grad[:, axis]*mask
@@ -79,6 +79,7 @@ class SecondOrderTest(unittest.TestCase):
         g = self.g
         fd = FiniteDisplacements(g, g.k, step=.002)
         second, first = fd.derivative(0, 0, 0)
+        self.assertNotIn("chi", vars(g))
         self.assertEqual(fd.scf_count, 3)
         self.assertGreater(np.max(abs(second)), .1)
         for t, q in enumerate(g.k):

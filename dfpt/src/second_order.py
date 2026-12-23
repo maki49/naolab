@@ -10,7 +10,6 @@ import numpy as np
 from scipy.constants import angstrom, physical_constants
 
 from abacus_io import read_upf_header, save_result
-from ao import project_field
 from ao.two_center import bloch_block, image_phases
 from bloch import k_partners
 from dft import run_scf
@@ -208,8 +207,7 @@ class FiniteDisplacements:
         for t, partner in enumerate(self.partner):
             blocks = []
             for ch, field in zip(g.channels, local[t]):
-                v = np.array([project_field(g.chi[K], field, g.chi[k], g.dv)
-                              for k, K in enumerate(partner)])
+                v = g.grid.project(field, self.q[t])
                 blocks.append(ch.c[partner].conj().swapaxes(-1, -2) @ (g.ints.lift(v)+nonlocal_change[t]) @ ch.c)
             result[t] = g.pack(blocks)
         return result

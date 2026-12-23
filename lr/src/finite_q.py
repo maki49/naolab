@@ -168,71 +168,47 @@ class FiniteQTDA:
             v += 4*gga_response(density, grad, self.grad0, self.gga, divergence)
         return v
 
-    def _apply_spin(self, vector):
+    def _density(self, x, occ, virt, spin=None):
         g = self.g
-        x = np.asarray(vector).ravel()
-        dn = np.zeros((2, g.psi.shape[-2]), complex)
-        for s, sl, occ, virt, shape in self.spin_blocks:
-            block = x[sl].reshape(shape)
-            for k, K in enumerate(self.partner):
-                left = g.psi[s, k, :, occ].conj() @ block[k]
-                dn[s] += self.sqrtw[k]*np.sum(left*g.psi[s, K, :, virt], axis=1)
-        fields = self.potential(dn).reshape(dn.shape)
-        local = np.empty(x.size, complex)
-        for s, sl, occ, virt, shape in self.spin_blocks:
-            block = local[sl].reshape(shape)
-            for k, K in enumerate(self.partner):
-                block[k] = self.sqrtw[k]*project_field(g.psi[s, K, :, virt], fields[s],
-                                                      g.psi[s, k, :, occ], g.dv).T
-        return self.gaps*x + g.domain.sum(local)
+        if not hasattr(g, "grid"):
+            # Also accept explicitly supplied orbitals without an AO basis.
+            psi = g.psi if spin is None else g.psi[spin]
+            return sum(self.sqrtw[k]*np.einsum("pa,pa->p", psi[k, :, occ].conj() @ x[k], psi[K, :, virt])
+                       for k, K in enumerate(self.partner))
+        c = g.c if spin is None else g.c[spin]
+        # Electron on the left. X is stored in (hole, electron) order.
+        p = c[self.partner, :, virt] @ x.swapaxes(1, 2) @ c[:, :, occ].conj().swapaxes(1, 2)
+        return g.grid.density(p, self.sqrtw, self.q)
+
+    def _project(self, field, occ, virt, spin=None):
+        g = self.g
+        if not hasattr(g, "grid"):
+            psi = g.psi if spin is None else g.psi[spin]
+            return np.array([self.sqrtw[k]*project_field(psi[K, :, virt], field, psi[k, :, occ], g.dv).T
+                             for k, K in enumerate(self.partner)])
+        c = g.c if spin is None else g.c[spin]
+        v = g.grid.project(field, self.q)
+        local = c[self.partner, :, virt].conj().swapaxes(1, 2) @ v @ c[:, :, occ]
+        return self.sqrtw[:, None, None]*local.swapaxes(1, 2)
 
     def apply(self, vector):
-        if self.spin_blocks:
-            return self._apply_spin(vector)
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
-        density = np.zeros(g.psi.shape[1], complex)
-        for k, K in enumerate(self.partner):
-            holes = g.psi[k, :, self.occ]
-            electrons = g.psi[K, :, self.virt]
-            density += self.sqrtw[k]*np.einsum("pa,pa->p", holes.conj() @ x[k], electrons)
-        field = self.potential(density.reshape(self.fft.phase.shape))
-        local = np.empty_like(self.gaps, dtype=complex)
-        for k, K in enumerate(self.partner):
-            local[k] = self.sqrtw[k]*project_field(g.psi[K, :, self.virt], field, g.psi[k, :, self.occ], g.dv).T
-        if self.exchange is not None:
-            local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
+        if self.spin_blocks:
+            dn = np.zeros((2, self.fft.phase.size), complex)
+            for s, sl, occ, virt, shape in self.spin_blocks:
+                dn[s] = self._density(x[sl].reshape(shape), occ, virt, s)
+            fields = self.potential(dn)
+            local = np.empty(x.size, complex)
+            for s, sl, occ, virt, _ in self.spin_blocks:
+                local[sl] = self._project(fields[s], occ, virt, s).ravel()
+        else:
+            dn = self._density(x, self.occ, self.virt)
+            field = self.potential(dn.reshape(self.fft.phase.shape))
+            local = self._project(field, self.occ, self.virt)
+            if self.exchange is not None:
+                local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
-
-    def _pair_rows(self, first, stop):
-        g = self.g
-        pairs = np.empty((stop-first, g.psi.shape[1]), complex)
-        for offset, row in enumerate(pairs, first):
-            k, i, a = np.unravel_index(offset, self.gaps.shape)
-            np.conjugate(g.psi[k, :, self.occ.start+i], out=row)
-            row *= g.psi[self.partner[k], :, self.virt.start+a]
-            row *= self.sqrtw[k]
-        return pairs
-
-    def _local_matrix(self):
-        """One response per column. Tile both pair axes to bound the local grid storage."""
-        g = self.g
-        n = self.gaps.size
-        matrix = np.empty((n, n), complex)
-        bytes_per_field = np.prod(g.mesh)*np.dtype(complex).itemsize
-        batch_size = max(1, (32*1024**2)//bytes_per_field)
-        for col in range(0, n, batch_size):
-            end_col = min(n, col+batch_size)
-            fields = self._pair_rows(col, end_col)
-            for field in fields:
-                field[:] = self.potential(field.reshape(self.fft.phase.shape)).ravel().conj()
-            for row in range(0, n, batch_size):
-                end_row = min(n, row+batch_size)
-                pairs = self._pair_rows(row, end_row)
-                matrix[row:end_row, col:end_col] = (pairs @ fields.T).conj()*g.dv
-        matrix = g.domain.sum(matrix)
-        matrix.flat[::n+1] += self.gaps.ravel()
-        return matrix
 
     def solve(self, nroots=None, *, tol=1e-10):
         n = self.gaps.size
@@ -242,12 +218,7 @@ class FiniteQTDA:
         # One FFT response per pair suffices for a local kernel. Bound both the
         # dense Hamiltonian size and number of field evaluations for automatic selection.
         if self.exchange is None and n <= 1024 and n*np.prod(self.g.mesh) <= 64*1024**2:
-            if self.spin_blocks:
-                # A column contains only one spin source. The Hartree and mixed
-                # XC derivatives contribute to both spin blocks in the result.
-                hamiltonian = np.column_stack([self.apply(x) for x in np.eye(n)])
-            else:
-                hamiltonian = self._local_matrix()
+            hamiltonian = np.column_stack([self.apply(x) for x in np.eye(n)])
         else:
             hamiltonian = self.apply
         energies, x, residuals = casida_roots(hamiltonian, self.gaps, count, tol, comm=self.g.comm, dtype=complex)

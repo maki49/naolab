@@ -87,6 +87,31 @@ $$
 
 自洽循环推荐复用一个 `GridIntegrator`。每轮只传入实数格点势或一维密度矩阵数据。令 `v = grid.cal_gint_vl(V)`、`rho = grid.cal_gint_rho(p)`，同一个布局下应有 `p @ v == grid.grid_weight * (rho * V).sum()`，允许浮点舍入误差。`grid.block_layout` 的每一项是 `(i, j, R, offset, rows, cols)`。该块在 `p`、`v` 中占同一段连续空间。只要几何和网格固定，晶格平移、块大小和偏移都可复用。`symmetric=True` 适用于满足 $P_{ij}(\mathbf R)=P_{ji}(-\mathbf R)^\mathsf{T}$ 的实密度矩阵。
 
+### 有限动量的原胞积分
+
+DFPT 和有限 $Q$ TDA 共用 [`PeriodicGrid`](periodic_grid.py)。构造参数为原胞 `GridIntegrator`、本地格点盒形状、完整的分数坐标 `kpoints` 和按原子排列的 AO 偏移。`density(P, weights, q)` 返回本地格点上的完整 Bloch 场，`project(field, q)` 返回各 $k$ 上的局域算符贡献，两端依次是 $k+q$ 和 $k$。投影已含格点体积，$k$ 权重和 MPI 归并由调用方按物理量处理。
+
+令 $\phi_{iT}$ 为原子 $i$ 在平移 $T$ 上的实轨道，$R=U-T$ 为两端的相对平移。格点循环前按 `block_layout` 形成
+
+$$
+p_{ij}(R)=\sum_k w_k e^{-2\pi i k\cdot R}P_{ij}(k+q,k).
+$$
+
+密度和局域势的原胞积分分别为
+
+$$
+\begin{aligned}
+d_q(r)&=\sum_{ijTU}e^{2\pi i q\cdot T}\phi_{iT}(r)\,p_{ij}(U-T)\,\phi_{jU}(r)^T,\\
+v_{ij}(R)&=\Delta v\sum_{r,T}e^{-2\pi i q\cdot T}
+    \phi_{iT}(r)^T\,f_q(r)\,\phi_{j,T+R}(r),\\
+V_{ij}(k+q,k)&=\sum_R e^{2\pi i k\cdot R}v_{ij}(R).
+\end{aligned}
+$$
+
+这里 $\phi_{iT}$ 按行排列。$\Gamma$ 点直接调用 `cal_gint_rho` 和 `cal_gint_vl`。有限动量下，`GridIntegrator.tiles()` 给出原子像的绝对平移 $T$，在每个空间小块内乘上相应相位，再合并到有向块。积分只遍历原胞一次，$N_k$ 因子留在积分外的矩阵变换里。格点映射本身不要求 $q$ 与超胞相容，实际响应求解仍需完整的 $k+q$ 伙伴。
+
+不同 $q$ 共用实轨道小块，单个 `PeriodicGrid` 默认最多缓存 1 GiB 的数组，超限后逐块采样。设置 `cache_bytes=0` 关闭缓存。移动基组项的梯度始终随块释放。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
+
 ## 数值对照
 
 从仓库根目录运行。双中心和格点脚本分别核对 H₂ 导数矩阵和金刚石 Si 的 $S(R)$。位置积分测试逐块比较 H₂O 和碳的三个笛卡尔分量，并检查投影子随原点移动的变换。速度测试覆盖非正交基对易子和边界镜像。
