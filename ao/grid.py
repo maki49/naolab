@@ -129,16 +129,17 @@ def bloch_tiles(grid, kpoints, *, gradients=False):
         yield tile.points, chi, grad
 
 
-def sample_bloch(lattice, sites, species, basis, mesh, kpoints):
-    """Sample Bloch AOs and their spatial gradients on the whole primitive-cell mesh."""
+def sample_bloch(lattice, sites, species, basis, mesh, kpoints, *, gradients=True):
+    """Sample Bloch AOs on the whole mesh. Return None for gradients if omitted."""
     from pyabacus.ModuleGint import GridIntegrator
 
     grid = GridIntegrator(lattice, sites, species, basis, mesh)
     chi = np.empty((len(kpoints), np.prod(mesh), grid.nao), complex)
-    grad = np.empty((len(kpoints), 3, np.prod(mesh), grid.nao), complex)
-    for points, values, derivatives in bloch_tiles(grid, kpoints, gradients=True):
+    grad = np.empty((len(kpoints), 3, np.prod(mesh), grid.nao), complex) if gradients else None
+    for points, values, derivatives in bloch_tiles(grid, kpoints, gradients=gradients):
         chi[:, points] = values
-        grad[:, :, points] = derivatives
+        if gradients:
+            grad[:, :, points] = derivatives
     return chi, grad, grid.grid_weight
 
 

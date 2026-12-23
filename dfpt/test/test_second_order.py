@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.constants import physical_constants
 
+from ao import density_pair, project_field, sample_bloch
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.second_order import FiniteDisplacements, calculate, project_modes
@@ -17,6 +18,24 @@ class SecondOrderTest(unittest.TestCase):
     def setUpClass(cls):
         case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
         cls.g = GroundState.from_scf(run_scf(case))
+
+    def test_tiled_basis_motion(self):
+        g = self.g
+        self.assertFalse(hasattr(g, "grad"))
+        chi, grad, dv = sample_bloch(g.lattice, g.sites, g.species, g.basis, g.mesh, g.k)
+        np.testing.assert_allclose(chi, g.chi)
+        wave = WaveVector(g, g.k[1])
+        density, ket = wave._basis_motion
+        for atom, axis in np.ndindex(len(g.sites), 3):
+            mask = g.ints.atoms == atom
+            eta = -grad[:, axis]*mask
+            ref = np.zeros(chi.shape[1], complex)
+            for k, K in enumerate(wave.partner):
+                ref += g.weights[k]*(density_pair(eta[K], g.p[k], chi[k])
+                                    + density_pair(chi[K], g.p[K], eta[k]))
+                np.testing.assert_allclose(ket[0, k, axis]*mask,
+                                           project_field(chi[k], g.v, eta[k], dv), atol=1e-13)
+            np.testing.assert_allclose(density[0, atom, axis], ref, atol=1e-13)
 
     def test_translated_derivatives(self):
         # A local field in cell R depends on coordinates in cells R and R+1.

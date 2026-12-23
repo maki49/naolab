@@ -8,6 +8,8 @@
 
 内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA 与 PBE。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
 
+基态只保留整网格的 Bloch AO 值。每个 `WaveVector` 首次求解时按格点块生成梯度，一次遍历合并所有原子和方向的基组移动密度及局域势单侧导数。后续位移和 GMRES 迭代复用这些投影，二阶有限位移仅构造基态时无需采样梯度。
+
 ## 闭壳层 PBE0 和固定比例 DDH
 
 全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。

@@ -5,7 +5,7 @@ from functools import cached_property
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from ao import density_pair, project_field
+from ao import bloch_tiles, density_pair, project_field
 from bloch import k_partners
 from linalg import solve_linear
 from xc.core import CoreCharge
@@ -113,6 +113,30 @@ class WaveVector:
         local = np.array([project_field(g.chi[K], field, g.chi[k], g.dv) for k, K in enumerate(self.partner)])
         return g.ints.lift(local)
 
+    @cached_property
+    def _basis_motion(self):
+        """Accumulate all moving-AO sources in one gradient pass per q."""
+        from pyabacus.ModuleGint import GridIntegrator
+
+        g = self.g
+        nk, nr, nao = g.chi.shape
+        grid = GridIntegrator(g.lattice, g.sites, g.species, g.basis, g.mesh)
+        density = np.zeros((g.nchannels, len(g.sites), 3, nr), complex)
+        ket = np.zeros((g.nchannels, nk, 3, nao, nao), complex)
+        for points, chi, grad in bloch_tiles(grid, g.k, gradients=True):
+            for i, ch in enumerate(g.channels):
+                # P_charge is Hermitian. The two moving endpoints carry
+                # different Bloch phases but the same atomic displacement.
+                occupied = chi @ ch.p_charge
+                for k, K in enumerate(self.partner):
+                    pair = grad[K]*occupied[k].conj() + occupied[K]*grad[k].conj()
+                    by_atom = np.add.reduceat(pair, g.ints.offsets[:-1], axis=-1)
+                    density[i, :, :, points] -= g.weights[k]*by_atom.transpose(2, 0, 1)
+                    # Store <chi_k|v| -grad chi_k>. Its adjoint gives the bra term.
+                    bra = chi[k].conj().T * ch.v[points]
+                    ket[i, k] -= g.dv*(bra @ grad[k])
+        return density, ket
+
     def response_potential(self, density, ionic, kb, core=0.):
         """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
         g = self.g
@@ -136,19 +160,15 @@ class WaveVector:
         s = np.empty_like(g.ints.s)
         fixed = np.empty_like(s)
         moving = np.empty((g.nchannels, *s.shape), complex)
-        basis_density = np.zeros((g.nchannels, g.chi.shape[1]), complex)
+        density, ket = self._basis_motion
+        basis_density = density[:, atom, axis]
         dc = 0.
         if self.core is not None:
             dc = self.core.derivative(g.sites[atom], g.species[atom], axis).ravel()
         for k, K in enumerate(self.partner):
             s[k], core, fixed[k] = g.ints.derivative(k, K, atom, axis)
-            eta_plus = -g.grad[K, axis] * mask
-            eta_minus = -g.grad[k, axis] * mask
-            for i, ch in enumerate(g.channels):
-                basis_density[i] += g.weights[k] * (density_pair(eta_plus, ch.p_charge[k], g.chi[k])
-                                                    + density_pair(g.chi[K], ch.p_charge[K], eta_minus))
-                local = (project_field(eta_minus, ch.v, g.chi[k], g.dv)
-                         + project_field(g.chi[K], ch.v, eta_plus, g.dv))
+            for i in range(g.nchannels):
+                local = (ket[i, k, axis]*mask).conj().T + ket[i, K, axis]*mask
                 moving[i, k] = core - fixed[k] + g.ints.lift(local)
         if self.exchange is not None:
             total, external = self.exchange.explicit(atom, axis)

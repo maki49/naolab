@@ -140,7 +140,8 @@ class GroundState:
         # Two-center tabulation resamples its radial functions. Keep Gint's mesh intact.
         self.tables = TwoCenter(load_orbitals(self.orbitals), self.upf, spinor=self.spinor)
         self.ints = BlochIntegrals(self.tables, self.lattice, self.sites, self.species, self.k)
-        self.chi, self.grad, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis, self.mesh, self.k)
+        self.chi, _, self.dv = sample_bloch(self.lattice, self.sites, self.species, self.basis,
+                                            self.mesh, self.k, gradients=False)
         if self.c.shape[-1] != self.ints.s.shape[-1] or self.chi.shape[2] != len(self.ints.atoms):
             raise ValueError("SCF band count differs from the AO basis size")
         self.channels = []
