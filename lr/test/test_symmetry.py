@@ -91,6 +91,12 @@ class MultiplicitySpace(unittest.TestCase):
             z = rng.normal(size=m)+1j*rng.normal(size=m)
             z /= np.linalg.norm(z)
             x = b.partners(z)
+            # Slabs for direct kernel projection and matrix-free transport must agree.
+            lifted = np.zeros((sym.shape[0], b.dimension, np.prod(sym.shape[1:])), complex)
+            for k, columns, w in b.slabs():
+                lifted[k] = w @ z[columns]
+            np.testing.assert_allclose(lifted.swapaxes(0, 1).reshape(b.dimension, -1).T,
+                                       x, atol=2e-13, rtol=0.)
             np.testing.assert_allclose(x.conj().T @ x, np.eye(b.dimension), atol=2e-12)
             for op, d in enumerate(b.irrep):
                 np.testing.assert_allclose(sym.transform(op, x), x @ d, atol=2e-12)

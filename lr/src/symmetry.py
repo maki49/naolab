@@ -1,9 +1,10 @@
 """In-memory unitary little group of a scalar, finite-Q transition window."""
-from copy import copy
 from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
+
+from symbasis.group import little_group, orbital_map, scalar_operations, stars
 
 
 @dataclass(frozen=True)
@@ -19,20 +20,12 @@ class TransitionSymmetry:
     """Keep U_g as two small sewing matrices and a permutation of hole k."""
 
     def __init__(self, sector, *, atol=2e-6):
-        from stateid.symmetry import project_sewing_matrix, spgrep_irreps
-        from dft.src.symmetry import _compatible
-        from dfpt.symmetry import orbital_map
+        from stateid.symmetry import project_sewing_matrix
 
-        g = copy(sector.g)
+        g = sector.g
         if g.nspin != 1:
             raise ValueError("Finite-Q symmetry requires a scalar closed shell")
-        g.spinor = False
-        # Intersect the crystal group with the weighted k mesh and FFT grid
-        # before requesting small irreps. Keep the same Seitz representatives.
-        ops = [op for op in _compatible(g, g.basis, 1, 1e-6) if not op.anti]
-        self.reference = spgrep_irreps([op.w for op in ops], [op.t for op in ops],
-                                       sector.q, bloch_phase=1)
-        self.operations = tuple(ops[i] for i in self.reference.group.indices)
+        self.reference, self.operations = little_group(scalar_operations(g), sector.q)
         self.irreps = self.reference.matrices
         self.q = sector.q
         self.shape = sector.gaps.shape
@@ -67,24 +60,17 @@ class TransitionSymmetry:
     @cached_property
     def stars(self):
         """Count local intertwiners by characters before building any basis."""
-        destinations = np.array([op.targets for op in self.operations])
         characters = np.array([np.trace(d, axis1=1, axis2=2) for d in self.irreps])
-        visited = set()
-        stars = []
-        for r, images in enumerate(destinations.T):
-            if r in visited:
-                continue
-            members, moves = np.unique(images, return_index=True)
-            visited.update(members)
-            h = np.flatnonzero(images == r)
+        result = []
+        for r, members, moves, h in stars(self.operations):
             trace = (np.trace(self.holes[h, r], axis1=1, axis2=2)
                      * np.trace(self.electrons[h, r], axis1=1, axis2=2))
             counts = characters[:, h].conj() @ trace / len(h)
             m = np.rint(counts.real).astype(int)
             if np.any(m < 0) or not np.allclose(m, counts, atol=1e-5, rtol=0.):
                 raise ValueError("Nonintegral multiplicity on the k stabilizer")
-            stars.append(KStar(r, members, moves, h, m))
-        return tuple(stars)
+            result.append(KStar(r, members, moves, h, m))
+        return tuple(result)
 
     @cached_property
     def multiplicities(self):

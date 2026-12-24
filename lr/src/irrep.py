@@ -1,60 +1,20 @@
-"""One multiplicity space of the finite-Q TDA operator, in the original KS gauge."""
+"""One multiplicity space of the finite-Q TDA operator in the original KS gauge."""
 from operator import index
 
 import numpy as np
-from scipy import sparse
-from scipy.sparse.csgraph import connected_components
 
 from lr.parallel import root_call
 from lr.solvers import casida_roots
+from symbasis.pairs import TransitionMap
 
 
-def _local_basis(sym, star, irrep):
-    """Columns vec_C(F_mu)/sqrt(n_star), ordered (occupied, empty, partner)."""
-    r, h = star.representative, star.stabilizer
-    d = irrep.shape[-1]
-    if len(h) == 1:
-        return sparse.eye(np.prod(sym.shape[1:])*d, format="csr") * np.sqrt(d/len(star.members))
-
-    def clean(b):
-        # Roundoff in the KS gauge can spuriously connect unrelated band pairs.
-        return sparse.csr_matrix(np.where(abs(b) > 1e-9, b, 0.))
-
-    # Orthogonal projector on U_h F = F D_h. Its left singular space at
-    # singular value one is the +1 eigenspace of the Hermitian projector.
-    projector = sum(sparse.kron(sparse.kron(clean(sym.holes[j, r]), clean(sym.electrons[j, r]),
-                                             format="csr"), clean(irrep[j].conj()), format="csr")
-                    for j in h) / len(h)
-    projector = (projector + projector.getH()) * .5
-    projector.data[abs(projector.data) < 1e-12] = 0.
-    projector.eliminate_zeros()
-    # Diagonalize disconnected pieces separately. This also keeps F sparse
-    # when only small degenerate KS multiplets mix at a representative.
-    _, labels = connected_components(abs(projector), directed=False)
-    order = np.argsort(labels, kind="stable")
-    pieces = []
-    for rows in np.split(order, np.cumsum(np.bincount(labels))[:-1]):
-        w, u = np.linalg.eigh(projector[rows][:, rows].toarray())
-        keep = w > .5
-        if np.max(abs(w - keep)) > 1e-5:
-            raise ValueError("Inconsistent sewing matrices on the k stabilizer")
-        pieces.append(u[:, keep])
-    basis = sparse.block_diag(pieces, format="csr")[np.argsort(order)]
-    basis.eliminate_zeros()
-    return basis * np.sqrt(d/len(star.members))
-
-
-class IrrepBlock:
-    """Apply W_alpha^H A W_alpha without building W or the full TDA matrix."""
+class IrrepBlock(TransitionMap):
+    """Apply W_alpha^H A W_alpha on one small irrep of the TDA operator."""
 
     def __init__(self, sector, label):
         self.sector = sector
-        self.sym = sym = sector.symmetry
-        self.label = label = index(label)
-        if not 0 <= label < len(sym.irreps) or not sym.multiplicities[label]:
-            raise ValueError("Expected a nonempty irrep index for this Q and band window")
-        self.irrep = sym.irreps[label]
-        self.dimension = d = self.irrep.shape[-1]
+        super().__init__(sector.symmetry, label, collect=lambda f: root_call(sector.g.comm, f))
+        d = self.dimension
         # U_g X = X D_g. Only K(X_0) is needed, so restore it from the
         # representative blocks of all partners using D_g^H e_0.
         self.actions = {j: matrix[0].conj()[:, None] for j, matrix in enumerate(self.irrep)}
@@ -65,55 +25,10 @@ class IrrepBlock:
             # expensive in output blocks than d inputs on the full group.
             if d*len(line) == len(self.actions):
                 self.actions = line
-        self.gaps = np.empty(sym.multiplicities[label])
-        self.parts = []
-        start = 0
-        for star in sym.stars:
-            m = star.multiplicities[label]
-            if not m:
-                continue
-            # All ranks must use the same basis within a degenerate eigenspace.
-            basis = root_call(sector.g.comm, lambda: _local_basis(sym, star, self.irrep))
-            if basis.shape[1] != m:
-                raise ValueError("Stabilizer projector rank disagrees with its character")
-            sl = slice(start, start+m)
-            self.parts.append((star, sl, basis))
+        self.gaps = np.empty(self.size)
+        for star, sl, basis in self.parts:
             delta = np.repeat(sector.gaps[star.representative].ravel(), d)
             self.gaps[sl] = (abs(basis).power(2).T @ delta) * (len(star.members)/d)
-            start += m
-
-    def _columns(self, z, columns):
-        z = np.asarray(z).reshape(self.gaps.size)
-        nk, no, nv = self.sym.shape
-        out = np.zeros((nk, len(columns), no, nv), complex)
-        for star, sl, basis in self.parts:
-            r, g = star.representative, star.moves
-            loc = (basis @ z[sl]).reshape(no*nv, self.dimension)
-            # X_k = U_g(r) X_r D_g^H. Apply the two factors of U separately.
-            pairs = self.irrep[g][:, columns].conj() @ loc.T
-            out[star.members] = (self.sym.holes[g, r, None]
-                                 @ pairs.reshape(len(g), len(columns), no, nv)
-                                 @ self.sym.electrons[g, r, None].swapaxes(-1, -2))
-        return out.swapaxes(0, 1).reshape(len(columns), -1).T
-
-    def partners(self, z):
-        """All orthogonal partners as columns, with a common coefficient vector."""
-        return self._columns(z, np.arange(self.dimension))
-
-    def expand(self, z, partner=0):
-        return self._columns(z, [partner])[:, 0]
-
-    def project(self, vector, partner=0):
-        """Adjoint of expand, summing the entire star for each representative."""
-        y = np.asarray(vector).reshape(self.sym.shape)
-        z = np.empty(self.gaps.size, complex)
-        for star, sl, basis in self.parts:
-            r, g = star.representative, star.moves
-            back = (self.sym.holes[g, r].conj().swapaxes(-1, -2)
-                    @ y[star.members] @ self.sym.electrons[g, r].conj())
-            loc = back.reshape(len(g), -1).T @ self.irrep[g, partner]
-            z[sl] = (basis.T @ loc.ravel().conj()).conj()
-        return z
 
     def apply(self, z):
         if self.sector.exx_symmetry and self.sector.exchange is not None:
