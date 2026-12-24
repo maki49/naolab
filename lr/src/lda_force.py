@@ -15,7 +15,7 @@ from electrostatics import ion_force
 from xc import derivatives_lda
 
 from lr.domain import GridDomain, grid_derivatives
-from lr.solvers import casida_roots, solve_z
+from lr.solvers import SOLVERS, casida_roots, solve_z
 from lr.parallel import get_comm, map_tasks, root_call
 
 # Use the output units of the source calculation (source_base/constants.h).
@@ -90,8 +90,11 @@ def load_case(repo, work, check_two_center=False, *, comm=None, distributed=Fals
     return fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic
 
 
-def force_components(repo, work, libxc=None, *, check_two_center=False, comm=None, distributed=False):
+def force_components(repo, work, libxc=None, *, check_two_center=False, comm=None, distributed=False,
+                     casida_solver="iterative", z_solver="iterative"):
     """Compute Gamma LDA forces collectively and return all roots on each rank."""
+    if casida_solver not in SOLVERS or z_solver not in SOLVERS:
+        raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     comm = get_comm(comm)
     fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic = load_case(
         repo, work, check_two_center, comm=comm, distributed=distributed)
@@ -123,34 +126,41 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
 
     gaps = (eps[None, nocc:] - eps[:nocc, None]).ravel()
 
-    def response_column(index):
-        i, a = divmod(index, nv)
-        pair_dm = np.outer(c[:, i], c[:, nocc+a])
-        return mo(kernel(domain.density(grid, pair_dm)))[:nocc, nocc:].ravel()
-
     count = int(fields['lr_nstates'])
     nactive = int(fields['nvirt'])
     active_pairs = np.arange(gaps.size).reshape(nocc, nv)[:, :nactive].ravel()
     if not 1 <= count <= active_pairs.size:
         raise ValueError('lr_nstates must be between one and the number of active transitions')
-    if distributed:
-        def interaction_action(x, virtual):
-            rho = domain.orbital_density(grid, c[:, :nocc], x.reshape(nocc, -1), virtual)
-            return domain.project(grid, kernel(rho), c[:, :nocc], virtual).ravel()
+    active_gaps = gaps[active_pairs].reshape(nocc, nactive)
 
+    def interaction_action(x, virtual):
+        rho = domain.orbital_density(grid, c[:, :nocc], x.reshape(nocc, -1), virtual)
+        return domain.project(grid, kernel(rho), c[:, :nocc], virtual).ravel()
+
+    def tda(x):
+        return active_gaps.ravel()*x + 2*interaction_action(x, c[:, nocc:nocc+nactive])
+
+    if z_solver == "iterative":
         def orbital_hessian(x):
             return gaps*x + 4*interaction_action(x, c[:, nocc:])
-
-        def tda(x):
-            return gaps[active_pairs]*x + 2*interaction_action(x, c[:, nocc:nocc+nactive])
-
     else:
-        interaction = np.column_stack(map_tasks(comm, gaps.size, response_column))
+        def response_column(index):
+            i, a = divmod(index, nv)
+            pair_dm = np.outer(cr[:, i], cc[:, nocc+a])
+            return mo(kernel(ao_density(grid, pair_dm)))[:nocc, nocc:].ravel()
+
+        columns = ([response_column(i) for i in range(gaps.size)] if distributed
+                   else map_tasks(comm, gaps.size, response_column))
+        interaction = np.column_stack(columns)
+        del columns
         np.testing.assert_allclose(interaction, interaction.T, atol=2e-11, rtol=0.)
-        tda = np.diag(gaps[active_pairs]) + 2*interaction[np.ix_(active_pairs, active_pairs)]
-        orbital_hessian = np.diag(gaps) + 4*interaction
-    active_gaps = gaps[active_pairs].reshape(nocc, nactive)
-    roots, vectors, _ = casida_roots(tda, active_gaps, count, 1e-12, comm=comm)
+        if casida_solver == "direct":
+            tda = np.diag(active_gaps.ravel()) + 2*interaction[np.ix_(active_pairs, active_pairs)]
+        orbital_hessian = interaction
+        orbital_hessian *= 4
+        orbital_hessian[np.diag_indices_from(orbital_hessian)] += gaps
+    roots, vectors, _ = casida_roots(tda, active_gaps, count, 1e-12, comm=comm,
+                                      independent=not distributed, solver=casida_solver)
     vgs = ionic.field + hartree(rho0) + 2*vxc
 
     def excitation_terms(state):
@@ -188,7 +198,8 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
             g, _ = orbital_gradient(t)
         # Differentiate the KS constraints F_ia = 0 with respect to orbital rotations.
         rhs = (g - g.T)[:nocc, nocc:].ravel()
-        multiplier = solve_z(orbital_hessian, rhs, gaps, comm=comm)
+        # Replicated ranks solve different roots and must not enter a common Z collective.
+        multiplier = solve_z(orbital_hessian, rhs, gaps, comm=domain.comm, solver=z_solver)
         t[:nocc, nocc:] = multiplier.reshape(nocc, nv)/2
         t[nocc:, :nocc] = t[:nocc, nocc:].T
         g, kh = orbital_gradient(t)
@@ -222,9 +233,12 @@ if __name__ == '__main__':
     cli.add_argument('work', type=Path)
     cli.add_argument('--libxc', type=Path)
     cli.add_argument("--distributed", action="store_true")
+    cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
+    cli.add_argument("--z-solver", choices=SOLVERS, default="iterative")
     args = cli.parse_args()
     comm = get_comm()
-    result = force_components(args.repo, args.work, args.libxc, comm=comm, distributed=args.distributed)
+    result = force_components(args.repo, args.work, args.libxc, comm=comm, distributed=args.distributed,
+                              casida_solver=args.casida_solver, z_solver=args.z_solver)
     if comm.rank != 0:
         raise SystemExit(0)
     for i, (omega, residual) in enumerate(zip(result.energies, result.z_residuals)):

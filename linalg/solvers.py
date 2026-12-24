@@ -28,13 +28,28 @@ def inverse_diagonal(diagonal):
 
 
 def _check_hermitian(a):
-    if not np.allclose(a, a.conj().T, rtol=1e-9, atol=1e-10):
-        raise ValueError("The eigenproblem matrix is not Hermitian")
+    # Bound the temporary arrays even for a many-root dense Casida solve.
+    for start in range(0, len(a), 256):
+        rows = slice(start, start+256)
+        if not np.allclose(a[rows], a[:, rows].conj().T, rtol=1e-9, atol=1e-10):
+            raise ValueError("The eigenproblem matrix is not Hermitian")
+
+
+def _dense_matrix(op):
+    """Materialize a linear operator without allocating a second square identity."""
+    n = op.shape[1]
+    a = np.empty(op.shape, dtype=op.dtype, order="F")
+    for start in range(0, n, 32):
+        stop = min(n, start+32)
+        basis = np.zeros((n, stop-start), dtype=op.dtype, order="F")
+        np.fill_diagonal(basis[start:], 1)
+        a[:, start:stop] = op.matmat(basis)
+    return a
 
 
 def _dense_eigenpairs(matrix, op, k):
     n = op.shape[0]
-    a = matrix if isinstance(matrix, np.ndarray) else op @ np.eye(n, dtype=op.dtype)
+    a = matrix if isinstance(matrix, np.ndarray) else _dense_matrix(op)
     _check_hermitian(a)
     if k == n:
         roots, vectors = np.linalg.eigh(a)
@@ -71,8 +86,11 @@ def _lobpcg_eigenpairs(matrix, op, k, initial_guess, preconditioner, tol, maxite
             return roots, vectors, applied
         # A sparse starting block can be entirely confined to a symmetry sector,
         # with zero residual even when a lower root exists elsewhere.
-        if isinstance(matrix, np.ndarray) or n < 10*k:
+        if isinstance(matrix, np.ndarray):
             return _dense_eigenpairs(matrix, op, k)
+        if n < 10*k:
+            # The augmented block would exceed SciPy's n/5 limit.
+            raise EigenpairConvergenceError("LOBPCG initial block missed an invariant subspace")
         missing = np.flatnonzero(~reached)[:k]
         guess = np.zeros((n, k+len(missing)), dtype=vectors.dtype)
         guess[:, :k] = vectors
@@ -146,7 +164,7 @@ def solve_linear(matrix, rhs, *, method, preconditioner=None, initial_guess=None
     if method == "solve":
         if preconditioner is not None or initial_guess is not None:
             raise ValueError("The direct solve takes neither a preconditioner nor an initial guess")
-        return linalg.solve(matrix, rhs)
+        return linalg.solve(_dense_matrix(matrix) if isinstance(matrix, LinearOperator) else matrix, rhs)
     op = aslinearoperator(matrix)
     if rhs.shape not in ((op.shape[0],), (op.shape[0], 1)):
         raise ValueError("Iterative linear solves require one right-hand side")

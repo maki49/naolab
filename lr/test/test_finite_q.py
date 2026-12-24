@@ -3,6 +3,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -11,6 +12,7 @@ from lr.domain import GridDomain, collective_roots
 from lr.finite_q import FiniteQTDA, TDARoots
 from lr.parallel import get_comm
 from lr.periodic_exchange import PeriodicExchange, bvk_mesh
+from lr.solvers import casida_roots
 
 
 class MomentumTDA(unittest.TestCase):
@@ -41,7 +43,13 @@ class MomentumTDA(unittest.TestCase):
 
         state = run_scf(Path(__file__).resolve().parents[1]/"examples/bse_h2")
         sector = FiniteQTDA.from_scf(state, [1/3, 0., 0.])
-        sector.solve(2)
+        with patch("lr.finite_q.casida_roots", wraps=casida_roots) as solve:
+            iterative = sector.solve(1)
+        self.assertEqual(solve.call_args.args[0], sector.apply)
+        direct = sector.solve(2, solver="direct")
+        np.testing.assert_allclose(iterative.energies_ry, direct.energies_ry[:1], atol=1e-10, rtol=0.)
+        np.testing.assert_allclose(sector.apply(direct.x[:, 1]), direct.energies_ry[1]*direct.x[:, 1],
+                                   atol=1e-10, rtol=0.)
         self.assertFalse(hasattr(sector.g, "psi"))
 
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")

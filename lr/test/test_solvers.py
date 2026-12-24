@@ -9,6 +9,53 @@ from lr.solvers import casida_guess, casida_roots, solve_z
 
 
 class ResponseSolvers(unittest.TestCase):
+    def test_partial_spectrum_stays_matrix_free(self):
+        # Even for H2O's 8 transitions and 2 roots (too few rows for LOBPCG).
+        gaps = np.arange(1., 9.)
+        a = np.diag(gaps) + 0.025
+        with patch("linalg.solvers._dense_matrix", side_effect=AssertionError("assembled a matrix")):
+            roots, _, residual = casida_roots(lambda x: a @ x, gaps, 2, 1e-12)
+            z = solve_z(lambda x: a @ x, gaps, gaps)
+        np.testing.assert_allclose(roots, np.linalg.eigvalsh(a)[:2], atol=1e-12)
+        np.testing.assert_allclose(a @ z, gaps, atol=1e-12)
+        self.assertLess(residual.max(), 1e-12)
+
+    def test_disconnected_small_block_uses_iterative_restart(self):
+        # Two native seeds are already exact eigenstates at k=0. The lower
+        # pair is elsewhere, and 12 rows cannot fit an augmented LOBPCG block.
+        gaps = np.array([[6., 7., 8., 9.], [1., 2., 3., 4.], [10., 11., 12., 13.]])[:, None, :]
+        with patch("linalg.solvers._dense_matrix", side_effect=AssertionError("assembled a matrix")):
+            roots, _, _ = casida_roots(lambda x: gaps.ravel()*x, gaps, 2, 1e-12)
+        np.testing.assert_allclose(roots, [1., 2.], atol=1e-12)
+
+    def test_explicit_operator_and_z_solve(self):
+        gaps = np.linspace(.5, 2., 65)
+        a = np.diag(gaps) + .03j*np.triu(np.ones((65, 65)), 1)
+        a = (a + a.conj().T)/2
+        columns = []
+
+        def apply(x):
+            self.assertEqual(x.shape, gaps.shape)
+            columns.append(x.argmax())
+            return a @ x
+
+        roots, _, residual = casida_roots(apply, gaps, 3, 1e-12, solver="direct", dtype=complex)
+        self.assertEqual(columns, list(range(len(gaps))))
+        np.testing.assert_allclose(roots, np.linalg.eigvalsh(a)[:3], atol=1e-12)
+        self.assertLess(residual.max(), 1e-12)
+        rhs = np.arange(len(gaps), dtype=float)
+        for h in (a.real, lambda x: gaps*x):
+            with patch("lr.solvers.solve_linear", wraps=solve_linear) as linear:
+                z = solve_z(h, rhs, gaps, solver="direct")
+            self.assertEqual(linear.call_args.kwargs["method"], "solve")
+            np.testing.assert_allclose(z, rhs/gaps, atol=1e-12)
+
+    def test_invalid_solver(self):
+        with self.assertRaisesRegex(ValueError, "Casida"):
+            casida_roots(np.eye(5), np.ones(5), 1, 1e-10, solver="invalid")
+        with self.assertRaisesRegex(ValueError, "Z-vector"):
+            solve_z(np.eye(5), np.ones(5), np.ones(5), solver="invalid")
+
     def test_native_pair_order_and_k_amplitudes(self):
         # First k point sets the traversal, even when the next k has much smaller gaps.
         for shift, order in ((0.5e-5, [4, 0, 5, 1, 6, 2, 7, 3]),

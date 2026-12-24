@@ -12,7 +12,7 @@ from lr.domain import grid_derivatives
 from lr.hybrid_tda import WaterTDA
 from lr.lda_force import BOHR_ANG, RY_EV, ForceResult
 from lr.parallel import get_comm, map_tasks, root_call
-from lr.solvers import casida_roots, solve_z
+from lr.solvers import SOLVERS, casida_roots, solve_z
 from xc import HSE_SIGMA_FLOOR, gga_potential, gga_response, gga_third_response, hse_coefficients
 
 
@@ -50,10 +50,12 @@ class SemilocalForce:
 
 
 def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cpu', comm=None, distributed=False,
-                     exchange_device=None, exchange_backend="libri"):
+                     exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative"):
     """Return ground, excitation-energy and total forces in eV/Å; ground-state force is unshifted."""
     from pyabacus.ModuleGint import LocalIonicPotential
 
+    if casida_solver not in SOLVERS or z_solver not in SOLVERS:
+        raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed,
                       exchange_device=exchange_device, exchange_backend=exchange_backend)
     comm = system.comm
@@ -109,37 +111,40 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
 
     gaps = (eps[None, no:] - eps[:no, None]).ravel()
 
-    # One rank owns a full occupied/virtual column. Both kernels reuse its directed exchange.
-    def response_column(index):
-        i, a = divmod(index, nv)
-        pair = np.outer(cr[:, i], cc[:, no+a])
-        pair_density = ao_density(grid, pair)
-        hx = mo_exchange(pair)
-        h = (4*mo(local.gs_response(pair_density)) + alpha*(hx+hx.T))[:no, no:].ravel()
-        v = None
-        if a < nactive:
-            v = (mo(system.local_potential(pair_density)) + alpha*hx)[:no, no:no+nactive].ravel()
-        return h, v
+    def tda(x):
+        return system.apply(x, exx)
 
-    if distributed:
+    if z_solver == "iterative":
         def hessian(x):
             dm = cr[:, :no] @ x.reshape(no, nv) @ cc[:, no:].T
             hx = mo_exchange(dm)
             local_h = mo(local.gs_response(ao_density(grid, dm)))
             return gaps*x + (4*local_h + alpha*(hx+hx.T))[:no, no:].ravel()
-
-        def tda(x):
-            return system.apply(x, exx)
     else:
-        columns = map_tasks(comm, no*nv, response_column)
+        # Reuse each directed exchange for both matrices when both are requested.
+        def response_column(index):
+            i, a = divmod(index, nv)
+            pair = np.outer(cr[:, i], cc[:, no+a])
+            pair_density = ao_density(grid, pair)
+            hx = mo_exchange(pair)
+            h = (4*mo(local.gs_response(pair_density)) + alpha*(hx+hx.T))[:no, no:].ravel()
+            v = None
+            if casida_solver == "direct" and a < nactive:
+                v = (mo(system.local_potential(pair_density)) + alpha*hx)[:no, no:no+nactive].ravel()
+            return h, v
+
+        columns = ([response_column(i) for i in range(no*nv)] if distributed
+                   else map_tasks(comm, no*nv, response_column))
         hessian = np.column_stack([h for h, _ in columns])
-        tda = np.column_stack([v for _, v in columns if v is not None])
+        if casida_solver == "direct":
+            tda = np.column_stack([v for _, v in columns if v is not None])
+            tda[np.diag_indices_from(tda)] += system.gaps.ravel()
+            np.testing.assert_allclose(tda, tda.T, atol=3e-10, rtol=0.)
         del columns
         hessian[np.diag_indices_from(hessian)] += gaps
-        tda[np.diag_indices_from(tda)] += system.gaps.ravel()
-        np.testing.assert_allclose(tda, tda.T, atol=3e-10, rtol=0.)
         np.testing.assert_allclose(hessian, hessian.T, atol=3e-8, rtol=0.)
-    roots, vectors, _ = casida_roots(tda, system.gaps, nroots, 1e-12, comm=comm)
+    roots, vectors, _ = casida_roots(tda, system.gaps, nroots, 1e-12, comm=comm,
+                                      independent=not distributed, solver=casida_solver)
 
     def excited_state(root):
         vector = vectors[:, root]
@@ -176,7 +181,7 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
             t[omitted, kept] = t[kept, omitted].T
             g, _ = orbital_gradient(t)
         rhs = (g-g.T)[:no, no:].ravel()
-        z = solve_z(hessian, rhs, gaps, comm=comm)
+        z = solve_z(hessian, rhs, gaps, comm=domain.comm, solver=z_solver)
         t[:no, no:] = z.reshape(no, nv)/2
         t[no:, :no] = t[:no, no:].T
         g, vh = orbital_gradient(t)
@@ -217,11 +222,14 @@ if __name__ == '__main__':
     cli.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
     cli.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     cli.add_argument("--distributed", action="store_true")
+    cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
+    cli.add_argument("--z-solver", choices=SOLVERS, default="iterative")
     args = cli.parse_args()
     comm = get_comm()
     result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
                               device=args.device, comm=comm, distributed=args.distributed,
-                              exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
+                              exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
+                              casida_solver=args.casida_solver, z_solver=args.z_solver)
     if comm.rank == 0:
         for i, (omega, zerr) in enumerate(zip(result.energies, result.z_residuals)):
             print(f'State {i+1}    {omega:.10f} Ry    Z residual {zerr:.2e} Ry')

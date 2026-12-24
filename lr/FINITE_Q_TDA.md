@@ -8,6 +8,17 @@
 
 `nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
 
+## 为 STE 准备未畸变晶格的激子基
+
+每个 $Q$ 可独立选取根数。默认 `roots = sector.solve(nroots)` 迭代求低根，`sector.solve(nroots, solver="direct")` 对显式矩阵直接对角化。需要完整谱时传 `nroots=sector.gaps.size`。两条路径返回相同布局的能量、振幅和残差，都不会生成原子导数或求 Z 方程。命令行可以直接保存给 STE 使用的振幅。
+
+```bash
+.venv/bin/python -m lr.finite_q h2-ddh.npz --kernel pbe0 --q 1/3 0 0 \
+  --casida-solver direct --nroots 3 --output excitons.npz
+```
+
+逐步扩大激子能量窗口，保留窗口边界完整的简并多重态，用自陷能、平衡位移和 Stokes 位移检验截断收敛。根数较多时可以比较迭代与直接对角化成本。对 $N$ 维复跃迁空间，单份显式矩阵需要 $16N^2$ 字节。Li₂O₂ 的 $32\times18\times62=35712$ 个跃迁对应约 19.00 GiB，还要容纳算子、求解器工作区和输出向量。直接求解按批生成矩阵列，全部 $N$ 列仍需计算。对这种规模，先用部分谱做根数收敛测试更合适。
+
 ## 固定比例的介电依赖杂化泛函
 
 闭壳层全局 DDH 使用 `dft_functional pbe0` 和给定的 `exx_fock_alpha`。程序从 SCF 读取 $\alpha$，在所有 $Q$ 固定该值。局域核为 $(1-\alpha)f_x^{\rm PBE}+f_c^{\rm PBE}$，全程 Coulomb 核的 RI 交换乘一次 $\alpha$。文件和内存入口都按原生 LR 的密度和梯度计算 Libxc 二阶导数。DFPT 对基态 SCF 的分段势求导，使用基态的低密度、小梯度判据。当前没有求介电张量或对 $\alpha$ 求导。
@@ -97,7 +108,7 @@ $$
 
 局域项使用与 DFPT 共用的 [原胞格点积分](../ao/README.md#有限动量的原胞积分)。记 $C_o,C_v$ 为所选占据和空带系数，格点收缩的电子端在左，`X` 的存储顺序为空穴在前。对每个自旋通道先形成 $P_k=C_v(K)X_k^T C_o(k)^\dagger$，将 $\sqrt{w_k}$ 传给 `density`。`project` 得到局域算符 $V_{Kk}$ 后按 $\sqrt{w_k}[C_v(K)^\dagger V_{Kk} C_o(k)]^T$ 投回跃迁空间。即使 $q=0$ 也保留复数有向矩阵。显式采样的 KS 波函数仅用于[测试对照](../ao/test/sampled.py)。
 
-MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何和有向 AO 矩阵都按第一原子分片。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。中小型局域核问题逐列构造稠密 TDA 矩阵，更大的问题按需计算矩阵向量乘。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
+MPI 将原胞实空间格点沿 $x$ 分片，FFT 转置到倒空间的 $y$ 分片。各 rank 累加本地格点投影。交换的 RI 几何和有向 AO 矩阵都按第一原子分片。KS 系数、$S(k)$、跃迁向量和求出的根在各 rank 保留一份。局域核和杂化核均默认按需计算矩阵向量乘。直接求解时 rank 0 按列组装显式矩阵，所有 rank 协作计算每次作用。部分谱的 LOBPCG 使用 $k\to[k+q]$ 的跃迁能隙预条件，并按同一对动量构造初猜。[并行 FFT](src/domain.py) · [初猜及求解器选择](../linalg/README.md)
 
 ## LiF 的小群和激子特征标
 

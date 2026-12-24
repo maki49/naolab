@@ -6,6 +6,20 @@
 
 先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
+## Casida 与 Z-vector 的求解方式
+
+LR-TDDFT 目前求解 Casida 方程的共振 TDA 块。默认按需作用算子，求激子态和计算解析力可以分开。求解方法与 MPI 的 `--distributed` 数据布局独立。
+
+| 入口 | 默认 | 显式矩阵与直接求解 |
+|---|---|---|
+| `FiniteQTDA.solve(nroots)`、`WaterTDA.solve(nroots)` | 迭代求低根 | `solver="direct"` |
+| `lda_force.force_components`、`hse_force.force_components` 中的 Casida | `casida_solver="iterative"` | `casida_solver="direct"` |
+| 同一次力计算的 Z 方程 | `z_solver="iterative"` | `z_solver="direct"` |
+
+命令行对应 `--casida-solver` 和 `--z-solver`。两种求解器都接受 `iterative` 或 `direct`。例如 `--casida-solver direct` 单独用于解析力时，程序只显式构造活性 TDA 矩阵，Z 方程仍在完整占据–空带空间迭代。只求激子态时使用 [有限动量入口](FINITE_Q_TDA.md) 或 [实 Γ 点的 `--solve-only`](HYBRID_TDA.md)，无需生成力的积分导数。
+
+部分谱优先使用带逆能隙预条件的 LOBPCG。试探块相对空间过大时改用 `eigsh`。全谱和复数问题中只差一根的情形（$n_\mathrm{roots}=N-1$）使用稠密对角化。Z 方程默认从零开始用 MINRES。[初猜、算法限制与残差检查](../linalg/README.md)
+
 ## 算例与参考计算
 
 | 入口 | 用途 |
@@ -72,7 +86,7 @@ export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mpiexec -n 2 .venv/bin/python -m lr.hse_force . "$ks" --nvirt 2 --nroots 2 --libxc "$xc"
 ```
 
-默认模式的外层 MPI 分配矩阵列、迭代中的试探向量和各激发态的 Z-vector 与力。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何、AO 网格及力计算所需的响应矩阵，Hartree 卷积仍使用本地 NumPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pybind11/README.md)
+默认模式的外层 MPI 按列分配 LOBPCG 试探向量，按激发态分配 Z-vector 与力。选择显式矩阵时还会分配矩阵列。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何和 AO 网格，Hartree 卷积仍使用本地 NumPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pybind11/README.md)
 
 在装有 CUDA 版 pyabacus 和 pylri 的节点上，给 HSE 命令加 `--device cuda`。Fisherd 作业 2418 使用两个 rank 共用一张 RTX 3090，每个 rank 均运行了 Gint 与 DDLA 的 CUDA kernel。使用多张卡时，可以由启动器对每个进程设置单卡可见。当多卡同时可见时，Gint 与 LibDDLA 0.0.7 使用相同的节点内进程序号选卡。真实设备验收覆盖同节点单卡。[GPU 验收](HSE_FORCE.md)
 
@@ -90,7 +104,7 @@ mpiexec -n 2 .venv/bin/python -m lr.test.verify_mpi hse-force . "$ks" \
 
 ### 分布式网格、RI 和 AO 矩阵
 
-在上述命令后加 `--distributed`，同一通信器的 rank 合作完成一个试探向量的运算。RPA、LDA、HF、HSE TDA 及 LDA、HSE 解析力均支持该选项。实空间沿 x 分片，局部二维 FFT 后用 MPI Alltoallv 转置到 y 分片，完成第三维 FFT。Libxc 使用本地场。电荷归一化和力使用全局归约。Z 方程使用矩阵自由的 MINRES，TDA 迭代也通过集体算子乘法完成。请求全部根或显式核对完整矩阵时仍有稠密分配。
+在上述命令后加 `--distributed`，同一通信器的 rank 合作完成一个试探向量的运算。RPA、LDA、HF、HSE TDA 及 LDA、HSE 解析力均支持该选项。实空间沿 x 分片，局部二维 FFT 后用 MPI Alltoallv 转置到 y 分片，完成第三维 FFT。Libxc 使用本地场。电荷归一化和力使用全局归约。默认的 Z 和 TDA 迭代都通过集体算子乘法完成。显式矩阵模式也可使用该布局，构造每列时全部 rank 协作，稠密求解仍需要相应的矩阵内存。
 
 ```bash
 mpiexec -n 4 .venv/bin/python -m lr.hse_force . "$ks" --distributed \

@@ -15,7 +15,7 @@ from bloch import FourierGrid, k_partners, reduced_coordinate
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
-from lr.solvers import casida_roots
+from lr.solvers import SOLVERS, casida_roots
 from lr.parallel import root_call
 from lr.periodic_orbitals import PeriodicOrbitals
 
@@ -200,18 +200,14 @@ class FiniteQTDA:
                 local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
-    def solve(self, nroots=None, *, tol=1e-10):
+    def solve(self, nroots=None, *, tol=1e-10, solver="iterative"):
+        """Return excitons only. Use solver="direct" to diagonalize the explicit TDA matrix."""
         n = self.gaps.size
         count = min(n, 6) if nroots is None else index(nroots)
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
             raise ValueError("Invalid root count or eigensolver tolerance")
-        # One FFT response per pair suffices for a local kernel. Bound both the
-        # dense Hamiltonian size and number of field evaluations for automatic selection.
-        if self.exchange is None and n <= 1024 and n*np.prod(self.g.mesh) <= 64*1024**2:
-            hamiltonian = np.column_stack([self.apply(x) for x in np.eye(n)])
-        else:
-            hamiltonian = self.apply
-        energies, x, residuals = casida_roots(hamiltonian, self.gaps, count, tol, comm=self.g.comm, dtype=complex)
+        energies, x, residuals = casida_roots(self.apply, self.gaps, count, tol, comm=self.g.comm,
+                                              dtype=complex, solver=solver)
         return TDARoots(self, energies, x, residuals)
 
 
@@ -223,6 +219,7 @@ def main():
     cli.add_argument("--nocc", type=int)
     cli.add_argument("--nvirt", type=int)
     cli.add_argument("--nroots", type=int)
+    cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
     cli.add_argument("--libxc")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
@@ -243,7 +240,7 @@ def main():
     if g.nspin != 1:
         cli.error("Use the Python interface for spin-resolved transitions")
     sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt, libxc=args.libxc)
-    roots = sector.solve(args.nroots, tol=args.tol)
+    roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver)
     def output():
         print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")
         for i, (e, r) in enumerate(zip(roots.energies_ry, roots.residuals_ry), 1):

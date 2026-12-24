@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from lr.parallel import get_comm
+from lr.solvers import SOLVERS
 
 
 def calculate(args, comm):
@@ -15,19 +16,21 @@ def calculate(args, comm):
         model = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt,
                          device=args.device, comm=comm, distributed=args.distributed,
                          exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
-        roots, amplitudes, residuals = model.solve(args.nroots)
+        roots, amplitudes, residuals = model.solve(args.nroots, solver=args.casida_solver)
         # For these isolated water roots the overall sign of each eigenvector is arbitrary.
         return dict(energies=roots, amplitudes=amplitudes, residual=residuals)
+    options = dict(comm=comm, distributed=args.distributed, casida_solver=args.casida_solver,
+                   z_solver=args.z_solver)
     if args.task == 'hse-force':
         from lr.hse_force import force_components
         result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
-                                  device=args.device, comm=comm, distributed=args.distributed,
+                                  device=args.device, **options,
                                   exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
     else:
         if args.device != 'cpu':
             raise ValueError('The LDA force workflow uses the CPU Gint context')
         from lr.lda_force import force_components
-        result = force_components(args.repo, args.work, args.libxc, comm=comm, distributed=args.distributed)
+        result = force_components(args.repo, args.work, args.libxc, **options)
     return dict(energies=result.energies, residual=result.z_residuals, ground=result.ground_force,
                 excitation=result.excitation_force, total=result.total_force, **result.excitation_terms)
 
@@ -70,7 +73,11 @@ def main():
     parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
     parser.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--distributed", action="store_true")
+    parser.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
+    parser.add_argument("--z-solver", choices=SOLVERS, default="iterative")
     args = parser.parse_args()
+    if args.task == "tda" and args.z_solver != "iterative":
+        parser.error("The TDA task does not solve the Z equation")
     if args.task == 'lda-force':
         if args.nvirt is not None or args.nroots is not None:
             parser.error('lda-force takes its active window and lr_nstates from the supplied ABACUS run')

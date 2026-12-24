@@ -46,7 +46,7 @@ xc_lib=/path/to/libxc.so
 mpiexec -n 2 .venv/bin/python -m lr.lda_force . /path/to/ks-case --libxc "$xc_lib"
 ```
 
-默认任务并行模式下，各 rank 分担完整占据–空轨道空间的响应矩阵列，再按激发根分担 Z 方程与力。根进程计算两中心导数、Ewald 力和基态总力，并对 TDA 矩阵对角化。库接口 `force_components(..., comm=comm)` 要求所选通信器中的所有 rank 共同调用，返回顺序一致的全部根。命令行只由根进程打印最终结果。每个 rank 保存完整的 FFT 网格、AO 导数与稠密响应矩阵，后者每进程的内存仍随 $N_{ov}^2$ 增长。
+默认任务并行模式下，根进程驱动 TDA 迭代，各 rank 按激发根分担 Z 方程与力。根进程计算两中心导数、Ewald 力和基态总力。库接口 `force_components(..., comm=comm)` 要求所选通信器中的所有 rank 共同调用，返回顺序一致的全部根。命令行只由根进程打印最终结果。每个 rank 保存完整的 FFT 网格与 AO 导数。`--casida-solver direct` 和 `--z-solver direct` 分别开启显式活性 TDA 矩阵和完整轨道 Hessian。后者每进程的内存随 $N_{ov}^2$ 增长。
 
 使用 `--distributed` 时，双中心导数按 AO 行列分块计算。TDA 和 Z 使用集体算子乘法，局部导数与本地密度收缩后归约原子力。[两种 MPI 模式](README.md#分布式网格ri-和-ao-矩阵)
 

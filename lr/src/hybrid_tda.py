@@ -9,7 +9,7 @@ from scipy.sparse.linalg import LinearOperator
 from ao import density as ao_density, vlocal
 from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
-from lr.solvers import casida_roots
+from lr.solvers import SOLVERS, casida_roots
 from lr.parallel import configure_device, get_comm, root_call
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_stru, require_core_free_pseudo)
@@ -176,17 +176,17 @@ class WaterTDA:
         n = self.gaps.size
         return LinearOperator((n, n), matvec=lambda x: self.apply(x, exchange), dtype=np.float64)
 
-    def _solve_exchange(self, exchange, nroots, tol):
+    def _solve_exchange(self, exchange, nroots, tol, *, solver="iterative"):
         return casida_roots(self.linear_operator(exchange).matvec, self.gaps, nroots, tol,
-                            comm=self.comm, independent=not self.distributed)
+                            comm=self.comm, independent=not self.distributed, solver=solver)
 
-    def solve(self, nroots=None, *, integrals="memory", tol=1e-12):
+    def solve(self, nroots=None, *, integrals="memory", tol=1e-12, solver="iterative"):
         """Return energies [Ry], state-first X[root, occupied, virtual], and residual norms [Ry]."""
         if integrals not in ("memory", "files"):
             raise ValueError("integrals must be memory or files")
         if nroots is None:
             nroots = min(2, self.gaps.size)
-        roots, vectors, residual = self._solve_exchange(self.exchange(integrals), nroots, tol)
+        roots, vectors, residual = self._solve_exchange(self.exchange(integrals), nroots, tol, solver=solver)
         amplitudes = vectors.T.reshape(nroots, *self.gaps.shape)
         return roots, amplitudes, residual
 
@@ -210,6 +210,7 @@ if __name__ == "__main__":
                         help="default is memory for --solve-only, files for validation")
     parser.add_argument("--solve-only", action="store_true", help="solve from ground-state orbitals")
     parser.add_argument("--nroots", type=int, help="number of roots in solve-only mode (default 2)")
+    parser.add_argument("--casida-solver", choices=SOLVERS, default="iterative", help="solver in --solve-only mode")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--nvirt", type=int, help="override virtual window (ksdft defaults to all empty bands)")
     parser.add_argument("--atol", type=float, help="absolute matrix and root tolerance in Ry")
@@ -217,15 +218,15 @@ if __name__ == "__main__":
     parser.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--distributed", action="store_true")
     args = parser.parse_args()
-    if args.nroots is not None and not args.solve_only:
-        parser.error("--nroots requires --solve-only")
+    if (args.nroots is not None or args.casida_solver != "iterative") and not args.solve_only:
+        parser.error("--nroots and --casida-solver require --solve-only")
     if args.atol is not None and args.solve_only:
         parser.error("--atol controls comparison with a native reference")
     system = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt, device=args.device, distributed=args.distributed,
                       exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
     source = args.integrals or ("memory" if args.solve_only else "files")
     if args.solve_only:
-        roots, _, residual = system.solve(args.nroots, integrals=source)
+        roots, _, residual = system.solve(args.nroots, integrals=source, solver=args.casida_solver)
         if system.comm.rank == 0:
             print(f"{system.kernel.upper()} singlet TDA at Gamma, {system.gaps.size} transitions")
             print("Root    excitation [Ry]    residual [Ry]")

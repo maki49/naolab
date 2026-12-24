@@ -8,6 +8,9 @@ from linalg import EigenpairConvergenceError, hermitian_eigenpairs, inverse_diag
 from lr.parallel import collective_solver, map_tasks, root_call
 
 
+SOLVERS = ("iterative", "direct")
+
+
 def casida_guess(gaps, count):
     """ABACUS closed-shell set_x_init in (hole k, occupied, virtual) order.
 
@@ -44,8 +47,11 @@ def casida_guess(gaps, count):
     return x
 
 
-def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False, dtype=float):
-    """Solve the TDA block using the KS gap preconditioner and native cold-start seeds."""
+def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False, dtype=float,
+                 solver="iterative"):
+    """Solve the TDA block by operator iteration or explicit Hermitian diagonalization."""
+    if solver not in SOLVERS:
+        raise ValueError(f"Unknown Casida solver {solver!r}")
     gaps = np.asarray(gaps)
     n = gaps.size
     k = index(nroots)
@@ -54,8 +60,17 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
     independent = independent and comm is not None and comm.size > 1
 
     def solve(op):
-        if n < 5*k:
+        if solver == "direct" or k == n or (k == n-1 and np.issubdtype(op.dtype, np.complexfloating)):
             return hermitian_eigenpairs(op, k, method="eigh", tol=tol)
+
+        def lanczos():
+            # A single band-pair seed can miss whole symmetry sectors.
+            v0 = np.random.default_rng(0).standard_normal(n)
+            return hermitian_eigenpairs(op, k, method="eigsh", initial_guess=v0, tol=tol)
+
+        if n < 5*k:
+            # SciPy's LOBPCG would silently materialize the operator here.
+            return lanczos()
         preconditioner = inverse_diagonal(gaps)
 
         def iterate(width):
@@ -71,8 +86,8 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
             except EigenpairConvergenceError:
                 if width == wider:
                     # A low-rank interaction can also give linearly dependent search directions.
-                    if isinstance(op, np.ndarray) or n <= 64:
-                        return hermitian_eigenpairs(op, k, method="eigh", tol=tol)
+                    if n <= 64 or n < 10*k:
+                        return lanczos()
                     raise
                 width = wider
 
@@ -93,16 +108,24 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
     return collective_solver(comm, apply_block if independent else hamiltonian, run)
 
 
-def solve_z(hessian, rhs, gaps, *, comm=None):
-    """Static orbital response in the full occupied–virtual space, starting from Z=0."""
+def solve_z(hessian, rhs, gaps, *, comm=None, solver="iterative"):
+    """Static response in the full occupied–virtual space, with optional direct solve."""
+    if solver not in SOLVERS:
+        raise ValueError(f"Unknown Z-vector solver {solver!r}")
     n = rhs.size
-    preconditioner = inverse_diagonal(gaps) if gaps is not None else None
 
     def solve(op):
+        if solver == "direct":
+            return solve_linear(op, rhs, method="solve")
+        preconditioner = inverse_diagonal(gaps) if gaps is not None else None
         return solve_linear(op, rhs, method="minres", preconditioner=preconditioner,
                             initial_guess=np.zeros_like(rhs), tol=1e-14, maxiter=max(100, 5*n),
                             atol=1e-10*max(1., np.linalg.norm(rhs)))
 
     if isinstance(hessian, np.ndarray):
-        return solve(hessian)
-    return collective_solver(comm, hessian, lambda apply: solve(LinearOperator((n, n), matvec=apply, dtype=rhs.dtype)))
+        return solve(hessian) if comm is None else root_call(comm, lambda: solve(hessian))
+
+    def run(apply):
+        return solve(LinearOperator((n, n), matvec=lambda x: apply(x.reshape(n)), dtype=rhs.dtype))
+
+    return collective_solver(comm, hessian, run)
