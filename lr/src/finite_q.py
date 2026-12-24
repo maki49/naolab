@@ -13,7 +13,7 @@ import numpy as np
 from abacus_io import require_core_free_pseudo, save_result
 from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
-from symbasis.options import EXCHANGE, Integrals
+from symbasis.options import EXCHANGE, GRID, Integrals
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
@@ -70,7 +70,7 @@ class FiniteQTDA:
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
     def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, exx_symmetry=False,
-                 symmetry_exchange="ao", symmetry_memory_mib=1024):
+                 symmetry_exchange="ao", symmetry_grid="ao", symmetry_memory_mib=1024):
         self.g = g = ground
         if getattr(g, "nspin", 1) == 4:
             raise ValueError("LR-TDDFT does not yet support spinor response kernels")
@@ -91,7 +91,7 @@ class FiniteQTDA:
             raise ValueError("Hybrid LR currently requires a closed shell")
         if exx_symmetry not in (False, True, "auto", "partners"):
             raise ValueError("Choose a boolean, 'auto' or 'partners' for exx_symmetry")
-        self.integrals = Integrals(exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
+        self.integrals = Integrals(grid=symmetry_grid, exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
         if symmetry_exchange == "matrix" and self.kernel not in HYBRIDS:
             raise ValueError("Projected exchange needs a hybrid kernel")
         self.exx_symmetry = exx_symmetry
@@ -203,6 +203,11 @@ class FiniteQTDA:
         from lr.symmetry import TransitionSymmetry
         return TransitionSymmetry(self)
 
+    @cached_property
+    def grid_orbits(self):
+        from symbasis.grid import GridOrbits
+        return GridOrbits(self.g.domain, self.symmetry.operations, self.q)
+
     def irrep(self, label):
         """One matrix-free block in the ordering of symmetry.irreps."""
         from lr.irrep import IrrepBlock
@@ -266,7 +271,7 @@ class FiniteQTDA:
 
     def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None):
         """Solve the full space or selected little-group blocks, keeping complete partners."""
-        if symmetry or irreps is not None or self.integrals.exchange != "ao":
+        if symmetry or irreps is not None or self.integrals.enabled:
             from lr.irrep import solve_irreps
             return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver))
         n = self.gaps.size
@@ -292,6 +297,8 @@ def main():
     cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
     cli.add_argument("--symmetry-exchange", choices=EXCHANGE, default="ao",
                      help="Project RI exchange onto each small irrep, or keep the AO path")
+    cli.add_argument("--symmetry-grid", choices=GRID, default="ao",
+                     help="Store transition densities or orbitals on grid representatives")
     cli.add_argument("--symmetry-memory-mib", type=int, default=1024,
                      help="Per-rank budget for projected integrals in MiB")
     cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
@@ -316,7 +323,8 @@ def main():
         cli.error("Use the Python interface for spin-resolved transitions")
     sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
                         libxc=args.libxc, exx_symmetry=args.exx_symmetry,
-                        symmetry_exchange=args.symmetry_exchange, symmetry_memory_mib=args.symmetry_memory_mib)
+                        symmetry_exchange=args.symmetry_exchange, symmetry_grid=args.symmetry_grid,
+                        symmetry_memory_mib=args.symmetry_memory_mib)
     roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
                          symmetry=args.symmetry, irreps=args.irreps)
     def output():

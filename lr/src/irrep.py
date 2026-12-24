@@ -6,6 +6,7 @@ import numpy as np
 from lr.parallel import root_call
 from lr.solvers import casida_roots
 from symbasis.exchange import project_exchange
+from symbasis.grid import DensityMap
 from symbasis.pairs import TransitionMap
 
 
@@ -14,7 +15,8 @@ class IrrepBlock(TransitionMap):
 
     def __init__(self, sector, label):
         self.sector = sector
-        self.exchange_matrix = None
+        self.grid_map = self.exchange_matrix = None
+        self._reserved = 0
         self._prepared = False
         super().__init__(sector.symmetry, label, collect=lambda f: root_call(sector.g.comm, f))
         d = self.dimension
@@ -39,19 +41,40 @@ class IrrepBlock(TransitionMap):
         copies = sum(len(star.members)*(sl.stop-sl.start) for star, sl, _ in self.parts)
         return 16*(self.size**2 + self.dimension*copies*nt)
 
+    def _prepare_grid(self):
+        s = self.sector
+        if s.integrals.grid != "ao":
+            no, nv = s.gaps.shape[1:]
+            self.grid_map = DensityMap.prepare(
+                s.grid_orbits, s.g.grid.integrator, s.g.k, s.g.c[:, :, s.occ.start:s.virt.stop],
+                s.g.weights, s.partner, slice(0, no), slice(no, no+nv), self, s.integrals, self._reserved)
+        self._prepared = True
+
     def apply(self, z):
         if not self._prepared:
             next(_prepared_blocks([self]))
+        s = self.sector
+        z = np.asarray(z).reshape(self.size)
+        native_exchange = s.exchange is not None and self.exchange_matrix is None
+        n = next(iter(self.actions.values())).shape[0] if native_exchange and s.exx_symmetry else 1
+        batch = self._columns(z, np.arange(n)).T.reshape(n, *s.gaps.shape)
+        x = batch[0]
+        # Sum partial AO results together. Cached actions are already collective.
+        local = None if self.grid_map is not None else s._scalar_local(x)
+        if native_exchange:
+            ex = (s._reduced_exchange(batch, self.actions)[0] if s.exx_symmetry else
+                  s.exchange.apply(x, s.partner, s.occ, s.virt))
+            local = s.alpha*ex if local is None else local + s.alpha*ex
+        y = s.gaps*x
+        if local is not None:
+            y += s.g.domain.sum(local)
+        out = self.project(y)
+        if self.grid_map is not None:
+            rho = self.grid_map.density(z).reshape(s.fft.phase.shape)
+            out += self.grid_map.project(s.potential(rho))
         if self.exchange_matrix is not None:
-            s = self.sector
-            x = self.expand(z).reshape(s.gaps.shape)
-            local = s.g.domain.sum(s._scalar_local(x))
-            return self.project(s.gaps*x + local) + self.exchange_matrix @ z
-        if self.sector.exx_symmetry and self.sector.exchange is not None:
-            n = next(iter(self.actions.values())).shape[0]
-            y = self.sector._apply_reduced(self._columns(z, np.arange(n)), self.actions)
-            return self.project(y[:, 0])
-        return self.project(self.sector.apply(self.expand(z)))
+            out += self.exchange_matrix @ z
+        return out
 
 
 def _prepared_blocks(blocks):
@@ -70,26 +93,30 @@ def _prepared_blocks(blocks):
         nk, no, nv = s.gaps.shape
         matrices = project_exchange(products, s.symmetry.operations, s.partner, slice(0, no),
                                     slice(no, no+nv), batch, -2*s.alpha/nk, s.g.comm)
+        reserved = products.nbytes + sum(a.nbytes for a in matrices)
         for b, matrix in zip(batch, matrices):
             b.exchange_matrix = matrix
-            b._prepared = True
+            b._reserved = reserved
+        del matrices
+        for item in batch:
+            item._prepare_grid()
+            yield item
 
     pending, used = [], 0
     for block in blocks:
         if products is None or not options.fits(products.nbytes+block.projection_bytes):
-            block._prepared = True
+            block._reserved = products.nbytes if products is not None else 0
+            block._prepare_grid()
             yield block
             continue
         cost = block.projection_bytes
         if pending and products.nbytes+used+cost > options.limit:
-            prepare(pending)
-            yield from pending
+            yield from prepare(pending)
             pending, used = [], 0
         pending.append(block)
         used += cost
     if pending:
-        prepare(pending)
-        yield from pending
+        yield from prepare(pending)
 
 
 def solve_irreps(sector, labels, nroots, tol, solver):
@@ -114,7 +141,7 @@ def solve_irreps(sector, labels, nroots, tol, solver):
         k = min(block.gaps.size, (count+d-1)//d)
         w, z, res = casida_roots(block.apply, block.gaps, k, tol, comm=sector.g.comm,
                                   dtype=complex, solver=solver)
-        block.exchange_matrix = None
+        block.grid_map = block.exchange_matrix = None
         candidates.extend((e, block, v, error) for e, v, error in zip(w, z.T, res))
 
     candidates.sort(key=lambda item: item[0])

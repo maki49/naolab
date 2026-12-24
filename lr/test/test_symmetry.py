@@ -22,6 +22,19 @@ class DirectedExchange(unittest.TestCase):
         from dft import run_scf
         cls.g = PeriodicOrbitals.from_scf(run_scf(ROOT/"dfpt/examples/h2-ddh"))
 
+    def test_signed_phase_and_integral_policies(self):
+        for q in ([1/3, 0, 0], [-1/3, 0, 0]):
+            ref = FiniteQTDA(self.g, q).solve(2, solver="direct")
+            for mode in ("table", "orbitals"):
+                s = FiniteQTDA(self.g, q, symmetry_exchange="matrix", symmetry_grid=mode)
+                roots = s.solve(2, solver="direct")
+                np.testing.assert_allclose(roots.energies_ry, ref.energies_ry, atol=2e-11, rtol=0)
+                np.testing.assert_array_less(roots.full_residuals(), 2e-11)
+        for kwargs in (dict(symmetry_grid="bad"), dict(symmetry_memory_mib=0),
+                       dict(symmetry_exchange="bad")):
+            with self.assertRaises(ValueError):
+                FiniteQTDA(self.g, q, **kwargs)
+
     def test_translation_phase_and_shared_geometry(self):
         rng = np.random.default_rng(310)
         for q in ([1/3, 0, 0], [-1/3, 0, 0]):
@@ -140,6 +153,36 @@ class PartnerExchange(unittest.TestCase):
         c = state["coefficients"]
         phases = np.random.default_rng(61).normal(size=(len(c), 1, c.shape[-1]))
         cls.g = PeriodicOrbitals.from_scf(dict(state, coefficients=c*np.exp(1j*phases)))
+
+    def test_grid_and_exchange_combinations(self):
+        rng = np.random.default_rng(90)
+        for q, label in (([0, 0, 0], 8), ([.5, .5, 0], 0)):
+            for mode, exchange in (("table", "matrix"), ("orbitals", "matrix"), ("table", "ao")):
+                s = FiniteQTDA(self.g, q, symmetry_exchange=exchange, symmetry_grid=mode,
+                               exx_symmetry=True)
+                b = s.irrep(label)
+                z = rng.normal(size=b.size) + 1j*rng.normal(size=b.size)
+                x = b.expand(z)
+                ref = b.project(s._apply_full(x))
+                with patch.object(s, "_scalar_local", side_effect=AssertionError("AO grid")):
+                    y = b.apply(z)
+                np.testing.assert_allclose(y, ref, atol=2e-11, rtol=0)
+                np.testing.assert_allclose(b.grid_map.density(z),
+                                           s._density(x.reshape(s.gaps.shape), s.occ, s.virt),
+                                           atol=2e-12, rtol=0)
+                v = rng.normal(size=s.fft.phase.size)+1j*rng.normal(size=s.fft.phase.size)
+                lhs = self.g.domain.sum(np.vdot(b.grid_map.density(z), v))*self.g.dv
+                np.testing.assert_allclose(lhs, np.vdot(z, b.grid_map.project(v)), atol=2e-12, rtol=0)
+
+    def test_projected_batch_and_grid_fallback(self):
+        from symbasis.options import Integrals
+        policy = Integrals(grid="auto", memory_mib=1)
+        self.assertEqual(policy.grid_mode(128, 512, 0), "table")
+        self.assertEqual(policy.grid_mode(128, 1 << 20, 0), "orbitals")
+        self.assertEqual(policy.grid_mode(128, 512, 1 << 20), "ao")
+        s = FiniteQTDA(self.g, [.5, .5, 0], symmetry_exchange="auto", symmetry_grid="auto")
+        roots = s.solve(2, solver="direct", irreps=[0, 1])
+        np.testing.assert_array_less(roots.full_residuals(), 2e-11)
 
     def test_projected_exchange_and_shared_fit(self):
         rng = np.random.default_rng(67)

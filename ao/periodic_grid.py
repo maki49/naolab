@@ -220,3 +220,22 @@ class PeriodicGrid:
         """Return <mu,k|V|-grad nu,k> for a periodic real field."""
         data = self.integrator.cal_gint_dvlocal(np.asarray(field).reshape(self.shape))
         return -np.stack([self._fold(axis) for axis in data], axis=1)
+
+
+def sample_orbitals(grid, k, coeff, points):
+    """Temporary Bloch sums on sorted local point indices, then AO -> orbital."""
+    result = np.empty((len(k), len(points), coeff.shape[-1]), complex)
+    phases = {}
+    for tile in grid.tiles(512):
+        start, stop = np.searchsorted(points, [tile.points.start, tile.points.stop])
+        if start == stop:
+            continue
+        rows = points[start:stop]-tile.points.start
+        chi = np.zeros((len(k), len(rows), grid.nao), complex)
+        for image in tile.images:
+            r = tuple(image.translation)
+            if r not in phases:
+                phases[r] = np.exp(2j*np.pi*(k @ r))
+            chi[:, :, image.orbitals] += phases[r][:, None, None]*image.values[rows]
+        result[:, start:stop] = chi @ coeff
+    return result

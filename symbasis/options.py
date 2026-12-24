@@ -3,15 +3,19 @@ from dataclasses import dataclass
 from operator import index
 
 
+GRID = ("ao", "auto", "table", "orbitals")
 EXCHANGE = ("ao", "auto", "matrix")
 
 
 @dataclass(frozen=True)
 class Integrals:
+    grid: str = "ao"
     exchange: str = "ao"
     memory_mib: int = 1024
 
     def __post_init__(self):
+        if self.grid not in GRID:
+            raise ValueError(f"Choose symmetry_grid from {GRID}")
         if self.exchange not in EXCHANGE:
             raise ValueError(f"Choose symmetry_exchange from {EXCHANGE}")
         if index(self.memory_mib) <= 0:
@@ -27,3 +31,19 @@ class Integrals:
         if self.exchange == "matrix":
             raise MemoryError("Projected exchange exceeds symmetry_memory_mib; use auto or ao")
         return False
+
+    @property
+    def enabled(self):
+        return self.exchange != "ao" or self.grid != "ao"
+
+    def grid_mode(self, samples, table, reserved):
+        """Include the temporary orbital samples during table construction."""
+        if self.grid == "ao":
+            return "ao"
+        if self.grid != "orbitals" and reserved+samples+table <= self.limit:
+            return "table"
+        if self.grid != "table" and reserved+samples <= self.limit:
+            return "orbitals"
+        if self.grid == "auto":
+            return "ao"
+        raise MemoryError("Representative grid exceeds symmetry_memory_mib; use auto or ao")
