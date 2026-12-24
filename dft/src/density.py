@@ -50,8 +50,8 @@ class Density:
 
         def contract(component):
             if orbitals.gamma and not g.cal_force:
-                return density(grid, component[0], symmetric=True)
-            packed = (pack_density(grid, component[0], orbitals.offsets) if orbitals.gamma else
+                return density(grid, component[0].real, symmetric=True)
+            packed = (pack_density(grid, component[0].real, orbitals.offsets) if orbitals.gamma else
                       pack_density(grid, component, orbitals.offsets, kpoints=g.k))
             if g.cal_force:
                 self.blocks.append(packed)

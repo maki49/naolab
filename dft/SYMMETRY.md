@@ -101,3 +101,9 @@ OMP_NUM_THREADS=1 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --bas
 OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --basis dzp --repeats 11
 OMP_NUM_THREADS=4 .venv/bin/python -m dft.test.benchmark_exchange --size 4 --basis dzp --device cuda --repeats 11
 ```
+
+## 在代表点内部对角化
+
+`run_scf(case, symmetry_basis=True)` 或 `python -m dft CASE --symmetry-basis` 在标量闭壳层的各代表点上进一步按幺正小群分块。此选项启用空间群对称性，需要 stateid 的小表示依赖。保留普通 AO 路径作为默认。显式指定 `symmetry=0` 或 `-1` 时不能同时要求分块。磁性和 SOC 仍用原路径。
+
+每个原子轨道块按胞相位和实球谐旋转变换。对每个小表示求独立交织映射，再在各自重数空间用 $S$ 的 Cholesky 分解正交化，所有伙伴共用同一变换。每轮 SCF 只解一个伙伴的本征问题，恢复全部伙伴后按能量合并，再截断到所需带数。占据、额外验隙带、混合、力与原有输出顺序共享普通 SCF 实现。输出的 `max_symmetry_block` 为最大重数块维数。简并空间内的轨道规范可以改变，比较密度矩阵或整个子空间。
