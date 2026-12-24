@@ -13,7 +13,7 @@ import numpy as np
 from abacus_io import require_core_free_pseudo, save_result
 from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
-from symbasis.options import EXCHANGE, GRID, Integrals
+from symbasis.options import Integrals, add_integral_arguments
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
@@ -295,12 +295,7 @@ def main():
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
     cli.add_argument("--libxc")
     cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
-    cli.add_argument("--symmetry-exchange", choices=EXCHANGE, default="ao",
-                     help="Project RI exchange onto each small irrep, or keep the AO path")
-    cli.add_argument("--symmetry-grid", choices=GRID, default="ao",
-                     help="Store transition densities or orbitals on grid representatives")
-    cli.add_argument("--symmetry-memory-mib", type=int, default=1024,
-                     help="Per-rank budget for projected integrals in MiB")
+    add_integral_arguments(cli)
     cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
     cli.add_argument("--exx-symmetry", nargs="?", const="auto", choices=("auto", "partners"), default=False,
                      help="Reduce exchange outputs. With --symmetry, 'partners' forces the full little group")

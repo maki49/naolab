@@ -12,9 +12,11 @@ from electrostatics import ion_energy
 from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
 from lr.parallel import configure_device, get_comm, map_tasks, root_call
+from symbasis.options import Integrals
 from symbasis.orbitals import orbital_blocks, orthogonalizer
 from xc.fields import LocalXC, SpinorXC
 from xc.core import CoreCharge
+from .adapted import prepare_integrals
 from .density import Density, normalize, total_charge
 from .exchange import Fock, expectation
 from .forces import ground_forces
@@ -63,7 +65,7 @@ class _Pulay:
 
 class _Orbitals:
     """Distributed grid projections and k-parallel generalized diagonalization."""
-    def __init__(self, g, domain, comm, device, *, symmetry_basis=False):
+    def __init__(self, g, domain, comm, device, *, symmetry_basis=False, integrals=Integrals()):
         self.g, self.domain, self.comm = g, domain, comm
         basis = load_orbitals(g.orbitals)
         self.sym = None
@@ -97,9 +99,13 @@ class _Orbitals:
             # Compute each k basis once, then share the chosen copy gauges.
             self.blocks = map_tasks(comm, len(g.k),
                                     lambda k: orbital_blocks(self.sym.ops, g.k[k], self.s[k]))
+        self.integrals = prepare_integrals(self, integrals)
+        self.cached_grid = self.integrals is not None and self.integrals.grid is not None
         self.transform = {}
 
     def project(self, field):
+        if self.cached_grid:
+            return self.integrals.project(field)
         if self.gamma:
             return self.domain.sum(vlocal(self.grid, field))[None]
         matrix = fold_blocks(self.grid.local_blocks(field), self.g.lattice, self.g.k, self.offsets)
@@ -151,7 +157,8 @@ class _Orbitals:
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
             exx_backend="libri", symmetry=None, exx_symmetry_realspace=None,
-            initial_density=None, return_potential=False, symmetry_basis=False):
+            initial_density=None, return_potential=False, symmetry_basis=False,
+            symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -175,6 +182,9 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     Set exx_symmetry_realspace=True with symmetry=1 to select native K(R) sectors.
     symmetry_basis uses the unitary little group inside each scalar representative.
     It selects symmetry=1 when no symmetry override is given.
+    symmetry_grid ("table", "orbitals", "auto") and symmetry_exchange
+    ("matrix", "auto") imply symmetry_basis. Both default to "ao".
+    Auto modes use symmetry_memory_mib per rank for projected integrals.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
     if device not in ("cpu", "cuda"):
@@ -187,7 +197,11 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         if not available:
             raise RuntimeError("CUDA Gint must be available on every MPI rank")
     configure_device(comm, device)
+    options = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
+    symmetry_basis = symmetry_basis or options.enabled
     g = System(case)
+    if options.exchange == "matrix" and not g.alpha:
+        raise ValueError("Projected exchange needs a hybrid functional")
     if symmetry is not None:
         g.symmetry = symmetry
     if symmetry_basis:
@@ -202,11 +216,17 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         g.cal_force = forces
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
-    orbitals = _Orbitals(g, domain, comm, device, symmetry_basis=symmetry_basis)
+    orbitals = _Orbitals(g, domain, comm, device, symmetry_basis=symmetry_basis, integrals=options)
     sym = orbitals.sym
     if sym and verbose and not comm.rank:
         print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")
-    exchange = Fock(orbitals, exx_backend, device) if g.alpha else None
+    cached = orbitals.integrals
+    projected = cached is not None and cached.kernel is not None
+    exchange = Fock(orbitals, exx_backend, device) if g.alpha and not projected else None
+    grid_mode = cached.grid.mode if orbitals.cached_grid else "ao"
+    exchange_mode = "matrix" if projected else "ao"
+    if options.enabled and verbose and not comm.rank:
+        print(f"Symmetry integrals: grid={grid_mode}, exchange={exchange_mode}")
     if exchange and exchange.stars and verbose and not comm.rank:
         print(f"Exchange: {len(exchange.stars.sectors)}/{exchange.stars.count} real-space blocks")
     fock = dfock = 0.
@@ -253,8 +273,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         eh, exc, deband = dv*domain.sum(np.array([.5*np.sum(total*vh), np.sum((total+core)*xc.eps),
                                                 -np.sum(total_charge(out)*vh)-np.sum(out*xc.v)]))
         exx = 0.
-        if exchange:
-            updated = exchange.matrix(density.kdm)
+        if g.alpha:
+            updated = cached.exchange(density.reduced) if projected else exchange.matrix(density.kdm)
             exx = .5*expectation(updated, density.kdm, g.weights)
             if np.ndim(fock):
                 deband -= expectation(fock, density.kdm, g.weights)
@@ -280,8 +300,10 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if converged and g.cal_force:
         force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
-        if exchange:
-            force += exchange.force(density.kdm)
+        if g.alpha:
+            # Projected SCF still uses the fixed-AO derivatives, once at convergence.
+            derivatives = exchange if exchange is not None else Fock(orbitals, exx_backend, device)
+            force += derivatives.force(density.kdm)
         if sym:
             force = sym.forces(force)
     if comm.size > 1:
@@ -320,6 +342,10 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if orbitals.blocks is not None:
         result.update(symmetry_basis=True, max_symmetry_block=max(
             a.shape[-1] for blocks in orbitals.blocks for a in blocks))
+    if options.enabled:
+        result.update(symmetry_grid=grid_mode, symmetry_exchange=exchange_mode)
+        if cached is not None:
+            result["invariant_density_size"] = cached.mapping.size
     if exchange and exchange.stars:
         result.update(exchange_blocks=exchange.stars.count,
                       irreducible_exchange_blocks=len(exchange.stars.sectors))
@@ -350,7 +376,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     if return_potential:
         result["local_potential_Ry"] = (potential if comm.size == 1 else
                                         np.concatenate(comm.allgather(potential), axis=1))
-        if exchange:
+        if g.alpha:
             f = sym.matrices(updated) if sym else updated
             result["exchange_potential_Ry"] = f if g.nspin == 2 else f[0]
             result["overlap"] = sym.matrices(orbitals.s[None])[0] if sym else orbitals.s

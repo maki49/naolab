@@ -47,3 +47,12 @@ class Integrals:
         if self.grid == "auto":
             return "ao"
         raise MemoryError("Representative grid exceeds symmetry_memory_mib; use auto or ao")
+
+
+def add_integral_arguments(parser):
+    parser.add_argument("--symmetry-exchange", choices=EXCHANGE, default="ao",
+                        help="Project RI exchange into the symmetry basis or keep the AO path")
+    parser.add_argument("--symmetry-grid", choices=GRID, default="ao",
+                        help="Store pair density tables or orbitals on grid representatives")
+    parser.add_argument("--symmetry-memory-mib", type=int, default=1024,
+                        help="Per-rank budget for projected integrals in MiB")

@@ -8,21 +8,7 @@ import numpy as np
 
 from dft import run_scf
 from dft.test.test_symmetry import occupied
-from dft.test.verify_scf import ROOT
-
-
-def si_input(case, *, hybrid=False, nbands=8):
-    si = ROOT/"dft/examples/si"
-    inp = (si/"INPUT").read_text().replace("../../../tests/PP_ORB", str(ROOT/"tests/PP_ORB"))
-    kpt = (si/"KPT").read_text()
-    if hybrid:
-        inp = inp.replace("functional pbe", "functional pbe0")
-        ddh = (ROOT/"dfpt/examples/h2-ddh/INPUT").read_text().splitlines(keepends=True)
-        inp += "".join(line for line in ddh if line.startswith("exx_"))
-        kpt = kpt.replace("MP", "Gamma")
-    (case/"INPUT").write_text(inp.replace("nbands 8", f"nbands {nbands}"))
-    (case/"KPT").write_text(kpt)
-    (case/"STRU").write_bytes((si/"STRU").read_bytes())
+from dft.test.verify_scf import ROOT, prepare, si_input
 
 
 @unittest.skipUnless(find_spec("stateid") and find_spec("spgrep"), "requires stateid[symmetry]")
@@ -47,6 +33,8 @@ class AdaptedSCF(unittest.TestCase):
             result = self.compare(case, symmetry_basis=True)
             self.assertEqual(result["coefficients"].shape, (8, 8, 4))
             self.assertLess(result["max_symmetry_block"], 8)
+            with self.assertRaisesRegex(ValueError, "hybrid functional"):
+                run_scf(case, symmetry_exchange="matrix")
             with self.assertRaisesRegex(ValueError, "symmetry=1"):
                 run_scf(case, symmetry=0, symmetry_basis=True)
 
@@ -58,3 +46,97 @@ class AdaptedSCF(unittest.TestCase):
             result = self.compare(case, symmetry_basis=True, exx_symmetry_realspace=True)
             self.assertEqual(result["max_symmetry_block"], 2)
             self.assertLess(result["irreducible_exchange_blocks"], result["exchange_blocks"])
+
+    def test_shifted_mesh_samples_and_budget(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, nbands=4)
+            result = self.compare(case, symmetry_grid="orbitals")
+            self.assertEqual(result["symmetry_grid"], "orbitals")
+            sampled = result["density"]
+            result = run_scf(case, symmetry_grid="auto", symmetry_memory_mib=1)
+            self.assertEqual(result["symmetry_grid"], "ao")
+            np.testing.assert_allclose(result["density"], sampled, atol=2.e-10)
+            with self.assertRaisesRegex(MemoryError, "symmetry_memory_mib"):
+                run_scf(case, symmetry_grid="table", symmetry_memory_mib=1)
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_cached_integrals_and_analytic_forces(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            result = self.compare(case, symmetry_grid="table", symmetry_exchange="matrix")
+            self.assertEqual(result["symmetry_grid"], "table")
+            self.assertEqual(result["symmetry_exchange"], "matrix")
+            self.assertEqual(result["invariant_density_size"], 20)
+            (case/"KPT").write_text((case/"KPT").read_text().replace("Gamma", "MP"))
+            with self.assertRaisesRegex(ValueError, "Gamma-centered"):
+                run_scf(case, symmetry_exchange="matrix")
+            result = run_scf(case, symmetry_exchange="auto", symmetry_grid="orbitals")
+            self.assertEqual(result["symmetry_exchange"], "ao")
+            self.assertEqual(result["symmetry_grid"], "orbitals")
+            self.assertTrue(result["converged"])
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_gamma_exchange_only(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)/"pbe0"
+            prepare(case, "pbe0")
+            result = self.compare(case, symmetry_exchange="matrix")
+            self.assertEqual(result["symmetry_grid"], "ao")
+            self.assertEqual(result["symmetry_exchange"], "matrix")
+            self.assertEqual(len(result["kpoints"]), 1)
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_no_native_contractions_in_cached_scf(self):
+        from unittest.mock import patch
+
+        case = ROOT/"dfpt/examples/h2-ddh"
+        with (patch("dft.src.density.density", side_effect=AssertionError),
+              patch("dft.src.scf.vlocal", side_effect=AssertionError),
+              patch("dft.src.exchange.Fock.__init__", side_effect=AssertionError)):
+            result = run_scf(case, symmetry_grid="auto", symmetry_exchange="auto", forces=False)
+        self.assertTrue(result["converged"])
+        self.assertEqual(result["symmetry_exchange"], "matrix")
+        self.assertEqual(result["symmetry_grid"], "table")
+        self.assertAlmostEqual(result["energy_Ry"], -2.397117410993386, delta=1.e-9)
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_random_hermitian_and_time_reversal(self):
+        from dft.src.adapted import prepare_integrals
+        from dft.src.exchange import Fock
+        from dft.src.inputs import System
+        from dft.src.scf import _Orbitals
+        from lr.domain import GridDomain
+        from lr.parallel import get_comm
+        from symbasis.options import Integrals
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            g, comm = System(case), get_comm()
+            g.symmetry = 1
+            # A generic origin excludes nontrivial FFT rotations. The two
+            # unitary stars at +/- 1/3 are only related by conjugation.
+            g.sites += np.array([.037, .083, .021])
+            g.k = np.array([[0., 0., 0.], [1/3, 0., 0.], [-1/3, 0., 0.]])
+            g.weights = np.ones(3)/3
+            domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
+            orb = _Orbitals(g, domain, comm, "cpu", symmetry_basis=True)
+            self.assertEqual(len(g.k), 2)
+            rng = np.random.default_rng(317)
+            x = rng.normal(size=orb.s.shape)+1j*rng.normal(size=orb.s.shape)
+            dm = x+x.conj().swapaxes(-1, -2)
+            v = rng.normal(size=g.mesh)[domain.real_slice].copy()
+            reference = Fock(orb, "libri", "cpu").matrix([dm])
+            potential = orb.project(v)
+            projected = prepare_integrals(orb, Integrals("orbitals", "matrix"))
+            mapping = projected.mapping
+            self.assertEqual(mapping.size, 3*orb.grid.nao**2)
+            p = mapping.pack_density(dm)
+            np.testing.assert_allclose(mapping.project(mapping.partners(p)), p, atol=1.e-12)
+            np.testing.assert_allclose(projected.exchange(p), reference, atol=3.e-10, rtol=0.)
+            np.testing.assert_allclose(projected.project(v), potential, atol=3.e-10, rtol=0.)
+            charge = projected.density(p)
+            trace = np.einsum("k,kij,kji->", g.weights, dm, potential).real
+            self.assertAlmostEqual(domain.sum(np.sum(v*charge))*orb.grid.grid_weight, trace, delta=2.e-10)

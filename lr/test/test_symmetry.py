@@ -138,21 +138,40 @@ class PartnerExchange(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from dft import run_scf
-        # Diamond with p orbitals, fractional translations, and a full Gamma
-        # mesh for periodic exchange. Use the hybrid settings of the H2 case.
-        si = ROOT/"dft/examples/si"
+        from dft.test.verify_scf import si_input
         with TemporaryDirectory() as tmp:
             case = Path(tmp)
-            inp = (si/"INPUT").read_text().replace("../../../tests/PP_ORB", str(ROOT/"tests/PP_ORB"))
-            hybrid = (ROOT/"dfpt/examples/h2-ddh/INPUT").read_text().splitlines(keepends=True)
-            (case/"INPUT").write_text(inp.replace("functional pbe", "functional pbe0")
-                                      + "".join(line for line in hybrid if line.startswith("exx_")))
-            (case/"KPT").write_text((si/"KPT").read_text().replace("MP", "Gamma"))
-            (case/"STRU").write_bytes((si/"STRU").read_bytes())
+            si_input(case, hybrid=True)
             state = run_scf(case)
         c = state["coefficients"]
         phases = np.random.default_rng(61).normal(size=(len(c), 1, c.shape[-1]))
-        cls.g = PeriodicOrbitals.from_scf(dict(state, coefficients=c*np.exp(1j*phases)))
+        cls.state = dict(state, coefficients=c*np.exp(1j*phases))
+        cls.g = PeriodicOrbitals.from_scf(cls.state)
+
+    def test_projected_exchange_against_bse_direct_term(self):
+        from lr.bse import GWScreening, _optional_mbpt
+        from lr.irrep import _prepared_blocks
+        from lr.periodic_exchange import spencer_integrals
+
+        mbpt = _optional_mbpt()
+        if not hasattr(getattr(mbpt, "Dataset", None), "prepare_bse") or (
+                self.g.comm.size > 1 and not getattr(mbpt, "mpi", False)):
+            self.skipTest("requires compatible LibBSE bindings")
+        # Use the same interaction for the bare and screened slots. BSE's
+        # unscaled direct term is positive in Hartree and includes 1/Nk.
+        plan = None
+        for q, label in (([0, 0, 0], 8), ([.5, .5, 0], 0)):
+            s = FiniteQTDA(self.g, q, symmetry_exchange="matrix")
+            if plan is None:
+                ex = s.exchange
+                cs, vs = spencer_integrals(self.g, ex.mesh, range(len(self.g.sites)), ex.options)
+                model = GWScreening(self.state, integrals=(cs, vs))
+                plan = model.dataset.prepare_bse(model.vs, model.vs)
+            direct = plan.kernels(s.q, components=(False, True, False, False))[1]
+            b = next(_prepared_blocks([s.irrep(label)]))
+            w = np.column_stack([b.expand(e) for e in np.eye(b.size)])
+            expected = -2*s.alpha*(w.conj().T @ direct @ w)
+            np.testing.assert_allclose(b.exchange_matrix, expected, atol=2.e-11, rtol=0.)
 
     def test_grid_and_exchange_combinations(self):
         rng = np.random.default_rng(90)
