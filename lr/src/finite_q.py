@@ -1,6 +1,7 @@
 """Periodic singlet and collinear LR-TDDFT in the Tamm–Dancoff approximation at fixed q."""
 import argparse
 from dataclasses import dataclass
+from functools import cached_property
 import json
 from operator import index
 from pathlib import Path
@@ -61,7 +62,7 @@ class FiniteQTDA:
     def from_scf(cls, state, q, *, comm=None, **kwargs):
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
-    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None):
+    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, exx_symmetry=False):
         self.g = g = ground
         if getattr(g, "nspin", 1) == 4:
             raise ValueError("LR-TDDFT does not yet support spinor response kernels")
@@ -80,6 +81,8 @@ class FiniteQTDA:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
         if self.kernel in HYBRIDS and getattr(g, "nspin", 1) == 2:
             raise ValueError("Hybrid LR currently requires a closed shell")
+        self.exx_symmetry = exx_symmetry
+        self.exchange_stars = None
         self.alpha = 0.
         if self.kernel == "pbe0":
             self.alpha = pbe0_fraction(inp)
@@ -181,6 +184,40 @@ class FiniteQTDA:
         local = c[self.partner, :, virt].conj().swapaxes(1, 2) @ v @ c[:, :, occ]
         return self.sqrtw[:, None, None]*local.swapaxes(1, 2)
 
+    @cached_property
+    def symmetry(self):
+        """Compute the scalar finite-Q sewings and small irreps once, in memory."""
+        from lr.symmetry import TransitionSymmetry
+        return TransitionSymmetry(self)
+
+    def _reduced_exchange(self, vectors, actions):
+        from lr.exchange_stars import ExchangeStars
+        if self.exchange_stars is None or self.exchange_stars.indices != tuple(actions):
+            ex = self.exchange
+            self.exchange_stars = ExchangeStars(self.symmetry, actions, ex.mesh,
+                                                ex.cell_repeat(self.partner), self.g.comm)
+        return self.exchange.reduced(vectors, self.partner, self.occ, self.virt,
+                                     self.exchange_stars, actions)
+
+    def _scalar_local(self, x):
+        dn = self._density(x, self.occ, self.virt)
+        field = self.potential(dn.reshape(self.fft.phase.shape))
+        return self._project(field, self.occ, self.virt)
+
+    def apply_block(self, vectors):
+        """Apply independent columns, sharing EXX images only for a closed span."""
+        vectors = np.asarray(vectors)
+        if vectors.ndim != 2 or vectors.shape[0] != self.gaps.size or not vectors.shape[1]:
+            raise ValueError("Expected a nonempty (transitions, columns) array")
+        if not self.exx_symmetry or self.exchange is None:
+            return np.column_stack([self.apply(v) for v in vectors.T])
+        sym = self.symmetry
+        actions = root_call(self.g.comm, lambda: sym.exchange_actions(vectors))
+        batch = vectors.T.reshape(-1, *self.gaps.shape)
+        local = np.array([self._scalar_local(x) for x in batch])
+        local += self.alpha*self._reduced_exchange(batch, actions)
+        return (self.gaps*batch+self.g.domain.sum(local)).reshape(len(batch), -1).T
+
     def apply(self, vector):
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
@@ -193,9 +230,9 @@ class FiniteQTDA:
             for s, sl, occ, virt, _ in self.spin_blocks:
                 local[sl] = self._project(fields[s], occ, virt, s).ravel()
         else:
-            dn = self._density(x, self.occ, self.virt)
-            field = self.potential(dn.reshape(self.fft.phase.shape))
-            local = self._project(field, self.occ, self.virt)
+            if self.exx_symmetry and self.exchange is not None:
+                return self.apply_block(x.reshape(-1, 1))[:, 0]
+            local = self._scalar_local(x)
             if self.exchange is not None:
                 local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
@@ -222,6 +259,8 @@ def main():
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
     cli.add_argument("--libxc")
+    cli.add_argument("--exx-symmetry", action="store_true",
+                     help="Select directed exchange output blocks using the actual input symmetry")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
     cli.add_argument("--stateid", type=Path, help="Write the little-group and exciton character report")
     cli.add_argument("--groups", nargs="+", help="One-based root groups, e.g. 1,2 3")
@@ -239,7 +278,8 @@ def main():
         g = PeriodicOrbitals(args.case)
     if g.nspin != 1:
         cli.error("Use the Python interface for spin-resolved transitions")
-    sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt, libxc=args.libxc)
+    sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
+                        libxc=args.libxc, exx_symmetry=args.exx_symmetry)
     roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver)
     def output():
         print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")

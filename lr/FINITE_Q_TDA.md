@@ -8,6 +8,14 @@
 
 `nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
 
+## 有向交换输出块的对称性约化
+
+闭壳层杂化计算可选 `sector = FiniteQTDA.from_scf(state, q, exx_symmetry=True)`，命令行对应 `--exx-symmetry`。需要带 `symmetry` 依赖的 stateid。程序用 SCF 的轨道系数、重叠矩阵及原子和网格信息在内存中计算缝合矩阵，`sector.symmetry.irreps` 同时给出与操作顺序对齐的小表示。选带窗口需要保留完整的对称伙伴。
+
+- `sector.apply(x)` 使用使当前振幅只差一个相位的操作。固定 $Q$ 的原胞平移对任意输入成立，在有限 $Q$ 的展开晶胞中只需收缩左端位于参考原胞的输出块。
+- `sector.apply_block(X)` 接受形状为 `(ntrans, ncolumns)` 的一批向量，保留使这批向量张成的空间封闭的操作。实际使用振幅检验封闭性，无需预先给它们指定不可约表示。一般的单个试探向量在 $Q=0$ 可能没有可省的块。
+- LibRI 仍接收完整的有向密度。实部和虚部收缩后合并，按相位、原子轨道旋转和列混合恢复其余输出。可在调用后查看 `len(sector.exchange_stars.sectors)` 和 `sector.exchange_stars.count` 比较代表块数与总块数。
+
 ## 为 STE 准备未畸变晶格的激子基
 
 每个 $Q$ 可独立选取根数。默认 `roots = sector.solve(nroots)` 迭代求低根，`sector.solve(nroots, solver="direct")` 对显式矩阵直接对角化。需要完整谱时传 `nroots=sector.gaps.size`。两条路径返回相同布局的能量、振幅和残差，都不会生成原子导数或求 Z 方程。命令行可以直接保存给 STE 使用的振幅。

@@ -53,18 +53,21 @@ class PeriodicExchange:
         self.ct, self.vt = float(g.input["exx_c_threshold"]), float(g.input["exx_v_threshold"])
         self.repeat = None
 
-    def _prepare(self, partner):
+    def cell_repeat(self, partner):
+        delta = self.indices[partner[0]] - self.indices[0]
+        return self.mesh//np.gcd(self.mesh, delta)
+
+    def _prepare(self, partner, sectors=None):
         from pylri import PeriodicRIExchange
 
-        # The Q numerator on each axis fixes the shortest diagonal repeat.
-        # A different Q with the same repeat only changes the band pairing.
-        delta = self.indices[partner[0]] - self.indices[0]
-        repeat = self.mesh//np.gcd(self.mesh, delta)
-        if np.array_equal(repeat, self.repeat):
+        repeat = self.cell_repeat(partner)
+        same = np.array_equal(repeat, self.repeat)
+        if same and sectors == self._sectors:
             return
-        # TDARoots retain their sectors. Keep only one fit even when all Q
-        # roots survive, and allow revisiting an earlier sector.
-        self.exchange = self.orbitals = self.repeat = None
+        # Keep one native context. A symmetry-adapted probe can change
+        # sectors without changing the geometry or the fitted RI tensors.
+        fit = self._fit if same else None
+        self.exchange = self.orbitals = self.repeat = self._fit = None
         self.period = self.mesh//repeat
         cells = np.indices(repeat).reshape(3, -1).T
         lattice = repeat[:, None]*self.lattice
@@ -74,19 +77,20 @@ class PeriodicExchange:
         self.rows = atom_rows(len(sites), self.comm)
         self.local = slice(self.offsets[self.rows.start], self.offsets[self.rows.stop])
         # The remaining mesh times this cell still gives the full Spencer volume.
-        cs, vs, _, _ = fit_periodic(lattice, sites, self.species*len(cells), self.files,
-                                    self.period, self.options, self.comm)
-        self.exchange = PeriodicRIExchange(lattice, sites, counts, cs, vs, self.period,
-                                           comm=self.comm, partitioned=True,
+        if fit is None:
+            fit = fit_periodic(lattice, sites, self.species*len(cells), self.files,
+                               self.period, self.options, self.comm)[:2]
+        self.exchange = PeriodicRIExchange(lattice, sites, counts, *fit, self.period,
+                                           comm=self.comm, partitioned=True, sectors=sectors,
                                            c_threshold=self.ct, v_threshold=self.vt)
+        self._sectors = sectors
+        self._fit = fit if sectors is not None else None
         phase = np.exp(2j*np.pi*(self.k @ cells.T))/np.sqrt(len(cells))
         self.orbitals = (phase[:, :, None, None]*self.c[:, None]).reshape(len(self.k), -1, self.c.shape[-1])
         self.groups = [tuple(index % self.period) for index in self.indices]
         self.repeat = repeat
 
-    def apply(self, x, partner, occ, virt):
-        """Rank-local projection of the signed exchange action on directed X."""
-        self._prepare(partner)
+    def _density(self, x, partner, occ, virt):
         c, rows = self.orbitals, self.local
         dm = np.zeros((*self.period, rows.stop-rows.start, self.offsets[-1]), complex)
         for k, K in enumerate(partner):
@@ -94,14 +98,40 @@ class PeriodicExchange:
 
         # Hole on the left, electron on the right. Translation of the
         # right endpoint gives +kappa.T, hence ifftn (including 1/N_kappa).
-        pairs = dict(split_blocks(np.fft.ifftn(dm, axes=(0, 1, 2)), self.offsets, self.rows))
-        dm.fill(0.)
+        return dict(split_blocks(np.fft.ifftn(dm, axes=(0, 1, 2)), self.offsets, self.rows))
+
+    def _contract(self, pairs):
         for factor, part in ((1., np.real), (1j, np.imag)):
             h = self.exchange.apply_exchange({key: part(p) for key, p in pairs.items()})
             for (i, j, r), value in h.items():
-                u = slice(self.offsets[i]-rows.start, self.offsets[i+1]-rows.start)
-                v = slice(self.offsets[j], self.offsets[j+1])
-                dm[tuple(r % self.period)][u, v] += factor*value
-        h = np.fft.fftn(dm, axes=(0, 1, 2))
-        return np.array([c[k, rows, occ].T @ h[self.groups[k]] @ c[K, :, virt].conj()
-                         for k, K in enumerate(partner)])
+                yield (i, j, tuple(r % self.period)), factor*value
+
+    def _project(self, blocks, partner, occ, virt, count):
+        c, rows = self.orbitals, self.local
+        dm = np.zeros((count, *self.period, rows.stop-rows.start, self.offsets[-1]), complex)
+        for (i, j, r), value in blocks:
+            u = slice(self.offsets[i]-rows.start, self.offsets[i+1]-rows.start)
+            v = slice(self.offsets[j], self.offsets[j+1])
+            dm[(slice(None), *r, u, v)] += value
+        h = np.fft.fftn(dm, axes=(1, 2, 3))
+        return np.stack([c[k, rows, occ].T @ h[(slice(None), *self.groups[k])] @ c[K, :, virt].conj()
+                         for k, K in enumerate(partner)], axis=1)
+
+    def apply(self, x, partner, occ, virt):
+        """Rank-local projection of the signed exchange action on directed X."""
+        self._prepare(partner)
+        pairs = self._density(x, partner, occ, virt)
+        return self._project(self._contract(pairs), partner, occ, virt, 1)[0]
+
+    def reduced(self, vectors, partner, occ, virt, stars, actions):
+        """Full directed input per column, with selected output sectors only."""
+        self._prepare(partner, stars.sectors)
+        representatives = {}
+        for column, x in enumerate(vectors):
+            pairs = self._density(x, partner, occ, virt)
+            for key, value in self._contract(pairs):
+                if key not in representatives:
+                    representatives[key] = np.zeros((len(vectors), *value.shape), complex)
+                representatives[key][column] += value
+        count = next(iter(actions.values())).shape[1]
+        return self._project(stars.restore(representatives, actions), partner, occ, virt, count)
