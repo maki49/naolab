@@ -55,6 +55,16 @@ class IrrepBlock:
             raise ValueError("Expected a nonempty irrep index for this Q and band window")
         self.irrep = sym.irreps[label]
         self.dimension = d = self.irrep.shape[-1]
+        # U_g X = X D_g. Only K(X_0) is needed, so restore it from the
+        # representative blocks of all partners using D_g^H e_0.
+        self.actions = {j: matrix[0].conj()[:, None] for j, matrix in enumerate(self.irrep)}
+        if d > 1 and sector.exx_symmetry != "partners":
+            line = {j: a[:1] for j, a in self.actions.items() if np.linalg.norm(a[1:]) < 1e-12}
+            # If the line stabilizer has index d, a G orbit splits into
+            # at most d line-stabilizer orbits. One input is then no more
+            # expensive in output blocks than d inputs on the full group.
+            if d*len(line) == len(self.actions):
+                self.actions = line
         self.gaps = np.empty(sym.multiplicities[label])
         self.parts = []
         start = 0
@@ -106,6 +116,10 @@ class IrrepBlock:
         return z
 
     def apply(self, z):
+        if self.sector.exx_symmetry and self.sector.exchange is not None:
+            n = next(iter(self.actions.values())).shape[0]
+            y = self.sector._apply_reduced(self._columns(z, np.arange(n)), self.actions)
+            return self.project(y[:, 0])
         return self.project(self.sector.apply(self.expand(z)))
 
 

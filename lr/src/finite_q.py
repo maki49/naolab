@@ -87,6 +87,8 @@ class FiniteQTDA:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
         if self.kernel in HYBRIDS and getattr(g, "nspin", 1) == 2:
             raise ValueError("Hybrid LR currently requires a closed shell")
+        if exx_symmetry not in (False, True, "auto", "partners"):
+            raise ValueError("Choose a boolean, 'auto' or 'partners' for exx_symmetry")
         self.exx_symmetry = exx_symmetry
         self.exchange_stars = None
         self.alpha = 0.
@@ -224,10 +226,16 @@ class FiniteQTDA:
             return np.column_stack([self.apply(v) for v in vectors.T])
         sym = self.symmetry
         actions = root_call(self.g.comm, lambda: sym.exchange_actions(vectors))
+        return self._apply_reduced(vectors, actions)
+
+    def _apply_reduced(self, vectors, actions):
+        """The first n columns are requested. Other partners feed only EXX."""
         batch = vectors.T.reshape(-1, *self.gaps.shape)
-        local = np.array([self._scalar_local(x) for x in batch])
+        n = next(iter(actions.values())).shape[1]
+        targets = batch[:n]
+        local = np.array([self._scalar_local(x) for x in targets])
         local += self.alpha*self._reduced_exchange(batch, actions)
-        return (self.gaps*batch+self.g.domain.sum(local)).reshape(len(batch), -1).T
+        return (self.gaps*targets+self.g.domain.sum(local)).reshape(n, -1).T
 
     def apply(self, vector):
         if self.exx_symmetry and self.exchange is not None:
@@ -278,8 +286,8 @@ def main():
     cli.add_argument("--libxc")
     cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
     cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
-    cli.add_argument("--exx-symmetry", action="store_true",
-                     help="Select directed exchange output blocks using the actual input symmetry")
+    cli.add_argument("--exx-symmetry", nargs="?", const="auto", choices=("auto", "partners"), default=False,
+                     help="Reduce exchange outputs. With --symmetry, 'partners' forces the full little group")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
     cli.add_argument("--stateid", type=Path, help="Write the little-group and exciton character report")
     cli.add_argument("--groups", nargs="+", help="One-based root groups, e.g. 1,2 3")

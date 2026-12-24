@@ -37,6 +37,20 @@ print(roots.energies_ry, roots.irrep_indices)
 
 `nroots` 按所选表示中的物理态计数。最后一根所在的 $d_\lambda$ 重态会完整返回，实际根数可能多于请求值。跨表示的偶然简并需要另行检查。输出振幅恢复到原始 KS 规范，NPZ 的 `irrep_indices` 逐根标记表示。约化时 `residuals_ry` 为求解块内的残差，调用 `roots.full_residuals()` 可对每一列用未筛选的完整算符独立复核，MPI 时需要所有进程参加。若只需很少的根，遍历所有表示的代价可能高于直接迭代完整空间。
 
+### 在约化求解器中筛选 EXX 输出
+
+同时启用 `symmetry=True` 和 `exx_symmetry=True` 时，求解器直接复用已知的 $D^\lambda(g)$。若 $\mathcal U_g\mathbb X=\mathbb X D^\lambda(g)$，恢复目标列所需的伙伴系数就是 $D^\lambda(g)^\dagger e_0$。需要多列时只对交换分支提供同一 $z$ 的伙伴，格点响应和回投仍只处理第 0 列。
+
+- 默认策略先检查保持第 0 列方向的子群 $H=\{g:D^\lambda(g)e_0\propto e_0\}$。若 $[G_Q:H]=d_\lambda$，每个完整轨道至多分成 $d_\lambda$ 条子群轨道，单列收缩的总输出块数不会更多。此时只用一列。其余情况用全部伙伴。一维表示用一列即可利用整个 $G_Q$。
+- 指定 `exx_symmetry="partners"` 可强制使用所有伙伴和完整小群，比较两条路径。单独对任意振幅调用 `apply` 或 `apply_block` 时仍按实际输入判断封闭性。代表块数以一列为单位，评估工作量还应乘以实际收缩列数。
+
+```bash
+.venv/bin/python -m lr.finite_q h2-ddh.npz --q 0 0 0 --symmetry --exx-symmetry --nroots 3
+.venv/bin/python -m lr.finite_q h2-ddh.npz --q 0 0 0 --symmetry --exx-symmetry partners --nroots 3
+```
+
+[回归测试](test/test_symmetry.py)用金刚石结构 Si 的 $2^3$ 含 Γ 网格检查多维表示。在 $Q=(1/2,1/2,0)$，完整小群把 128 个有向块约化到每个伙伴 6 块，双重态共收缩 12 块。该算例的单列路径按表示需要 7 或 9 块。两种路径都用未筛选的算符核对。
+
 ## 为 STE 准备未畸变晶格的激子基
 
 每个 $Q$ 可独立选取根数。默认 `roots = sector.solve(nroots)` 迭代求低根，`sector.solve(nroots, solver="direct")` 对显式矩阵直接对角化。需要完整谱时传 `nroots=sector.gaps.size`。两条路径返回相同布局的能量、振幅和残差，都不会生成原子导数或求 Z 方程。命令行可以直接保存给 STE 使用的振幅。

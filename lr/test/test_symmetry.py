@@ -1,7 +1,9 @@
 """Compare symmetry reductions with the same unreduced finite-Q TDA operator."""
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -109,3 +111,80 @@ class MultiplicitySpace(unittest.TestCase):
         self.assertEqual(two.x.shape, (s.gaps.size, 2))
         np.testing.assert_allclose(two.energies_ry, ref.energies_ry, atol=2e-10, rtol=0.)
         np.testing.assert_array_less(two.full_residuals(), 1.1e-10)
+
+
+@unittest.skipUnless(SYMMETRY and find_spec("pylri") and find_spec("pyabacus.ModuleRI"),
+                     "requires stateid[symmetry] and periodic RI")
+class PartnerExchange(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from dft import run_scf
+        # Diamond with p orbitals, fractional translations, and a full Gamma
+        # mesh for periodic exchange. Use the hybrid settings of the H2 case.
+        si = ROOT/"dft/examples/si"
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            inp = (si/"INPUT").read_text().replace("../../../tests/PP_ORB", str(ROOT/"tests/PP_ORB"))
+            hybrid = (ROOT/"dfpt/examples/h2-ddh/INPUT").read_text().splitlines(keepends=True)
+            (case/"INPUT").write_text(inp.replace("functional pbe", "functional pbe0")
+                                      + "".join(line for line in hybrid if line.startswith("exx_")))
+            (case/"KPT").write_text((si/"KPT").read_text().replace("MP", "Gamma"))
+            (case/"STRU").write_bytes((si/"STRU").read_bytes())
+            state = run_scf(case)
+        c = state["coefficients"]
+        phases = np.random.default_rng(61).normal(size=(len(c), 1, c.shape[-1]))
+        cls.g = PeriodicOrbitals.from_scf(dict(state, coefficients=c*np.exp(1j*phases)))
+
+    def test_full_group_and_line_stabilizer(self):
+        rng = np.random.default_rng(278)
+        for q, d, total, representatives in (([0, 0, 0], 3, 32, 5), ([.5, .5, 0], 2, 128, 6)):
+            ref = FiniteQTDA(self.g, q)
+            for mode in ("partners", True):
+                s = FiniteQTDA(self.g, q, exx_symmetry=mode)
+                sym = s.symmetry
+                label = next(i for i, D in enumerate(sym.irreps) if D.shape[-1] == d)
+                b = s.irrep(label)
+                z = rng.normal(size=len(b.gaps))+1j*rng.normal(size=len(b.gaps))
+                x = b.partners(z)
+                expected = ref.apply_block(x)
+                with patch.object(s, "_scalar_local", wraps=s._scalar_local) as local, \
+                     patch.object(s.exchange, "reduced", wraps=s.exchange.reduced) as exchange, \
+                     patch.object(sym, "exchange_actions", side_effect=AssertionError("refit D")):
+                    y = b.apply(z)
+                self.assertEqual(local.call_count, 1)
+                self.assertEqual(exchange.call_count, 1)
+                self.assertEqual(len(exchange.call_args.args[0]), d if mode == "partners" else 1)
+                np.testing.assert_allclose(b.partners(y), expected, rtol=0., atol=2e-11)
+                stars = s.exchange_stars
+                self.assertEqual(stars.count, total)
+                if mode == "partners":
+                    self.assertEqual(len(stars.indices), len(sym.operations))
+                    self.assertEqual(len(stars.sectors), representatives)
+                else:
+                    self.assertEqual(d*len(stars.indices), len(sym.operations))
+                    self.assertLessEqual(len(stars.sectors), d*representatives)
+
+    def test_zone_boundary_doublet_with_full_exchange_check(self):
+        s = FiniteQTDA(self.g, [.5, .5, 0], exx_symmetry="partners")
+        # At X all four small irreps are projective doublets.
+        np.testing.assert_array_equal([d.shape[-1] for d in s.symmetry.irreps], [2]*4)
+        label = np.argmin(s.symmetry.multiplicities)
+        roots = s.solve(1, irreps=[label], solver="direct")
+        self.assertEqual(roots.x.shape[1], 2)
+        np.testing.assert_allclose(roots.x.conj().T @ roots.x, np.eye(2), atol=2e-12)
+        np.testing.assert_array_less(roots.full_residuals(), 2e-11)
+
+    def test_auto_uses_mixed_partners_after_basis_change(self):
+        s = FiniteQTDA(self.g, [.5, .5, 0], exx_symmetry=True)
+        sym = s.symmetry
+        # A generic unitary change of small-irrep basis turns permutations
+        # into genuine complex linear combinations of the two partners.
+        rng = np.random.default_rng(72)
+        rotation, _ = np.linalg.qr(rng.normal(size=(2, 2))+1j*rng.normal(size=(2, 2)))
+        rotated = tuple(rotation.conj().T @ d @ rotation for d in sym.irreps)
+        with patch.object(sym, "irreps", rotated):
+            b = s.irrep(0)
+            z = rng.normal(size=len(b.gaps))+1j*rng.normal(size=len(b.gaps))
+            y = b.apply(z)
+            self.assertEqual(len(s.exchange_stars.indices), len(sym.operations))
+            np.testing.assert_allclose(b.expand(y), s._apply_full(b.expand(z)), rtol=0., atol=2e-11)
