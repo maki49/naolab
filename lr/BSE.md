@@ -4,7 +4,9 @@
 
 从闭壳层标量或含 SOC 的双分量旋量基态出发，先计算对角 $G_0W_0$ 准粒子能量，再求完整静态 BSE 或 TDA。输入和中间矩阵都在内存中传递。支持单进程和 MPI + OpenMP 并行。当前使用时间反演对称的绝缘体、完整等权的 Γ 中心网格、整数占据和空带。体系规模受稠密 BSE 求解器的内存限制。
 
-[LibBSE 有限动量分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都原生计算四个核。Python 负责叠加准粒子对角项、自旋系数和对角化。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。上游 `dac8e48` 只提供垂直跃迁，使用该版本时有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。可通过 `pylri.mbpt.finite_q` 查询新绑定的能力。独立程序的有限 $Q$ 目前只支持静态 TDA，完整 BSE 和光谱的扩展设计见[算法说明](https://github.com/maki49/LibBSE/blob/feat/finite-q/devdoc/bse/finiteQ.md)。
+LibBSE 的[标量有限动量分支](https://github.com/maki49/LibBSE/tree/pr/finite-q)和[含旋量的分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都能计算四个核。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。可通过 `pylri.mbpt.finite_q` 查询绑定的能力。使用只提供垂直跃迁的上游版本时，有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。
+
+有限 $Q$ 下，LibBSE 自带的命令行程序只支持静态 TDA 和独立粒子跃迁。本工作流直接调用 `MolecularLri`，由 [`solve_many(..., tda=False)`](src/bse.py) 组装 $A_Q$、$A_{-Q}$ 和 $B_Q$，在 MPI 进程 0 求解完整静态 BSE 并广播结果。下文的编译示例使用含旋量的分支。
 
 ## 编译
 

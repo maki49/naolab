@@ -103,7 +103,12 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
     bands.nbands = in.nb;
 #ifdef LIBBSE_HAS_MOMENTUM_REUSE
     const auto scope = scan ? LRI::MomentumScope::all : LRI::MomentumScope::single;
+#ifdef LIBBSE_HAS_TENSOR_MAP_INPUT
+    // initialize() receives all three maps, including V(R) at Gamma.
+    molecular = std::make_unique<LRI>(*ds, opts, bands, scope, LRI::InputSource::tensor_maps);
+#else
     molecular = std::make_unique<LRI>(*ds, opts, bands, scope);
+#endif
 #else
     molecular = std::make_unique<LRI>(*ds, opts, bands);
 #endif

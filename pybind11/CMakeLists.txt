@@ -81,6 +81,14 @@ if(PYLRI_GW OR PYLRI_BSE)
     target_sources(mbpt PRIVATE libbse/bse.cpp
       "${bse}/bse/molecular_lri.cpp" "${bse}/parameter/parameter.cpp"
       "${bse}/utils/memory.cpp" "${bse}/utils/profiler.cpp")
+    # Newer MolecularLri versions also link the node-shared kernel path.
+    if(EXISTS "${bse}/bse/kernel_coefficients.cpp")
+      target_sources(mbpt PRIVATE
+        "${bse}/bse/kernel_coefficients.cpp" "${bse}/bse/interaction_ownership.cpp"
+        "${bse}/bse/screened_cells.cpp" "${bse}/bse/kernel_pairs.cpp"
+        "${bse}/bse/kernel_block_exchange.cpp" "${bse}/bse/real_coefficient_transform.cpp"
+        "${bse}/io/node_shared_coefficients.cpp" "${bse}/utils/node_shared_array.cpp")
+    endif()
     target_compile_definitions(mbpt PRIVATE PYLRI_BSE)
     target_include_directories(mbpt PRIVATE "${bse}"
       "${LIBRI_INCLUDE_DIR}" "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
