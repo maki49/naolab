@@ -6,7 +6,9 @@
 
 LibBSE 的[标量有限动量分支](https://github.com/maki49/LibBSE/tree/pr/finite-q)和[含旋量的分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都能计算四个核。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。可通过 `pylri.mbpt.finite_q` 查询绑定的能力。使用只提供垂直跃迁的上游版本时，有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。
 
-有限 $Q$ 下，LibBSE 自带的命令行程序只支持静态 TDA 和独立粒子跃迁。本工作流直接调用 `MolecularLri`，由 [`solve_many(..., tda=False)`](src/bse.py) 组装 $A_Q$、$A_{-Q}$ 和 $B_Q$，在 MPI 进程 0 求解完整静态 BSE 并广播结果。下文的编译示例使用含旋量的分支。
+有限 $Q$ 下，标量分支从 [`971c7ef`](https://github.com/maki49/LibBSE/commit/971c7ef4d8894dba9280ca6c54e0500d06c83e3c) 起支持在 LibBSE 命令行设置 `bse_tda full` 或 `both`，由分布式 ELPA 求完整静态 BSE，省略该项仍默认 TDA。下文编译示例使用的含旋量分支 `05a6232` 仍有命令行 TDA 限制。
+
+本工作流直接调用 `MolecularLri`，由 [`solve_many(..., tda=False)`](src/bse.py) 组装 $A_Q$、$A_{-Q}$ 和 $B_Q$，在 MPI 进程 0 求解完整静态 BSE 并广播结果。两种求解方式均要求稳定性矩阵正定。切换 LibBSE 版本不会自动改变 Python 的对角化方式。
 
 ## 编译
 
