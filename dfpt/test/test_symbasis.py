@@ -1,16 +1,18 @@
 """Screening in displacement irreps, including independent full AO checks."""
 from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
-from dfpt.adapted import ResponseBlock
+from dfpt.adapted import ResponseBlock, prepared_blocks
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.run import calculate_many
 from dft import run_scf
-from dft.test.verify_scf import ROOT
+from dft.test.verify_scf import ROOT, si_input
 
 
 SYMMETRY = find_spec("stateid") and find_spec("spgrep")
@@ -43,7 +45,7 @@ class AdaptedScreening(unittest.TestCase):
         blocks = list(space.blocks([0, 1, 2]))
         self.assertTrue(any(b.dimension > 1 for b in blocks))
         for block in blocks:
-            self.assertEqual(len(block.parts), 2)
+            self.assertEqual(len(block.windows), 2)
             z = rng.normal(size=block.size)+1j*rng.normal(size=block.size)
             first = block.apply(wave, z)
             for a in range(block.dimension):
@@ -73,6 +75,20 @@ class AdaptedScreening(unittest.TestCase):
         self.assertGreater(wave.symmetry_info["response_refinements"][0], 0)
         compare(corrected, responses[0])
 
+    def test_shifted_grid_and_budget(self):
+        with self.assertRaisesRegex(ValueError, "hybrid functional"):
+            WaveVector(self.g, np.zeros(3), symmetry_exchange="matrix")
+        q = [.5, 0., 0.]
+        ref = WaveVector(self.g, q).solve(0, 0)
+        for mode, budget, expected in (("auto", 1, "ao"), ("orbitals", 64, "orbitals")):
+            wave = WaveVector(self.g, q, symmetry_grid=mode, symmetry_memory_mib=budget)
+            compare(wave.solve(0, 0), ref)
+            self.assertEqual(set(wave.symmetry_info["symmetry_grid"]), {expected})
+            self.assertFalse(wave.symmetry_info["response_refinements"].any())
+        wave = WaveVector(self.g, q, symmetry_grid="table", symmetry_memory_mib=1)
+        with self.assertRaisesRegex(MemoryError, "grid"):
+            next(prepared_blocks(wave, wave.response_space.blocks([0])))
+
 
 @unittest.skipUnless(SYMMETRY and HYBRID, "needs stateid[symmetry] and periodic RI")
 class HybridScreening(unittest.TestCase):
@@ -83,9 +99,67 @@ class HybridScreening(unittest.TestCase):
     def test_q_star_force_and_vertex(self):
         points = [[1/3, 0., 0.], [-1/3, 0., 0.]]
         ref = list(calculate_many(self.g, points, symmetry=True, tol=1.e-10))
-        result = list(calculate_many(self.g, points, symmetry_basis=True, tol=1.e-10))
+        result = list(calculate_many(self.g, points, symmetry_grid="auto",
+                                     symmetry_exchange="auto", tol=1.e-10))
         for a, b in zip(result, ref):
+            self.assertEqual(set(a["symmetry_exchange"]), {"matrix"})
+            self.assertEqual(set(a["symmetry_grid"]), {"table"})
             self.assertFalse(a["response_refinements"].any())
             np.testing.assert_allclose(a["D_Ry_per_bohr"], b["D_Ry_per_bohr"], atol=2.e-10)
             np.testing.assert_allclose(a["phi_raw_Ry_per_bohr2"], b["phi_raw_Ry_per_bohr2"], atol=1.e-8)
         self.assertFalse(result[1]["iterations"].any())
+
+    def test_induced_operators_before_refinement(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            g = ground(case)
+        rng = np.random.default_rng(1024)
+        for q, mode in (([0., 0., 0.], "table"), ([.5, 0., 0.], "orbitals")):
+            wave = WaveVector(g, q, symmetry_grid=mode, symmetry_exchange="matrix")
+            space = wave.response_space
+            dimensions = []
+            for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
+                dimensions.append(b.dimension)
+                z = rng.normal(size=b.size)+1j*rng.normal(size=b.size)
+                dp = space.unpack(b.expand(z))
+                exact = z-b.project(space.pack(wave.induced_response(dp)))
+                ex = b.project(space.potential(wave.exchange.induced(dp)))
+                np.testing.assert_allclose(b.grid_map.density(z), wave.density(dp), atol=1.e-11)
+                np.testing.assert_allclose(b.exchange_matrix @ z, ex, atol=1.e-11, rtol=0.)
+                ov, vo = (w[2] for w in b.windows)
+                self.assertGreater(np.linalg.norm(b.exchange_matrix[ov, vo]), 1.e-6)
+                with (patch.object(wave, "density", side_effect=AssertionError),
+                      patch.object(wave.exchange, "induced", side_effect=AssertionError),
+                      patch.object(b, "expand", side_effect=AssertionError)):
+                    np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
+                for attr in ("grid_map", "exchange_matrix"):
+                    with patch.object(b, attr, None):
+                        np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
+            self.assertGreater(max(dimensions), 1)
+
+    def test_complex_q_reuses_supercell_fit(self):
+        wave = WaveVector(self.g, [1/3, 0., 0.], symmetry_grid="table", symmetry_exchange="matrix")
+        space = wave.response_space
+        exchange = wave.exchange
+        with (patch("ao.products.fit_periodic", side_effect=AssertionError),
+              patch("dfpt.exchange.fit_periodic", side_effect=AssertionError)):
+            for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
+                z = np.arange(b.size)+1j*np.arange(b.size)[::-1]
+                dp = space.unpack(b.expand(z))
+                ex = b.project(space.potential(exchange.induced(dp)))
+                np.testing.assert_allclose(b.exchange_matrix @ z, ex, atol=1.e-11, rtol=0.)
+                exact = z-b.project(space.pack(wave.induced_response(dp)))
+                np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
+
+    def test_exchange_budget(self):
+        # Simulate RI factors which are too large even for the smallest block.
+        q = [1/3, 0., 0.]
+        with patch("dfpt.adapted.PairProducts.from_blocks", return_value=None):
+            wave = WaveVector(self.g, q, symmetry_exchange="auto", symmetry_grid="table")
+            for b in prepared_blocks(wave, wave.response_space.blocks([0, 1, 2])):
+                self.assertIsNone(b.exchange_matrix)
+                self.assertEqual(b.grid_map.mode, "table")
+            wave = WaveVector(self.g, q, symmetry_exchange="matrix")
+            with self.assertRaisesRegex(MemoryError, "RI half transforms"):
+                next(prepared_blocks(wave, wave.response_space.blocks([0, 1, 2])))

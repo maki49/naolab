@@ -7,6 +7,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from bloch import k_partners
 from linalg import solve_linear
+from symbasis.options import Integrals
 from xc.core import CoreCharge
 from .fields import FourierGrid
 
@@ -94,17 +95,21 @@ class _RealSpace:
 
 
 class WaveVector:
-    def __init__(self, ground, q, *, real_gmres=True, little_group=(), symmetry_basis=False):
+    def __init__(self, ground, q, *, real_gmres=True, little_group=(), symmetry_basis=False,
+                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
         self.q = q - np.floor(q + 0.5)
         self.g = ground
-        self.symmetry_basis = symmetry_basis
+        self.integrals = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
+        self.symmetry_basis = symmetry_basis or self.integrals.enabled
         self.symmetry_info = {}
-        if symmetry_basis:
+        if self.symmetry_basis:
             if ground.nspin != 1:
                 raise ValueError("Symmetry-adapted DFPT requires scalar nspin=1")
+            if symmetry_exchange == "matrix" and not ground.alpha:
+                raise ValueError("Projected DFPT exchange requires a hybrid functional")
             if not little_group:
                 from .symmetry import _operations, _same, image_q
                 little_group = [op for op in _operations(ground) if _same(image_q(op, self.q), self.q)]
@@ -157,18 +162,20 @@ class WaveVector:
         return density, g.local_ket
 
     def response_potential(self, density, ionic, kb, core=0., *, real=False):
-        """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
-        g = self.g
-        if g.nchannels == 1 and density.ndim == 1:
+        if self.g.nchannels == 1 and density.ndim == 1:
             field, b = self.response_potential(density[None], ionic, kb, core, real=real)
             return field[0], b[0]
+        field = self.response_field(density, ionic, core, real=real)
+        return field, kb + np.array([self.project_field(v) for v in field])
+
+    def response_field(self, density, ionic=0., core=0., *, real=False):
+        """Shared Hartree field and coupled spin XC before potential projection."""
+        g = self.g
         # Static displacements preserve time reversal in a nonmagnetic spinor
         # ground state. Only the charge responds, including for a complex q mode.
         dvxc = g.xc.apply((density+core/g.nchannels).reshape(g.xc.v.shape), self.fft)
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
-        if real:
-            field = field.real
-        return field, kb + np.array([self.project_field(v) for v in field])
+        return field.real if real else field
 
     @cached_property
     def response_space(self):

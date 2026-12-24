@@ -157,6 +157,19 @@ class ExchangeResponse(Supercell):
         p = len(self.super_k)*self.fold(dp, self.partner)
         return self.unfold(self.exx.apply(p), self.partner)
 
+    def primitive_blocks(self, blocks):
+        """View the first primitive rows of a screened C or V on the full BvK mesh."""
+        nat = len(self.g.sites)
+        if len(self.cells) == 1:
+            return blocks
+        out = {}
+        for (i, b, r), tensor in blocks.items():
+            if i < nat:
+                cell, j = divmod(b, nat)
+                # R_prim = cell inside the q supercell + repeat * R_super.
+                out[i, j, tuple(self.cells[cell]+self.repeat*r)] = tensor
+        return out
+
     def real_induced(self, dp):
         """For real-space GMRES only. The folded single-spin input is real by construction."""
         p = len(self.super_k)*self.fold(dp, self.partner)

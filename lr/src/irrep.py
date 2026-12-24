@@ -30,10 +30,7 @@ class IrrepBlock(TransitionMap):
             # expensive in output blocks than d inputs on the full group.
             if d*len(line) == len(self.actions):
                 self.actions = line
-        self.gaps = np.empty(self.size)
-        for star, sl, basis in self.parts:
-            delta = np.repeat(sector.gaps[star.representative].ravel(), d)
-            self.gaps[sl] = (abs(basis).power(2).T @ delta) * (len(star.members)/d)
+        self.gaps = self.reduced_diagonal(sector.gaps)
 
     @property
     def required_grid(self):
@@ -49,9 +46,7 @@ class IrrepBlock(TransitionMap):
 
     @property
     def projection_bytes(self):
-        nt = int(np.prod(self.sym.shape[1:]))
-        copies = sum(len(star.members)*(sl.stop-sl.start) for star, sl, _ in self.parts)
-        return self.matrix_bytes + 16*self.dimension*copies*nt
+        return self.matrix_bytes + self.slab_bytes
 
     def _prepare_grid(self):
         s = self.sector

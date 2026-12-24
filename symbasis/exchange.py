@@ -1,7 +1,23 @@
 """Project the RI direct kernel using simultaneous orbits of ordered k pairs."""
+from itertools import product
+
 import numpy as np
 
 from .group import pair_orbits
+from .pairs import pair_windows, window_slabs
+
+
+def _group_windows(maps, matrices, holes, electrons):
+    """Share a kernel strip between irreps with the same four band windows."""
+    groups = {}
+    for m, matrix in zip(maps, matrices):
+        views = [(w[:2], {k: (sl, x) for k, sl, x in window_slabs(w)})
+                 for w in pair_windows(m, holes, electrons)]
+        # Both orientations of a static response couple, including ov <- vo.
+        for (dest, left), (src, right) in product(views, repeat=2):
+            key = tuple((s.start, s.stop, s.step) for s in dest+src)
+            groups.setdefault(key, (dest, src, []))[2].append((matrix, left, right))
+    return groups.values()
 
 
 def project_exchange(products, operations, partner, holes, electrons, maps, scale, comm):
@@ -11,29 +27,31 @@ def project_exchange(products, operations, partner, holes, electrons, maps, scal
     irreps can reuse the same strip of B_hh^H V B_ee. Slabs have shape
     (partner, pair, local copy) and never include unrelated k stars.
     """
-    slabs = [{k: (sl, w) for k, sl, w in m.slabs()} for m in maps]
     matrices = [np.zeros((m.size, m.size), complex) for m in maps]
+    groups = _group_windows(maps, matrices, holes, electrons)
+    rank, ranks = (0, 1) if comm is None else (comm.rank, comm.size)
     for number, (k, l, size, reverse) in enumerate(pair_orbits(operations)):
-        if number % comm.size != comm.rank:
+        if number % ranks != rank:
             continue
-        active = [(a, w[k], w[l]) for a, w in zip(matrices, slabs) if k in w and l in w]
-        if not active:
-            continue
-        for rows, kernel in products.direct(k, l, partner, holes, electrons):
-            for matrix, (i, left), (j, right) in active:
-                for wa, wb in zip(left, right):
-                    v = wa[rows]
-                    # Dense transition maps and sparse DFT copy maps share this contraction.
-                    if v.shape[1] <= wb.shape[1]:
-                        block = (wb.T @ (v.conj().T @ kernel).T).T
-                    else:
-                        block = v.conj().T @ (wb.T @ kernel.T).T
-                    block *= scale*size/len(left)
-                    matrix[i, j] += block
-                    if reverse:
-                        matrix[j, i] += block.conj().T
+        for dest, src, entries in groups:
+            active = [(a, x[k], y[l]) for a, x, y in entries if k in x and l in y]
+            if not active:
+                continue
+            for rows, kernel in products.direct(k, l, partner, *dest, source=src):
+                for matrix, (i, left), (j, right) in active:
+                    for wa, wb in zip(left, right):
+                        v = wa[rows]
+                        # Dense transition maps and sparse DFT copy maps share this contraction.
+                        if v.shape[1] <= wb.shape[1]:
+                            block = (wb.T @ (v.conj().T @ kernel).T).T
+                        else:
+                            block = v.conj().T @ (wb.T @ kernel.T).T
+                        block *= scale*size/len(left)
+                        matrix[i, j] += block
+                        if reverse:
+                            matrix[j, i] += block.conj().T
     for a in matrices:
-        if comm.size > 1:
+        if ranks > 1:
             from mpi4py import MPI
             comm.Allreduce(MPI.IN_PLACE, a)
         # Avoid another full copy while removing small numerical skew.

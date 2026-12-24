@@ -2,6 +2,7 @@
 import numpy as np
 
 from ao.periodic_grid import sample_orbitals
+from .pairs import pair_windows, window_slabs
 
 
 class GridOrbits:
@@ -84,36 +85,39 @@ class DensityMap:
         self.weights = orbits.weights(mapping.irrep)
         self.dv, self.sqrtw = dv, np.sqrt(weights)
         self.mode = mode
-        self.partner, self.holes, self.electrons = partner, holes, electrons
-        self.shape = (len(psi), psi[:, :, holes].shape[-1], psi[:, :, electrons].shape[-1])
+        self.partner = partner
+        windows = pair_windows(mapping, holes, electrons)
         if mode == "orbitals":
-            self.mapping, self.psi = mapping, psi
+            self.windows, self.psi = windows, psi
             return
         self.table = np.zeros((mapping.dimension, len(orbits.points), mapping.size), complex)
-        width = max(1, (16 << 20)//(16*int(np.prod(self.shape[1:]))))
-        for k, sl, w in mapping.slabs():
-            for start in range(0, len(orbits.points), width):
-                p = slice(start, start+width)
-                left, right = psi[k, p, holes], psi[partner[k], p, electrons]
-                pairs = (left.conj()[:, :, None]*right[:, None, :]).reshape(len(left), -1)
-                pairs *= self.sqrtw[k]
-                for a, wa in enumerate(w):
-                    self.table[a, p, sl] += (wa.T @ pairs.T).T
+        for window in windows:
+            h, e, _, _ = window
+            width = max(1, (16 << 20)//(16*psi[:, :, h].shape[-1]*psi[:, :, e].shape[-1]))
+            for k, sl, w in window_slabs(window):
+                for start in range(0, len(orbits.points), width):
+                    p = slice(start, start+width)
+                    left, right = psi[k, p, h], psi[partner[k], p, e]
+                    pairs = (left.conj()[:, :, None]*right[:, None, :]).reshape(len(left), -1)
+                    pairs *= self.sqrtw[k]
+                    for a, wa in enumerate(w):
+                        self.table[a, p, sl] += (wa.T @ pairs.T).T
 
     def _samples(self):
-        for k, target in enumerate(self.partner):
-            yield k, self.psi[k, :, self.holes], self.psi[target, :, self.electrons]
+        for h, e, cols, mapping in self.windows:
+            yield cols, mapping, self.psi[:, :, h], self.psi[:, :, e]
 
     def density(self, z):
         if self.mode == "table":
             values = self.table @ z
         else:
-            d = self.mapping.dimension
-            x = self.mapping.partners(z).T.reshape(d, *self.shape)
+            d = self.weights.shape[1]
             values = np.zeros((d, len(self.orbits.points)), complex)
-            for k, left, right in self._samples():
-                for a in range(d):
-                    values[a] += self.sqrtw[k]*np.einsum('pi,pi->p', left.conj(), right @ x[a, k].T)
+            for cols, mapping, left, right in self._samples():
+                x = mapping.partners(z[cols]).T.reshape(d, len(left), left.shape[-1], right.shape[-1])
+                for k, K in enumerate(self.partner):
+                    for a in range(d):
+                        values[a] += self.sqrtw[k]*np.einsum('pi,pi->p', left[k].conj(), right[K] @ x[a, k].T)
         return self.orbits.expand(values, self.weights)
 
     def project(self, field):
@@ -124,10 +128,12 @@ class DensityMap:
             table = self.table.reshape(-1, self.table.shape[-1])
             out = (table.T @ back.T.ravel().conj()).conj()
         else:
-            d = self.mapping.dimension
-            y = np.empty((d, *self.shape), complex)
-            for k, left, right in self._samples():
-                for a in range(d):
-                    y[a, k] = self.sqrtw[k]*((left*back[:, a, None]).T @ right.conj())
-            out = sum(self.mapping.project(y[a], partner=a) for a in range(d))
+            out = np.empty(self.windows[-1][2].stop, complex)
+            for cols, mapping, left, right in self._samples():
+                y = np.empty((len(left), left.shape[-1], right.shape[-1]), complex)
+                out[cols] = 0.
+                for a in range(mapping.dimension):
+                    for k, K in enumerate(self.partner):
+                        y[k] = self.sqrtw[k]*((left[k]*back[:, a, None]).T @ right[K].conj())
+                    out[cols] += mapping.project(y, partner=a)
         return self.dv*self.orbits.domain.sum(out)

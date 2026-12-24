@@ -2,8 +2,12 @@
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
+from ao.periodic_grid import sample_orbitals
+from ao.products import PairProducts
 from linalg import solve_linear
 from symbasis.basis import intertwiners
+from symbasis.exchange import project_exchange
+from symbasis.grid import DensityMap, GridOrbits
 from symbasis.group import little_group
 from symbasis.pairs import TransitionMap
 from symbasis.sewing import PairSymmetry, band_sewing
@@ -29,6 +33,11 @@ class ResponseSpace:
         occ, virt = band_sewing(ops, wave.partner, g.k, g.c, g.ints.s, g.e, o, v)
         self.branches = [(o, v, PairSymmetry(ref, ops, wave.q, wave.partner, occ, virt)),
                          (v, o, PairSymmetry(ref, ops, wave.q, wave.partner, virt, occ))]
+        # The static susceptibility acts after summing the two induced fields.
+        # Retain both directions of the spin-summed density matrix.
+        d = g.channels[0].degeneracy
+        self.chi = (d/(g.e[:, o, None]-g.e[self.partner, None, v]),
+                    d/(g.e[self.partner, None, o]-g.e[:, v, None]))
 
     def pack(self, dp):
         """Unweighted AO dP -> sqrt(w_k) (C_K^H S_K dP S_k C_k)^T."""
@@ -38,6 +47,11 @@ class ResponseSpace:
     def unpack(self, pairs):
         return (self.c[self.partner] @ pairs.swapaxes(1, 2)
                 @ self.c.conj().swapaxes(1, 2))/self.sqrtw
+
+    def potential(self, field):
+        """AO potential -> weighted KS pairs, without the density's overlap factors."""
+        return self.sqrtw*(self.c[self.partner].conj().swapaxes(1, 2) @ field
+                           @ self.c).swapaxes(1, 2)
 
     def blocks(self, directions):
         for label, irrep in enumerate(self.irreps):
@@ -62,30 +76,52 @@ class ResponseBlock:
         self.irrep = space.irreps[label]
         self.dimension = self.irrep.shape[-1]
         self.size = 0
-        self.parts = []
-        for initial, final, sym in space.branches:
+        self.windows = []
+        self.grid_map = self.exchange_matrix = None
+        chi = []
+        for (initial, final, sym), response in zip(space.branches, space.chi):
             if sym.multiplicities[label]:
                 mapping = TransitionMap(sym, label, collect=lambda f: f())
                 sl = slice(self.size, self.size+mapping.size)
-                self.parts.append((initial, final, sl, mapping))
+                self.windows.append((initial, final, sl, mapping))
+                chi.append(mapping.reduced_diagonal(response))
                 self.size = sl.stop
+        self.chi = np.concatenate(chi)
 
     def project(self, pairs, partner=0):
         out = np.empty(self.size, complex)
-        for initial, final, sl, mapping in self.parts:
+        for initial, final, sl, mapping in self.windows:
             out[sl] = mapping.project(pairs[:, initial, final], partner)
         return out
 
     def expand(self, z, partner=0):
         pairs = np.zeros_like(self.space.c, dtype=complex)
-        for initial, final, sl, mapping in self.parts:
+        for initial, final, sl, mapping in self.windows:
             pairs[:, initial, final] = mapping.expand(z[sl], partner).reshape(mapping.sym.shape)
         return pairs
 
     def apply(self, wave, z):
-        """J^H (1 - chi_0 K) J on one partner, retaining the native AO action."""
-        dp = self.space.unpack(self.expand(z))
-        return z - self.project(self.space.pack(wave.induced_response(dp)))
+        """J^H (1 - chi_0 K) J on one partner, with independent grid and RI choices."""
+        space = self.space
+        if self.grid_map is None and self.exchange_matrix is None:
+            dp = space.unpack(self.expand(z))
+            return z - self.project(space.pack(wave.induced_response(dp)))
+
+        native_exchange = wave.g.alpha and self.exchange_matrix is None
+        if self.grid_map is None or native_exchange:
+            dp = space.unpack(self.expand(z))
+        if self.grid_map is None:
+            dn = wave.normalize_response(wave.density(dp))
+            field = wave.response_potential(dn, 0., 0.)[1]
+            y = self.project(space.potential(field))
+        else:
+            dn = wave.normalize_response(self.grid_map.density(z))
+            y = self.grid_map.project(wave.response_field(dn[None])[0])
+        if native_exchange:
+            y += self.project(space.potential(wave.exchange.induced(dp)))
+        elif self.exchange_matrix is not None:
+            y += self.exchange_matrix @ z
+        return z - self.chi*y
 
     def solve(self, wave, sources, out, tol):
         # For displacement embeddings L the projected right sides are
@@ -115,6 +151,66 @@ class ResponseBlock:
         return len(iterations)
 
 
+def _products(wave, peak, grid):
+    g, options = wave.g, wave.integrals
+    if not g.alpha or options.exchange == "ao":
+        return None
+    # One set of half transforms serves every irrep. Even an optional
+    # exchange cache must leave room for every explicitly requested grid.
+    required = max(grid, max(peak) if options.exchange == "matrix" else min(peak))
+    if not options.fits(required):
+        return None
+    exchange = wave.exchange
+    products = PairProducts.from_blocks(g.period, g.k, np.diff(g.ints.offsets), g.c,
+                                        exchange.primitive_blocks(exchange.exx.c),
+                                        exchange.primitive_blocks(exchange.exx.v),
+                                        options.limit-required)
+    if products is None and options.exchange == "matrix":
+        raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+    return products
+
+
+def prepared_blocks(wave, blocks):
+    """Share orbital samples and RI half transforms, project one irrep at a time."""
+    g, options = wave.g, wave.integrals
+    if not options.enabled:
+        yield from blocks
+        return
+    blocks = list(blocks)
+    if not blocks:
+        return
+    orbits = psi = None
+    if options.grid != "ao":
+        from lr.domain import GridDomain
+        orbits = GridOrbits(GridDomain(g.mesh), wave.response_space.operations, wave.q)
+    storage = [(0, 0) if orbits is None else orbits.storage(len(g.k), g.c.shape[-1], b)
+               for b in blocks]
+    grid = [options.required_grid(*s) for s in storage]
+    peak = [16*b.size**2 + max(required, sum(m.slab_bytes for _, _, _, m in b.windows))
+            for b, required in zip(blocks, grid)]
+    products = _products(wave, peak, max(grid))
+    shared = products.nbytes if products is not None else 0
+    full = slice(None)
+    for block, cost, (samples, table) in zip(blocks, peak, storage):
+        reserved = shared
+        if products is not None and shared+cost <= options.limit:
+            if shared+cost+samples > options.limit:
+                psi = None
+            scale = -2*g.alpha/(g.channels[0].degeneracy*len(g.k))
+            block.exchange_matrix = project_exchange(products, block.space.operations, wave.partner,
+                                                      full, full, [block], scale, None)[0]
+            reserved += block.exchange_matrix.nbytes
+        mode = options.grid_mode(samples, table, reserved)
+        if mode != "ao":
+            if psi is None:
+                psi = sample_orbitals(g.grid.integrator, g.k, g.c, orbits.points)
+            block.grid_map = DensityMap(orbits, g.dv, psi, g.weights, wave.partner, full, full, block, mode)
+        try:
+            yield block
+        finally:
+            block.grid_map = block.exchange_matrix = None
+
+
 def screen(wave, directions, rhs, tol):
     """Solve corrections in independent irrep coordinates, sharing each block."""
     space = wave.response_space
@@ -122,8 +218,11 @@ def screen(wave, directions, rhs, tol):
     out = np.zeros_like(sources)
     counts = np.zeros(len(directions), int)
     labels, sizes, nrhs, steps = [], [], [], []
-    for block in space.blocks(directions):
+    grids, exchanges = [], []
+    for block in prepared_blocks(wave, space.blocks(directions)):
         n = block.solve(wave, sources, out, tol)
+        grids.append(block.grid_map.mode if block.grid_map is not None else "ao")
+        exchanges.append("matrix" if block.exchange_matrix is not None else "ao")
         labels.append(block.label)
         sizes.append(block.size)
         nrhs.append(block.mix.shape[1])
@@ -131,6 +230,7 @@ def screen(wave, directions, rhs, tol):
         active = np.linalg.norm(block.mix.reshape(len(directions), -1), axis=1) > 1.e-10
         counts[active] += n
     wave.symmetry_info = dict(symmetry_basis=True, response_irreps=np.asarray(labels, int),
+                              symmetry_grid=np.asarray(grids, str), symmetry_exchange=np.asarray(exchanges, str),
                               response_block_sizes=np.asarray(sizes, int),
                               response_block_rhs=np.asarray(nrhs, int),
                               response_block_iterations=np.asarray(steps, int),

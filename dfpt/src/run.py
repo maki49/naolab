@@ -8,15 +8,15 @@ from scipy.constants import physical_constants
 
 from abacus_io import save_result
 from bloch import FourierGrid, k_partners, reduced_coordinate
+from symbasis.options import add_integral_arguments
 from .ground import GroundState
 from .phonons import ForceResponse, force_repeat, phonon_modes
 from .response import WaveVector
 from .symmetry import restore, stars
 
 
-def _solve(ground, q, star, tol, force_step, max_cells, real_gmres, symmetry_basis):
-    wave = WaveVector(ground, q, little_group=star.little, real_gmres=real_gmres,
-                      symmetry_basis=symmetry_basis)
+def _solve(ground, q, star, tol, force_step, max_cells, options):
+    wave = WaveVector(ground, q, little_group=star.little, **options)
     force = ForceResponse(wave, max_cells)
     columns, vertices, residuals = [], [], []
     directions = [divmod(int(j), 3) for j in star.seeds]
@@ -34,9 +34,12 @@ def calculate(ground, q, **options):
 
 
 def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
-                   gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False):
+                   gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False,
+                   symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
     """Yield one complete result per requested q, in order. Solve each star just once."""
-    symmetry = symmetry or symmetry_basis
+    symmetry = symmetry or symmetry_basis or symmetry_grid != "ao" or symmetry_exchange != "ao"
+    options = dict(real_gmres=real_gmres, symmetry_basis=symmetry_basis, symmetry_grid=symmetry_grid,
+                   symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib)
     points = np.asarray(points, float)
     if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
         raise ValueError("Supply a nonempty list of finite q triplets")
@@ -50,8 +53,7 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
         star = by_index[i]
         j = star.source
         if j not in saved:
-            saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, real_gmres,
-                              symmetry_basis)
+            saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, options)
         columns, vertices, diagnostics, info = saved[j]
         if i == max(star.images):
             del saved[j]
@@ -113,6 +115,7 @@ def main():
     parser.add_argument("--symmetry", action="store_true", help="Reduce scalar DFPT by crystal symmetry")
     parser.add_argument("--symmetry-basis", action="store_true",
                         help="Solve scalar screening in displacement irreps of the q little group")
+    add_integral_arguments(parser)
     parser.add_argument("--complex-gmres", action="store_true", help="Force complex screening at self-inverse q")
     parser.add_argument("--libxc", help="Path to a Libxc shared library")
     parser.add_argument("--tol", type=float, default=1e-9)
@@ -133,6 +136,8 @@ def main():
     results = calculate_many(ground, points, tol=args.tol, force_step=args.force_step, max_cells=args.max_cells,
                              frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr,
                              symmetry=args.symmetry, symmetry_basis=args.symmetry_basis,
+                             symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
+                             symmetry_memory_mib=args.symmetry_memory_mib,
                              real_gmres=not args.complex_gmres)
     for i, result in enumerate(results):
         path = args.output/f"q{i}.npz" if args.q_file else args.output

@@ -6,6 +6,18 @@ import numpy as np
 from .basis import intertwiners
 
 
+def pair_windows(mapping, holes, electrons):
+    """(initial bands, final bands, reduced slice, map) for each orientation."""
+    return getattr(mapping, "windows", ((holes, electrons, slice(0, mapping.size), mapping),))
+
+
+def window_slabs(window):
+    """Translate a window's local column slices to the entire reduced block."""
+    _, _, cols, mapping = window
+    for k, sl, w in mapping.slabs():
+        yield k, slice(cols.start+sl.start, cols.start+sl.stop), w
+
+
 class TransitionMap:
     """Store the independent columns only on representatives, transport on demand."""
 
@@ -31,6 +43,25 @@ class TransitionMap:
                 raise ValueError("Stabilizer projector rank disagrees with its character")
             self.parts.append((star, slice(start, start+m), basis))
             start += m
+
+    @property
+    def slab_bytes(self):
+        """Storage for all transported copies during exchange projection."""
+        rows = int(np.prod(self.sym.shape[1:]))
+        copies = sum(len(star.members)*(sl.stop-sl.start) for star, sl, _ in self.parts)
+        return 16*self.dimension*copies*rows
+
+    def reduced_diagonal(self, values):
+        """Diagonal on the independent columns for an invariant band-pair diagonal.
+
+        Each connected projector component mixes only equal values (e.g. a
+        degenerate band gap). Average over partners and include the star norm.
+        """
+        out = np.empty(self.size, dtype=np.result_type(values, float))
+        for star, sl, basis in self.parts:
+            delta = np.repeat(values[star.representative].ravel(), self.dimension)
+            out[sl] = (abs(basis).power(2).T @ delta) * (len(star.members)/self.dimension)
+        return out
 
     def slabs(self):
         """Yield k, active columns and all W[k,partner] blocks, one k at a time."""
