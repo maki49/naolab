@@ -17,7 +17,7 @@ else:
 CASE = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
 
 
-def variant_model(*, mesh=None, dimer_pair=False):
+def variant_model(*, mesh=None, dimer_pair=False, nbands=None):
     """Use the H2 cell for alternate meshes and a four-band H2 pair."""
     from dft import run_scf
     from lr.bse import GWScreening
@@ -32,6 +32,9 @@ def variant_model(*, mesh=None, dimer_pair=False):
             header, sites = structure.rsplit("\n2\n", 1)
             structure = header + "\n4\n" + "".join(
                 sites.replace("4.0 4.0", f"{y} 4.0") for y in (2., 6.))
+        elif nbands is not None:
+            structure = structure.replace("6au_60Ry_1s.orb", "6au_60Ry_2s1p.orb")
+            inputs = inputs.replace("nbands 2", f"nbands {nbands}")
         (case/"INPUT").write_text(inputs)
         (case/"STRU").write_text(structure)
         kpt = (CASE/"KPT").read_text() if mesh is None else f"K_POINTS\n0\nGamma\n{mesh} 1 1 0 0 0\n"
@@ -113,6 +116,7 @@ class TestGW(unittest.TestCase):
 
         cls.state = run_scf(CASE, libxc=os.getenv("LIBXC"), project_vxc=True)
         cls.model = GWScreening(cls.state)
+        cls.addClassCleanup(cls.model.clear_bse_cache)
         cls.gw = cls.model.g0w0()
 
     def test_vxc_and_exchange(self):
@@ -203,7 +207,11 @@ class TestGW(unittest.TestCase):
             if hasattr(mbpt, "BSE"):
                 for sector in m._bse.sectors.values():
                     self.assertEqual(len(sector), 4)
-                    self.assertTrue(all((v is None) == bool(comm.rank) for v in sector.values()))
+                    if result.solver == "elpa":
+                        self.assertTrue(all(v.ndim == 1 and not v.flags.writeable
+                                            for v in sector.values()))
+                    else:
+                        self.assertTrue(all((v is None) == bool(comm.rank) for v in sector.values()))
                 # If just one rank replaces its dictionary, every rank must
                 # still take the same prepare/cache path.
                 ws = m.real_space(m.wq)
@@ -332,8 +340,13 @@ class TestGW(unittest.TestCase):
         np.testing.assert_allclose(gw["sigc_re"], pole_self_energy(m, gw["qp"]), atol=2e-6)
         if hasattr(mbpt, "BSE"):
             # Every non-root BLACS tile is empty for this one transition.
-            result = m.solve(gw["qp"])
-            self.assertLess(result.residuals.max(), 1e-11)
+            for tda in (False, True):
+                result = m.solve(gw["qp"], tda=tda)
+                self.assertLess(result.residuals.max(), 1e-11)
+                self.assertEqual(result.x.shape, (1, 1))
+                np.testing.assert_allclose(result.energies,
+                                           m.solve(gw["qp"], tda=tda, solver="numpy").energies,
+                                           atol=1e-11, rtol=0.)
 
     @unittest.skipUnless(hasattr(mbpt, "BSE"), "needs reusable LibBSE")
     def test_multiband_scan(self):
@@ -383,6 +396,9 @@ class TestGW(unittest.TestCase):
         from lr.bse import GWScreening
 
         m = GWScreening(self.state, integrals=(self.model.cs, self.model.vs))
+        # The spies create reference cycles. MPI_Win_free must run collectively
+        # instead of waiting for each interpreter's cyclic garbage collector.
+        self.addCleanup(m.clear_bse_cache)
         m.real_space = Mock(wraps=m.real_space)
         ds = m.dataset
         m.dataset = Mock(wraps=ds)
@@ -403,7 +419,11 @@ class TestGW(unittest.TestCase):
 
         with patch.object(np.linalg, "eigh", wraps=np.linalg.eigh) as eigh:
             states = m.solve_many(qp, [minus, zero, plus, minus + [1, 0, 0]])
-            self.assertEqual(eigh.call_count, 2 if not m.comm.rank else 0)
+            expected = 2 if not m.comm.rank and states[0].solver == "numpy" else 0
+            self.assertEqual(eigh.call_count, expected)
+        if states[0].solver == "elpa":
+            self.assertEqual(m._bse.native.solve.call_count, 6)
+            self.assertFalse(m._bse.native.gather.called)
         self.assertIs(states[0], states[-1])
         self.assertGreater(abs(states[0].energies - states[2].energies).max(), .001)
         for state in states:
@@ -415,9 +435,90 @@ class TestGW(unittest.TestCase):
         self.assertEqual(m.dataset.prepare_bse.call_count, 1)
         self.assertLessEqual(len(m._bse.sectors), 2)
         self.assertFalse(m.libbse_kernels(plus)[0].flags.writeable)
+        previous = m._bse.native
         m.clear_bse_cache()
+        if hasattr(previous, "close"):
+            previous.close.assert_called_once_with()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                previous.kernels(plus)
         m.solve(qp, plus)
         self.assertEqual(m.dataset.prepare_bse.call_count, 2)
+
+    def test_solver_selection(self):
+        m = self.model
+        qp = self.gw["qp"]
+        for count in (0, -1, 1 + m.nk*m.no*m.nv):
+            with self.assertRaisesRegex(ValueError, "nstates"):
+                m.solve(qp, nstates=count)
+        with self.assertRaisesRegex(ValueError, "solver"):
+            m.solve(qp, solver="missing")
+        with patch("lr.bse._optional_mbpt", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "ELPA"):
+                m.solve(qp, solver="elpa")
+
+    @unittest.skipUnless(getattr(mbpt, "distributed_bse", False), "needs distributed LibBSE")
+    def test_distributed_spectrum(self):
+        # Break time-reversal symmetry in the QP energies to test negative
+        # columns independently of the positive-frequency branch.
+        m = self.model
+        qp = self.gw["qp"].copy()
+        qp[1, -1] += .07
+        qs = m.g.k[[1, 2, 0, 1]]
+        for tda in (False, True):
+            for spin in ("singlet", "triplet"):
+                ref = m.solve_many(qp, qs, spin=spin, tda=tda, solver="numpy")
+                with patch("lr.bse.root_call", side_effect=AssertionError("root solve")):
+                    actual = m.solve_many(qp, qs, spin=spin, tda=tda, solver="elpa", nstates=2)
+                self.assertIs(actual[0], actual[-1])
+                self.assertGreater(abs(actual[0].energies-actual[1].energies).max(), .001)
+                for state, dense in zip(actual, ref):
+                    self.assertEqual(state.solver, "elpa")
+                    self.assertEqual(state.x.shape, (3, 2))
+                    np.testing.assert_allclose(state.energies, dense.energies[:2], atol=1e-11, rtol=0.)
+                    overlap = dense.x.conj().T @ state.x - dense.y.conj().T @ state.y
+                    np.testing.assert_allclose(abs(overlap), np.eye(3, 2), atol=1e-10, rtol=0.)
+                    self.assertLess(state.residuals.max(), 1e-11)
+
+    @unittest.skipUnless(getattr(mbpt, "distributed_bse", False), "needs distributed LibBSE")
+    def test_distributed_block_checks(self):
+        m = self.model
+        plan = m.dataset.prepare_bse(m.vs, m.real_space(m.wq))
+        self.addCleanup(plan.close)
+        blocks = plan.kernels(m.g.k[1], local=True)
+        opposite = plan.kernels(m.g.k[2], local=True)
+        gaps = np.ones(m.nk)
+
+        def solve(direct_b):
+            plan.solve(blocks, (*opposite[:3], direct_b), gaps, gaps,
+                       factor=2, tda=False, both=True, nstates=1)
+
+        # A single malformed local tile must be reported on every rank
+        # before any of them enter a distributed transpose or factorization.
+        bad = opposite[3].copy()
+        with self.assertRaisesRegex(ValueError, "direct tile"):
+            solve(bad[1:] if m.comm.rank == 0 else bad)
+        if m.comm.rank == 0:
+            bad[0] += .1j
+        with self.assertRaisesRegex(ValueError, "B\\(Q\\)"):
+            solve(bad)
+
+    @unittest.skipUnless(getattr(mbpt, "distributed_bse", False), "needs distributed LibBSE")
+    def test_unequal_band_windows(self):
+        # At four ranks a two-point mesh has fewer retained k pairs than
+        # ranks. Three points exercise the shared transform at distinct +/-Q.
+        for mesh in (2, 3):
+            m = variant_model(mesh=mesh, nbands=4)
+            self.assertEqual((m.no, m.nv), (1, 3))
+            qp = m.e.copy()
+            qp[:, 1:] += .5
+            q = m.g.k[1]
+            np.testing.assert_allclose(m.libbse_kernels(q), m.dense_kernels(q),
+                                       atol=1e-11, rtol=0.)
+            for tda in (False, True):
+                ref = m.solve(qp, q, solver="numpy", tda=tda, nstates=2)
+                got = m.solve(qp, q, solver="elpa", tda=tda, nstates=2)
+                np.testing.assert_allclose(got.energies, ref.energies, atol=1e-11, rtol=0.)
+                self.assertLess(got.residuals.max(), 1e-11)
 
     @unittest.skipUnless(getattr(mbpt, "finite_q", False), "needs finite-Q LibBSE")
     def test_coarse_screening(self):

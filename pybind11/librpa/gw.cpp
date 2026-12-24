@@ -1,6 +1,7 @@
 #include "input.h"
 #include <api/instance_manager.h>
 #include <mpi/base_mpi.h>
+#include <cstring>
 #include <limits>
 
 namespace mbpt {
@@ -152,6 +153,11 @@ LibrpaOptions Input::options(int nfreq, double minimax_emax) const {
         throw py::value_error("Expected an even minimax grid size from 6 to 34");
     LibrpaOptions opts;
     librpa_init_options(&opts);
+#ifdef PYLRI_BSE_ELPA
+    // Enabling ELPA in LibRPA also changes its GW default. Keep the same
+    // Coulomb eigensolver as static_wq, independent of the BSE solver.
+    std::strcpy(opts.eigensolver_method, "scalapack");
+#endif
     opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
     opts.tfgrids_type = LIBRPA_TFGRID_MINIMAX;
     opts.nfreq = nfreq;

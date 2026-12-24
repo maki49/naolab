@@ -34,6 +34,11 @@ install(TARGETS _exchange LIBRARY DESTINATION pylri)
 
 option(PYLRI_GW "Build LibRPA G0W0 bindings" OFF)
 option(PYLRI_BSE "Build LibBSE kernels and LibRPA G0W0 bindings" OFF)
+option(PYLRI_BSE_ELPA "Require the distributed LibBSE eigensolver (implies PYLRI_BSE)" OFF)
+if(PYLRI_BSE_ELPA)
+  set(PYLRI_BSE ON)
+  set(LIBRPA_USE_ELPA ON)
+endif()
 if(PYLRI_GW OR PYLRI_BSE)
   enable_language(Fortran)
   set(LibRPA_ROOT "$ENV{HOME}/LibRPA" CACHE PATH "LibRPA source checkout")
@@ -73,10 +78,12 @@ if(PYLRI_GW OR PYLRI_BSE)
   endif()
   add_subdirectory("${LibRPA_ROOT}" LibRPA EXCLUDE_FROM_ALL)
   pybind11_add_module(mbpt NO_EXTRAS librpa/gw.cpp librpa/screening.cpp)
-  target_compile_features(mbpt PRIVATE cxx_std_17)
+  # ELPA includes complex.h. In GNU dialects its I macro collides with
+  # atom indices in the LibRPA C++ headers.
+  set_target_properties(mbpt PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   target_link_libraries(mbpt PRIVATE rpa_lib MPI::MPI_CXX OpenMP::OpenMP_CXX)
   if(PYLRI_BSE)
-    # Build just the kernel API, without the ELPA driver and file readers.
+    # The in-memory API has no dependency on the driver or file readers.
     set(bse "${LibBSE_ROOT}/src")
     target_sources(mbpt PRIVATE libbse/bse.cpp
       "${bse}/bse/molecular_lri.cpp" "${bse}/parameter/parameter.cpp"
@@ -90,6 +97,14 @@ if(PYLRI_GW OR PYLRI_BSE)
         "${bse}/io/node_shared_coefficients.cpp" "${bse}/utils/node_shared_array.cpp")
     endif()
     target_compile_definitions(mbpt PRIVATE PYLRI_BSE)
+    if(LIBRPA_USE_ELPA AND EXISTS "${bse}/interface/distributed_linalg.cpp")
+      target_sources(mbpt PRIVATE libbse/solver.cpp
+        "${bse}/bse/elpa_solver.cpp" "${bse}/interface/distributed_linalg.cpp")
+      # The same source also contains LibBSE's zero-Q skew solver.
+      target_compile_definitions(mbpt PRIVATE PYLRI_BSE_ELPA HAVE_SKEWSYMMETRIC)
+    elseif(PYLRI_BSE_ELPA)
+      message(FATAL_ERROR "PYLRI_BSE_ELPA requires LibBSE with the paired ELPA solver and LibRPA with ELPA enabled")
+    endif()
     target_include_directories(mbpt PRIVATE "${bse}"
       "${LIBRI_INCLUDE_DIR}" "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
   endif()

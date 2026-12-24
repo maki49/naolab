@@ -1,12 +1,26 @@
 """AO exchange and optional many-body calculations with ABACUS local RI."""
 
 from pathlib import Path
+import sys
 
 import numpy as np
 from mpi4py import MPI
 
 from ._layout import collective_layout as _collective_layout
 from ._exchange import _Exchange, cuda_compiled, gdla_compiled
+
+
+if sys.platform == "linux" and MPI.get_vendor()[0] == "Intel MPI":
+    from importlib.util import find_spec
+
+    if find_spec(f"{__name__}.mbpt") is not None:
+        import ctypes
+        import os
+
+        # Static ELPA also defines the Fortran MPI common blocks. Resolve them
+        # against the MPI already running in mpi4py, or MPI_Waitall can write
+        # statuses through a second copy of MPI_STATUSES_IGNORE.
+        ctypes.CDLL(MPI.__file__, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
 
 
 def _real(array, name):

@@ -6,6 +6,7 @@ All energies and Coulomb matrices here are in Hartree. A pair index is
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
+from operator import index
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -69,30 +70,37 @@ class Excitations:
     y: np.ndarray
     residuals: np.ndarray
     spin: str = "singlet"
+    solver: str = "numpy"
 
 
 class _BSECache:
     """Keep one screening source and at most the current pair of Q sectors."""
 
-    def __init__(self, mesh, source, native):
+    def __init__(self, mesh, source, native, distributed):
         self.mesh, self.source, self.native = mesh, source, native
+        self.distributed = distributed
         self.sectors = {}
 
-    def kernels(self, iq, imq, q, components, *, root_only):
+    def kernels(self, iq, imq, q, components, *, root_only, local):
         if iq not in self.sectors and imq not in self.sectors:
             self.sectors.clear()
-        # Keys record completed collective calls on every rank. Only the
-        # root retains dense matrices when the solver requests root_only.
+        # Keep local BLACS tiles when available. Legacy bindings gather
+        # on rank zero and record the completed calls on all other ranks.
         values = self.sectors.setdefault(iq, {})
         missing = tuple(need and i not in values for i, need in enumerate(components))
         if any(missing):
-            kwargs = {"root_only": True} if root_only else {}
+            kwargs = {"local": True} if self.distributed else {}
+            if root_only and not self.distributed:
+                kwargs["root_only"] = True
             blocks = self.native.kernels(q, components=missing, **kwargs)
             for i, block in enumerate(blocks):
                 if block is not None:
                     block.flags.writeable = False
                 if missing[i]:
                     values[i] = block
+        if self.distributed and not local:
+            return tuple(self.native.gather(values[i]) if need else None
+                         for i, need in enumerate(components))
         return tuple(values.get(i) for i in range(4))
 
 
@@ -265,7 +273,9 @@ class GWScreening:
         return blocks
 
     def clear_bse_cache(self):
-        """Drop the prepared interactions and kernels, e.g. after editing W in place."""
+        """Collectively release the prepared interactions, shared RI windows and kernels."""
+        if self._bse is not None and hasattr(self._bse.native, "close"):
+            self._bse.native.close()
         self._bse = None
 
     @property
@@ -277,13 +287,14 @@ class GWScreening:
         """Native kernels at fractional Q. Optionally interpolate (mesh, W(R)) in Ha."""
         iq = self._momentum(q)
         blocks = self._libbse_kernels(iq, screened, (True, True, True, True))
-        if self.comm.size > 1 and self._bse is not None:
-            blocks = root_call(self.comm, lambda: blocks, buffers=True)
+        if self._bse is not None:
+            if self.comm.size > 1:
+                blocks = root_call(self.comm, lambda: blocks, buffers=True)
             for block in blocks:
                 block.flags.writeable = False
         return blocks
 
-    def _libbse_kernels(self, iq, screened, components):
+    def _libbse_kernels(self, iq, screened, components, *, local=False):
         from pylri import mbpt
 
         if not hasattr(mbpt, "bse_kernels"):
@@ -299,13 +310,15 @@ class GWScreening:
             if self.comm.size > 1:
                 rebuild = self.comm.allreduce(int(rebuild))
             if rebuild:
-                local = screened is None and self.comm.size > 1
-                blocks = self.real_space(source, local=local) if screened is None else source
-                kwargs = {"partitioned_w": True} if local else {}
+                partitioned = screened is None and self.comm.size > 1
+                blocks = self.real_space(source, local=partitioned) if screened is None else source
+                kwargs = {"partitioned_w": True} if partitioned else {}
                 native = self.dataset.prepare_bse(self.vs, blocks, w_mesh=mesh, **kwargs)
-                self._bse = cache = _BSECache(mesh, source, native)
+                self.clear_bse_cache()
+                self._bse = cache = _BSECache(mesh, source, native,
+                                              getattr(mbpt, "distributed_bse", False))
             return cache.kernels(iq, self.transfer[iq, self.gamma], self.g.k[iq], components,
-                                 root_only=self.comm.size > 1)
+                                 root_only=self.comm.size > 1, local=local)
         if getattr(mbpt, "finite_q", False):
             mesh, blocks = (None, self.real_space(self.wq)) if screened is None else screened
             if self.dataset is not None:
@@ -352,12 +365,21 @@ class GWScreening:
                                            w, b[k, minus[l], v, c].conj(), optimize=True)
         return tuple(a.reshape(xa.shape)/self.nk for a in (xa, da, xb, db))
 
-    def solve(self, qp, q=(0, 0, 0), *, spin=None, tda=False, screened=None):
+    def solve(self, qp, q=(0, 0, 0), *, spin=None, tda=False, screened=None,
+              solver="auto", nstates=None):
         """Solve the static BSE in Hartree, optionally with coarse (mesh, W(R)) blocks."""
-        return self.solve_many(qp, [q], spin=spin, tda=tda, screened=screened)[0]
+        return self.solve_many(qp, [q], spin=spin, tda=tda, screened=screened,
+                               solver=solver, nstates=nstates)[0]
 
-    def solve_many(self, qp, momenta, *, spin=None, tda=False, screened=None):
-        """Solve distinct Q sectors once. Default to singlet for scalar bands and spinor for SOC."""
+    def solve_many(self, qp, momenta, *, spin=None, tda=False, screened=None,
+                   solver="auto", nstates=None):
+        """Return the lowest states per Q. Auto uses distributed ELPA when available."""
+        if solver not in ("auto", "numpy", "elpa"):
+            raise ValueError("Choose solver='auto', 'numpy' or 'elpa'")
+        dim = self.nk * self.no * self.nv
+        count = dim if nstates is None else index(nstates)
+        if not 1 <= count <= dim:
+            raise ValueError(f"nstates must be in [1, {dim}]")
         qp = np.asarray(qp, float)
         if (qp.shape != self.e.shape or not np.isfinite(qp).all()
                 or qp[:, self.no:].min() <= qp[:, :self.no].max()):
@@ -376,16 +398,22 @@ class GWScreening:
         mbpt = _optional_mbpt()
         native_spin = not self.spinor or getattr(mbpt, "spinor_bse", False)
         finite = getattr(mbpt, "finite_q", False)
+        distributed = (solver != "numpy" and native_spin and finite
+                       and getattr(mbpt, "distributed_bse", False))
+        if solver == "elpa" and not distributed:
+            raise RuntimeError("ELPA requires a compatible LibBSE build with PYLRI_BSE_ELPA=ON")
 
         def kernels(idx, native):
             if native:
-                return self._libbse_kernels(idx, screened, components)
+                return self._libbse_kernels(idx, screened, components, local=distributed)
             return self.dense_kernels(self.g.k[idx])
+
+        def gaps(idx):
+            return (qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]).ravel()
 
         def matrices(idx, blocks):
             xa, da, xb, db = blocks
-            gaps = qp[self.partners[idx], None, self.no:] - qp[:, :self.no, None]
-            a = np.diag(gaps.ravel()) - da
+            a = np.diag(gaps(idx)) - da
             if factor:
                 a += factor*xa
             b = None if tda else (factor*xb - db if factor else -db)
@@ -405,27 +433,35 @@ class GWScreening:
             def diagonalize():
                 a, b = matrices(iq, blocks)
                 if tda:
-                    return _tda(a)
+                    return _tda(a, count)
                 am, bm = (a, b) if opposite is None else matrices(imq, opposite)
                 if not np.allclose(b, bm.T, atol=1e-9, rtol=1e-9):
                     raise ValueError("B(Q) != B(-Q).T")
-                return _full_bse(a, am, b, both=len(indices) == 2)
+                return _full_bse(a, am, b, both=len(indices) == 2, nstates=count)
 
-            states = root_call(self.comm, diagonalize, buffers=True)
+            if distributed:
+                states = self._bse.native.solve(
+                    blocks, blocks if opposite is None else opposite, gaps(iq), gaps(imq),
+                    factor=factor, tda=tda, both=len(indices) == 2, nstates=count)
+            else:
+                states = root_call(self.comm, diagonalize, buffers=True)
             for idx, state in zip(indices, states, strict=True):
                 backend = "LibBSE" if native else "dense RI"
-                results[idx] = Excitations(self.g.k[idx].copy(), backend, *state, spin=spin)
+                results[idx] = Excitations(self.g.k[idx].copy(), backend, *state, spin=spin,
+                                            solver="elpa" if distributed else "numpy")
                 pending.remove(idx)
         return [results[iq] for iq in requested]
 
 
-def _tda(a):
+def _tda(a, nstates=None):
     energies, x = np.linalg.eigh(a)
+    if nstates is not None and nstates < len(a):
+        energies, x = energies[:nstates].copy(), x[:, :nstates].copy()
     residuals = np.linalg.norm(a @ x - x*energies, axis=0)
     return [(energies, x, np.zeros_like(x), residuals)]
 
 
-def _full_bse(a, am, b, *, both):
+def _full_bse(a, am, b, *, both, nstates=None):
     """Solve J M z = omega z for stable M via the Hermitian L^H J L."""
     from scipy.linalg import solve_triangular
 
@@ -438,17 +474,18 @@ def _full_bse(a, am, b, *, both):
         raise ValueError("Full BSE requires a positive definite stability matrix") from exc
     adjoint = lower.conj().T
     eig, vec = np.linalg.eigh(adjoint @ (metric*lower))
-    if not both:
-        eig, vec = eig[n:], vec[:, n:]
+    count = n if nstates is None else nstates
+    modes = slice(n-count if both else n, n+count)
+    eig, vec = eig[modes], vec[:, modes]
     z = solve_triangular(adjoint, vec*np.sqrt(abs(eig)))
     residuals = np.linalg.norm(metric*(m @ z) - z*eig, axis=0)
-    states = [(eig[-n:], z[:n, -n:], z[n:, -n:], residuals[-n:])]
+    states = [(eig[-count:], z[:n, -count:], z[n:, -count:], residuals[-count:])]
     if both:
         # A negative eigenpair at Q gives a positive one at -Q after
         # swapping and conjugating the two components. No TR degeneracy
         # assumption on the input quasiparticle energies is required.
-        neg = slice(n-1, None, -1)
-        np.conjugate(z[:, :n], out=z[:, :n])
+        neg = slice(count-1, None, -1)
+        np.conjugate(z[:, :count], out=z[:, :count])
         states.append((-eig[neg], z[n:, neg], z[:n, neg], residuals[neg]))
     return states
 
@@ -468,6 +505,8 @@ def main():
     parser.add_argument("--spin", choices=("singlet", "triplet", "spinor"),
                         help="default: singlet for scalar bands, spinor for two-component bands")
     parser.add_argument("--tda", action="store_true")
+    parser.add_argument("--solver", choices=("auto", "elpa", "numpy"), default="auto")
+    parser.add_argument("--nstates", type=int, help="number of lowest excitations to return per Q")
     parser.add_argument("--q", type=reduced_coordinate, nargs=3, action="append", help="repeat for more Q")
     args = parser.parse_args()
     state = run_scf(args.case, libxc=args.libxc, project_vxc=True)
@@ -478,10 +517,12 @@ def main():
     if not model.comm.rank:
         print("LibRPA G0W0 quasiparticle energies (eV)\n", gw["qp"]*ev, flush=True)
     momenta = args.q or [(0, 0, 0)]
-    for result in model.solve_many(gw["qp"], momenta, spin=args.spin, tda=args.tda):
+    for result in model.solve_many(gw["qp"], momenta, spin=args.spin, tda=args.tda,
+                                   solver=args.solver, nstates=args.nstates):
         if model.comm.rank:
             continue
-        print(f"Q={result.q}  {result.backend}  {result.spin}  {'TDA' if args.tda else 'full BSE'}")
+        print(f"Q={result.q}  {result.backend}  {result.solver}  {result.spin}  "
+              f"{'TDA' if args.tda else 'full BSE'}")
         print("Excitations (eV)", result.energies*ev)
         print(f"Maximum residual {max(result.residuals):.3g} Ha")
 

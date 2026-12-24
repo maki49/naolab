@@ -6,9 +6,9 @@
 
 LibBSE 的[标量有限动量分支](https://github.com/maki49/LibBSE/tree/pr/finite-q)和[含旋量的分支](https://github.com/maki49/LibBSE/tree/feat/finite-q)在 $Q=0$ 和有限 $Q$ 都能计算四个核。$Q$ 用倒格矢分数坐标表示，必须使 $k+Q$ 仍落在输入网格上。可通过 `pylri.mbpt.finite_q` 查询绑定的能力。使用只提供垂直跃迁的上游版本时，有限 $Q$ 会自动回退到 Python 稠密 RI 收缩。
 
-有限 $Q$ 下，标量分支从 [`971c7ef`](https://github.com/maki49/LibBSE/commit/971c7ef4d8894dba9280ca6c54e0500d06c83e3c) 起支持在 LibBSE 命令行设置 `bse_tda full` 或 `both`，由分布式 ELPA 求完整静态 BSE，省略该项仍默认 TDA。下文编译示例使用的含旋量分支 `05a6232` 仍有命令行 TDA 限制。
+LibBSE 原生命令行在有限 $Q$ 下省略 `bse_tda` 会默认 TDA。标量分支从 [`971c7ef`](https://github.com/maki49/LibBSE/commit/971c7ef4d8894dba9280ca6c54e0500d06c83e3c) 起支持 `full` 和 `both`，从 [`78f63f6`](https://github.com/maki49/LibBSE/commit/78f63f65b271d5113d4bff2b8ccdb495d4d645fc) 起允许绑定一次求解正负两个频率分支。
 
-本工作流直接调用 `MolecularLri`，由 [`solve_many(..., tda=False)`](src/bse.py) 组装 $A_Q$、$A_{-Q}$ 和 $B_Q$，在 MPI 进程 0 求解完整静态 BSE 并广播结果。两种求解方式均要求稳定性矩阵正定。切换 LibBSE 版本不会自动改变 Python 的对角化方式。
+Python 的 [`solve` 和 `solve_many`](src/bse.py) 默认计算完整静态 BSE。传 `tda=True` 可改用 TDA。`solver="auto"` 在绑定支持当前通道时优先用 [LibBSE 分布式 ELPA](../pybind11/libbse/solver.cpp)，否则用 NumPy/SciPy。显式传 `solver="elpa"` 时缺少支持会报错，`solver="numpy"` 可复核结果。两个完整 BSE 求解器均要求稳定性矩阵正定。`nstates` 可指定每个 $Q$ 需要的最低激发态数，默认返回全部。返回值的 `backend` 标记核的来源，`solver` 标记实际求解器。
 
 ## 编译
 
@@ -16,25 +16,27 @@ LibBSE 的[标量有限动量分支](https://github.com/maki49/LibBSE/tree/pr/fi
 
 ```bash
 git clone https://github.com/AESM-Group/LibRPA.git "$HOME/LibRPA"
-git clone -b feat/finite-q https://github.com/maki49/LibBSE.git "$HOME/LibBSE"
+git clone -b pr/finite-q https://github.com/maki49/LibBSE.git "$HOME/LibBSE"
 git -C "$HOME/LibRPA" checkout 217c3053488a6ade0e51ccc3d97e9e6df042b1ce
-git -C "$HOME/LibBSE" checkout 05a623251032be5e74dc9625408bfc88004b2234
 
 LIBRI_DIR="$HOME/LibRI" LIBCOMM_DIR="$HOME/LibComm" CMAKE_BUILD_PARALLEL_LEVEL=6 \
-  .venv/bin/python -m pip install -Ccmake.define.PYLRI_BSE=ON \
+  .venv/bin/python -m pip install -Ccmake.define.PYLRI_BSE_ELPA=ON \
   -Ccmake.define.CMAKE_Fortran_COMPILER=mpiifx \
   -Ccmake.define.BLA_VENDOR=OpenBLAS ./pybind11
 ```
 
 - `PYLRI_BSE=ON` 包含 GW，默认从 `~/LibRPA` 和 `~/LibBSE` 编译。可通过 `LibRPA_ROOT` 和 `LibBSE_ROOT` 指向其他源码目录。默认给 `pylri.mbpt` 使用 LibBSE 随附的 LibRI、LibComm、cereal 和 greenX。传入 `-Ccmake.define.LibBSE_LibRI_ROOT="$HOME/LibRI"` 可让 LibRPA 和 LibBSE 共用自定义 LibRI，已用 `afa2e06` 验证。交换扩展仍使用 `LIBRI_DIR` 和 `LIBCOMM_DIR`。
 - 单独启用 `PYLRI_GW=ON` 时可计算 GW 和静态屏蔽，只需要 LibRPA，它会准备指定版本的依赖。两个开关都默认关闭。要同时使用 [LibGDLA](../pybind11/LIBGDLA.md)，还需加入其构建选项。
-- GW 调用 LibRPA 的 C API。静态屏蔽调用 LibRPA 的内部 C++ 接口，LibBSE 也需要从源码接口取得 `Dataset`。这里直接编译核矩阵及其依赖，使用 NumPy 和 SciPy 求解，无需 ELPA 或两个库的可执行程序。内部接口可能随源码版本变化。
+- `PYLRI_BSE_ELPA=ON` 同时启用 BSE 和 LibRPA 的 ELPA 依赖。LibRPA 可从配套源码构建 ELPA，也可用 `-Ccmake.define.ELPA_PATH=/path/to/prefix` 指定与当前 MPI、OpenMP 运行时兼容且支持实反对称求解的安装。使用本机 Intel OpenMP 版 ELPA 时，C++ 编译器也选 `mpiicpx`。使用 MPI 版 ELPA 时，需 [`e8dfab0`](https://github.com/maki49/LibBSE/commit/e8dfab09ac54d9a8a25023eb56edab098bace667) 或更新版本才能在其他阶段开多线程。检查 `getattr(pylri.mbpt, "distributed_bse", False)` 可确认是否编入分布式求解器。
+- 仅需 NumPy 求解时可改用 `PYLRI_BSE=ON`，也兼容原含旋量分支 `05a6232`。该版本支持旋量核，缺少新版分布式接口。标量分支使用旋量输入时默认回退到稠密 RI 和 NumPy。
+- GW 调用 LibRPA 的 C API。静态屏蔽调用 LibRPA 的内部 C++ 接口，LibBSE 从源码接口取得 `Dataset`。启用 BSE 的 ELPA 后，GW 和静态屏蔽中的库仑矩阵仍用 ScaLAPACK。整个工作流无需启动两个库的可执行程序。
 
 ## 运行
 
 ```bash
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 .venv/bin/python -m lr.bse lr/examples/bse_h2 --q 0 0 0 --q 1/3 0 0 --q 2/3 0 0
+mpiexec -n 2 .venv/bin/python -m lr.bse lr/examples/bse_h2 --solver elpa --nstates 2 --q 1/3 0 0 --q 2/3 0 0
 .venv/bin/python -m lr.bse lr/examples/bse_h2 --spin triplet --tda
 .venv/bin/python -m lr.bse dft/examples/si-soc --spin spinor --tda
 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_bse.py -v
@@ -52,7 +54,7 @@ gw = model.g0w0()
 wq = model.wq  # 完整的 W(q,0)，首次使用时计算并缓存
 momenta = [[0, 0, 0], [1/3, 0, 0], [-1/3, 0, 0]]
 for states in model.solve_many(gw["qp"], momenta, tda=False):
-    print(states.q, states.backend, states.energies, states.residuals)
+    print(states.q, states.backend, states.solver, states.energies, states.residuals)
 ```
 
 `project_vxc=True` 用最后一轮 SCF 的 XC 势求出含空带的 `vxc_Ry`。工作流将其和 KS 能量由 Ry 转为 Ha。`gw` 的 `exx`、`sigc_re`、`sigc_im`、`qp` 均按 `(k, band)` 排列。`states.x` 和 `states.y` 的每一列对应一个激发态，行按 `(k, v, c)` 依次展开，$c$ 变化最快。完整 BSE 中 $X$ 对应 $Q$，$Y$ 对应 $-Q$，归一化为 $X^\dagger X-Y^\dagger Y=I$。
@@ -91,7 +93,12 @@ mpiexec -n 4 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_b
 | SCF 和 RI | SCF 沿用实空间网格并行，各进程得到完整 KS 态。进程 $r$ 只为 $i \bmod P=r$ 的原子计算 RI 行，$P$ 为进程数。允许进程没有本地行。`model.cs`、`model.vs` 保存本地块。 |
 | GW 和屏蔽 | 对局部 $V(R)$ 作傅里叶变换并归约为完整 $V(q)$。绑定调用 LibRPA 的上三角原子对分配，每对保存所有 $q$。LibRI 负责收缩所需的系数通信。解析延拓与准粒子迭代按 $k$ 点分工，聚合后各进程得到完整的带能量。LibRPA 的静态 $W_c$ 以 BLACS 局部块返回，绑定结合本地 $V$ 归约得到完整 $W(q,0)$。 |
 | BSE 核 | 默认按本地原子行逆变换 $W(R)$。初始化时通过 LibRI 把三中心系数发给拥有相应行或列原子的进程，把相互作用发给拥有相应原子对的进程。LibBSE 将收缩结果写入二维块循环分布的矩阵。 |
-| 求解 | `solve` 和 `solve_many` 用 ScaLAPACK 将所需核汇集到进程 0，该进程缓存核并用 NumPy/SciPy 对角化，随后广播能量、振幅和残差。各进程拿到相同结果，命令行只在进程 0 打印结果。 |
+| 分布式 ELPA | 核按 BLACS 局部块缓存。原生绑定逐块组装矩阵，检查两个 $A$ 厄米及 $B_Q=B_{-Q}^T$，再分布式对角化并计算本征残差。只有请求的振幅在返回 Python 时汇总到各进程。 |
+| NumPy | 进程 0 取得完整矩阵并对角化，再广播能量、振幅和残差。可作为小体系的独立对照。 |
+
+从 LibBSE [`17d11be`](https://github.com/maki49/LibBSE/commit/17d11be6409621c9da8bdda6a2304a7c50fcb14b) 起，标量有限 $Q$ 可以按节点共享 AO 到 MO 变换结果。每个进程都能访问全部原子和轨道、且可分配的 $k$ 点对足够时，日志显示 `node-shared AO->MO coefficients`。否则自动按 LibRI 原子和 $k$ 点分块。有限 $Q$ 仍从 $V(R)$ 计算 $V(Q)$，屏蔽收缩按左右两侧的尺寸选择矩阵相乘顺序。
+
+令 $N=N_kN_vN_c$。ELPA 路径的 TDA 请求 $n$ 个本征矢，完整 BSE 需先越过负频段，故请求 $N+n$ 个本征矢。对角化依然需要分布式稠密存储。各进程返回的 $X,Y$ 各有 $N\times n$ 个复数，存储量随 `nstates` 线性增加。显式调用 `model.libbse_kernels` 也会把核恢复成各进程上的完整数组，生产计算可直接调用 `solve_many`。
 
 `GWScreening(..., integrals=(Cs, Vs))` 接受各进程上的完整字典或上述按原子行划分的本地字典。`screened=(mesh, blocks)` 应传入各进程相同的完整粗网格块。直接调用底层 `Dataset` 时，缺省输入为完整字典。设置 `data["partitioned"] = True` 表示 $C$ 和 $V(R)$ 的每个块只有一个进程提供。`prepare_bse(..., partitioned_w=True)` 对 $W(R)$ 提出相同约定。显式调用 `model.libbse_kernels(q)` 或 `plan.kernels(q)` 会向所有进程返回稠密核。可用 `plan.kernels(q, root_only=True)` 限定只有进程 0 获得矩阵。
 
@@ -124,7 +131,7 @@ $$
 
 - 新版绑定提供 `plan = model.dataset.prepare_bse(model.vs, model.real_space(model.wq))` 和 `plan.kernels(q, components=(True, True, True, True))`。四个开关按 $(X_A,D_A,X_B,D_B)$ 排列，跳过的项返回 `None`。只需一个直接项时可用 `(False, True, False, False)`。
 - `solve` 和 `solve_many` 在首次使用同一份屏蔽时把 $W(q)$ 变换到 $W(R)$，建立原生对象并完成一次 AO 到 MO 变换。扫描只缓存最近一对 $\pm Q$ 的只读核，按需补算缺少的项。TDA 跳过 $B$，三重态跳过交换项。传入新的准粒子能量只改变对角项。返回的多组激发态仍需各自的存储空间。
-- 换用另一份 `model.wq` 或另一个粗网格块字典会重建原生对象。原地修改屏蔽数据后需调用 `model.clear_bse_cache()`。该方法也可以用来释放原生变换结果和缓存的核。旧版 LibBSE 缺少 `prepare_bse` 时仍走单次核接口。
+- 换用另一份 `model.wq` 或另一个粗网格块字典会重建原生对象。原地修改屏蔽数据后需调用 `model.clear_bse_cache()`。若使用了节点共享的 AO 到 MO 系数，释放 MPI 共享窗口是集合操作。有循环引用或长期保留模型时，所有进程应按相同顺序调用 `model.clear_bse_cache()`，直接使用底层接口时调用 `plan.close()`。旧版 LibBSE 缺少 `prepare_bse` 时仍走单次核接口。
 
 ## 从粗网格插值静态屏蔽
 
@@ -151,7 +158,9 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 
 [测试](../pybind11/test/test_gw_bse.py)用独立的 Adler–Wiser 求和、显式实频 RPA 极点和留数核对 $W(q,0)$ 和相关自能。16 个 minimax 节点时，三点 H₂ 的静态屏蔽与直接求和的最大元素差约 $1.8\times10^{-12}$ Ha。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
 
-多进程回归比较完整与分布式 RI 输入，覆盖空原子行、局部错误传播、跨进程缓存更新和振幅广播。单 Γ 点的 H₂ 只有一个跃迁，用于检查空 BLACS 块。H₄ 在原晶胞的 $y=2,6$ Bohr 处放置两个 H₂ 分子，三点网格上有 12 个跃迁，用于检查多带索引。
+多进程回归比较完整与分布式 RI 输入，覆盖空原子行、局部错误传播、跨进程缓存更新和振幅归约。单 Γ 点的 H₂ 只有一个跃迁，用于检查空 BLACS 块。H₄ 在原晶胞的 $y=2,6$ Bohr 处放置两个 H₂ 分子，三点网格上有 12 个跃迁，用于检查多带索引。
+
+固定同一次 H₂ 计算的准粒子能量和屏蔽，在 1、2、4 个进程各 2 个 OpenMP 线程下对照 ELPA 和 NumPy。比较 $Q=0,\pm1/3$ 的前两个单重态、三重态，覆盖完整 BSE 和 TDA，最大激发能差为 $1.78\times10^{-15}$ Ha。若独立运行两次命令行，差异还包含 SCF 和 GW 的数值波动。
 
 一次固定 KS 输入的本机对照中，每个进程使用两个 OpenMP 线程。H₂ 和 H₄ 均计算 $Q=0,\pm1/3$，取 2、4 进程分别相对单进程的最大绝对差。
 

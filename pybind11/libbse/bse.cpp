@@ -1,4 +1,7 @@
 #include "../librpa/input.h"
+#ifdef PYLRI_BSE_ELPA
+#include "solver.h"
+#endif
 #include <api/instance_manager.h>
 #include <math/scalapack_connector.h>
 #include <bse/molecular_lri.h>
@@ -52,7 +55,11 @@ struct BSE {
         bool partitioned_w = false);
     BSE(const BSE&) = delete;
     BSE& operator=(const BSE&) = delete;
-    py::tuple assemble(Components enabled = all_components, bool root_only = false);
+    void require_open() const {
+        if (!molecular) throw std::runtime_error("The prepared LibBSE calculation is closed");
+    }
+    py::object gather(const Complex* buffer) const;
+    py::tuple assemble(Components enabled = all_components, bool root_only = false, bool local = false);
 };
 
 BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
@@ -141,28 +148,31 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
 
     dim = in.nk * opts.nocc * opts.nvirt;
     gathered.reset_handler(ds->blacs_h);
-    if (desc.init(dim, dim, 1, 1, 0, 0) != 0 || gathered.init(dim, dim, dim, dim, 0, 0) != 0)
+    const int block = dim > 1000 ? 64 : (dim > 500 ? 32 : 1);
+    if (desc.init(dim, dim, block, block, 0, 0) != 0 || gathered.init(dim, dim, dim, dim, 0, 0) != 0)
         throw std::runtime_error("Failed to create BSE matrix descriptor");
 }
 
-py::tuple BSE::assemble(Components enabled, bool root_only) {
+py::object BSE::gather(const Complex* buffer) const {
+    const int n = gathered.is_src() ? dim : 1;
+    py::array_t<Complex, py::array::f_style> result({n, n});
+    Complex dummy{};
+    librpa_int::ScalapackConnector::pgemr2d_f(
+        dim, dim, buffer ? buffer : &dummy, 1, 1, desc.desc,
+        result.mutable_data(), 1, 1, gathered.desc, desc.ictxt());
+    if (!gathered.is_src()) return py::none();
+    return result;
+}
+
+py::tuple BSE::assemble(Components enabled, bool root_only, bool local) {
+    if (local && root_only) throw py::value_error("Choose either local or root_only");
     auto make_matrix = [&](bool enabled, auto add) -> py::object {
         if (!enabled) return py::none();
         std::vector<Complex> buffer(size_t(desc.lld()) * desc.n_loc());
         // LibBSE includes 2/Nk (Ry). Return the unweighted spin kernels in Ha.
         (molecular.get()->*add)(buffer, desc, 0.5);
-        if (root_only && owner->size > 1) {
-            // Gather a block-cyclic matrix directly into a Fortran-order
-            // NumPy array on rank zero. Empty BLACS tiles need a valid pointer.
-            const int n = gathered.is_src() ? dim : 1;
-            py::array_t<Complex, py::array::f_style> result({n, n});
-            Complex dummy{};
-            librpa_int::ScalapackConnector::pgemr2d_f(
-                dim, dim, buffer.empty() ? &dummy : buffer.data(), 1, 1, desc.desc,
-                result.mutable_data(), 1, 1, gathered.desc, desc.ictxt());
-            if (!gathered.is_src()) return py::none();
-            return result;
-        }
+        if (local) return Array<Complex>(buffer.size(), buffer.data());
+        if (root_only && owner->size > 1) return gather(buffer.data());
         Array<Complex> matrix({dim, dim});
         if (owner->size > 1) std::fill_n(matrix.mutable_data(), matrix.size(), Complex{});
         auto out = matrix.mutable_unchecked<2>();
@@ -180,6 +190,7 @@ py::tuple BSE::assemble(Components enabled, bool root_only) {
 }
 
 void bind_bse(py::module_& m, DatasetClass& dataset) {
+    m.attr("distributed_bse") = false;
 #ifdef LIBBSE_HAS_SPINOR_KERNELS
     m.attr("spinor_bse") = true;
 #else
@@ -191,14 +202,37 @@ void bind_bse(py::module_& m, DatasetClass& dataset) {
     m.attr("finite_q") = false;
 #endif
 #ifdef LIBBSE_HAS_MOMENTUM_REUSE
-    py::class_<BSE>(m, "BSE")
-        .def("kernels", [](BSE& bse, Momentum q, Components components, bool root_only) {
+    py::class_<BSE> prepared(m, "BSE");
+    prepared.def("close", [](BSE& bse) { bse.molecular.reset(); },
+                 "Collectively release the node-shared RI coefficients.");
+    prepared.def("kernels", [](BSE& bse, Momentum q, Components components, bool root_only, bool local) {
+            bse.require_open();
             bse.molecular->set_momentum(q);
-            return bse.assemble(components, root_only);
+            return bse.assemble(components, root_only, local);
         }, py::arg("q")=Momentum{}, py::arg("components")=all_components,
-        py::arg("root_only")=false,
+        py::arg("root_only")=false, py::arg("local")=false,
         "Select (exchange A, direct A, exchange B, direct B). Skipped entries are None. "
-        "With root_only, non-root ranks return four None entries.");
+        "Use local for flat BLACS tiles, or root_only to gather on rank zero.");
+#ifdef PYLRI_BSE_ELPA
+    m.attr("distributed_bse") = true;
+    prepared.def("gather", [](const BSE& bse, const Array<Complex>& tile) {
+        bse.require_open();
+        bse.owner->read_blocks([&] {
+            if (tile.ndim() != 1 || tile.size() != py::ssize_t(bse.desc.lld()) * bse.desc.n_loc())
+                throw py::value_error("Invalid local BSE kernel size");
+        });
+        return bse.gather(tile.data());
+    }, py::arg("tile"), "Collect one local kernel on rank zero for inspection.");
+    prepared.def("solve", [](BSE& bse, const py::tuple& blocks, const py::tuple& opposite,
+                              const Array<double>& gaps, const Array<double>& opposite_gaps,
+                              int factor, bool tda, bool both, int nstates) {
+        bse.require_open();
+        return solve_distributed(*bse.owner, bse.desc, blocks, opposite, gaps, opposite_gaps,
+                                 factor, tda, both, nstates);
+    }, py::arg("blocks"), py::arg("opposite"), py::arg("gaps"), py::arg("opposite_gaps"),
+       py::arg("factor"), py::arg("tda"), py::arg("both"), py::arg("nstates")=-1,
+       "Collectively solve from local kernel tiles and replicated transition energies in Ha.");
+#endif
     dataset.def("prepare_bse", [](std::shared_ptr<Input> in, const py::dict& vs,
                                   const py::dict& ws, std::optional<Cell> mesh, bool partitioned_w) {
         return std::make_unique<BSE>(std::move(in), vs, ws, "", Momentum{}, mesh, true, partitioned_w);

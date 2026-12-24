@@ -1,6 +1,6 @@
 # Γ 点和周期 AO 交换矩阵
 
-[GW 和 BSE 绑定的编译、接口与小体系验收](../lr/BSE.md) 使用同一份构建入口和测试目录。
+[GW 和 BSE 绑定的编译、接口与小体系验收](../lr/BSE.md) 使用同一份构建入口和测试目录。启用 `PYLRI_BSE_ELPA=ON` 后，可以从本地 BLACS 矩阵块直接求解 TDA 和完整 BSE。用 `pylri.mbpt.distributed_bse` 查询构建结果。
 
 `RIExchange`、`RIExchange.from_files` 和 `PeriodicRIExchange` 均支持 `backend="libri"`（默认）和 `backend="gdla"`。设备另用 `device="cpu"` 或 `"cuda"` 选择。两个后端都可计算基态交换应力，Γ 点接口还可计算两个独立密度的交换力。[LibGDLA 编译、双密度力、应力约定和 CPU/GPU 实测](LIBGDLA.md)
 
