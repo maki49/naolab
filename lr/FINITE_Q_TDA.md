@@ -16,6 +16,27 @@
 - `sector.apply_block(X)` 接受形状为 `(ntrans, ncolumns)` 的一批向量，保留使这批向量张成的空间封闭的操作。实际使用振幅检验封闭性，无需预先给它们指定不可约表示。一般的单个试探向量在 $Q=0$ 可能没有可省的块。
 - LibRI 仍接收完整的有向密度。实部和虚部收缩后合并，按相位、原子轨道旋转和列混合恢复其余输出。可在调用后查看 `len(sector.exchange_stars.sectors)` 和 `sector.exchange_stars.count` 比较代表块数与总块数。
 
+## 按 $Q$ 小群的不可约表示求解
+
+在闭壳层标量计算中，`sector.solve(nroots, symmetry=True)` 对所有非空表示分别求低根，按能量合并。只求部分表示时使用 `sector.solve(nroots, irreps=[...])`。命令行分别为 `--symmetry` 和 `--irreps`，均可配合迭代或直接对角化。默认仍在完整跃迁空间求解。
+
+```python
+from lr.finite_q import FiniteQTDA
+
+sector = FiniteQTDA.from_scf(state, q)
+sym = sector.symmetry
+for j, (D, m) in enumerate(zip(sym.irreps, sym.multiplicities)):
+    print(j, D.shape[-1], m)  # local index, partner dimension, block size
+roots = sector.solve(6, symmetry=True)
+print(roots.energies_ry, roots.irrep_indices)
+```
+
+编号从 0 开始，对应当前加权 $k$ 网格、FFT 网格和 $Q$ 共同允许的幺正操作。每个 `D[g]` 对应 `sym.operations[g]`，包含分数平移的相位。不同结构、网格和 $Q$ 下应重新核对编号。带窗口若截断了 KS 对称伙伴，程序会拒绝约化。可用 `roots.analyze()` 进一步分析恢复后的物理态。
+
+[局部基和矩阵作用](src/irrep.py)按每条 $k$ 轨道的稳定子投影构造独立基，全部代表点一起参与求解。对维数 $d_\lambda$、重数 $m_\lambda$ 的表示，求解器仅迭代长度为 $m_\lambda$ 的向量 $z$。每次作用按需展开一个伙伴，调用完整的 AO 计算，再按整条轨道回投。只保存局部稀疏基和缝合矩阵。可用 `sector.irrep(j)` 单独调用 `expand(z)`、`project(x)`、`apply(z)` 和 `partners(z)`。
+
+`nroots` 按所选表示中的物理态计数。最后一根所在的 $d_\lambda$ 重态会完整返回，实际根数可能多于请求值。跨表示的偶然简并需要另行检查。输出振幅恢复到原始 KS 规范，NPZ 的 `irrep_indices` 逐根标记表示。约化时 `residuals_ry` 为求解块内的残差，调用 `roots.full_residuals()` 可对每一列用未筛选的完整算符独立复核，MPI 时需要所有进程参加。若只需很少的根，遍历所有表示的代价可能高于直接迭代完整空间。
+
 ## 为 STE 准备未畸变晶格的激子基
 
 每个 $Q$ 可独立选取根数。默认 `roots = sector.solve(nroots)` 迭代求低根，`sector.solve(nroots, solver="direct")` 对显式矩阵直接对角化。需要完整谱时传 `nroots=sector.gaps.size`。两条路径返回相同布局的能量、振幅和残差，都不会生成原子导数或求 Z 方程。命令行可以直接保存给 STE 使用的振幅。

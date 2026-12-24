@@ -1,7 +1,18 @@
 """In-memory unitary little group of a scalar, finite-Q transition window."""
 from copy import copy
+from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class KStar:
+    representative: int
+    members: np.ndarray
+    moves: np.ndarray           # one operation from the representative to each member
+    stabilizer: np.ndarray
+    multiplicities: np.ndarray  # independent local intertwiners per small irrep
 
 
 class TransitionSymmetry:
@@ -52,6 +63,35 @@ class TransitionSymmetry:
             self.electrons.append(sew(sector.virt)[sector.partner])
         self.holes = np.asarray(self.holes)
         self.electrons = np.asarray(self.electrons)
+
+    @cached_property
+    def stars(self):
+        """Count local intertwiners by characters before building any basis."""
+        destinations = np.array([op.targets for op in self.operations])
+        characters = np.array([np.trace(d, axis1=1, axis2=2) for d in self.irreps])
+        visited = set()
+        stars = []
+        for r, images in enumerate(destinations.T):
+            if r in visited:
+                continue
+            members, moves = np.unique(images, return_index=True)
+            visited.update(members)
+            h = np.flatnonzero(images == r)
+            trace = (np.trace(self.holes[h, r], axis1=1, axis2=2)
+                     * np.trace(self.electrons[h, r], axis1=1, axis2=2))
+            counts = characters[:, h].conj() @ trace / len(h)
+            m = np.rint(counts.real).astype(int)
+            if np.any(m < 0) or not np.allclose(m, counts, atol=1e-5, rtol=0.):
+                raise ValueError("Nonintegral multiplicity on the k stabilizer")
+            stars.append(KStar(r, members, moves, h, m))
+        return tuple(stars)
+
+    @cached_property
+    def multiplicities(self):
+        m = np.sum([star.multiplicities for star in self.stars], axis=0)
+        if m @ [d.shape[-1] for d in self.irreps] != np.prod(self.shape):
+            raise ValueError("Incomplete little-group decomposition of the transition space")
+        return m
 
     def transform(self, index, vectors):
         """U_g X in the original KS gauge. Columns are independent probes."""

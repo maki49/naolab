@@ -30,7 +30,13 @@ class TDARoots:
     sector: "FiniteQTDA"
     energies_ry: np.ndarray
     x: np.ndarray                 # (hole k, i, a) flattened in C order, then root
-    residuals_ry: np.ndarray
+    residuals_ry: np.ndarray       # residuals in the space used by the eigensolver
+    irrep_indices: np.ndarray | None = None
+
+    def full_residuals(self):
+        """Independently check every physical root with unfiltered exchange."""
+        return np.array([np.linalg.norm(self.sector._apply_full(v) - e*v)
+                         for v, e in zip(self.x.T, self.energies_ry)])
 
     @property
     def amplitudes(self):
@@ -190,6 +196,11 @@ class FiniteQTDA:
         from lr.symmetry import TransitionSymmetry
         return TransitionSymmetry(self)
 
+    def irrep(self, label):
+        """One matrix-free block in the ordering of symmetry.irreps."""
+        from lr.irrep import IrrepBlock
+        return IrrepBlock(self, label)
+
     def _reduced_exchange(self, vectors, actions):
         from lr.exchange_stars import ExchangeStars
         if self.exchange_stars is None or self.exchange_stars.indices != tuple(actions):
@@ -219,6 +230,11 @@ class FiniteQTDA:
         return (self.gaps*batch+self.g.domain.sum(local)).reshape(len(batch), -1).T
 
     def apply(self, vector):
+        if self.exx_symmetry and self.exchange is not None:
+            return self.apply_block(np.asarray(vector).reshape(-1, 1))[:, 0]
+        return self._apply_full(vector)
+
+    def _apply_full(self, vector):
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
         if self.spin_blocks:
@@ -230,15 +246,16 @@ class FiniteQTDA:
             for s, sl, occ, virt, _ in self.spin_blocks:
                 local[sl] = self._project(fields[s], occ, virt, s).ravel()
         else:
-            if self.exx_symmetry and self.exchange is not None:
-                return self.apply_block(x.reshape(-1, 1))[:, 0]
             local = self._scalar_local(x)
             if self.exchange is not None:
                 local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
-    def solve(self, nroots=None, *, tol=1e-10, solver="iterative"):
-        """Return excitons only. Use solver="direct" to diagonalize the explicit TDA matrix."""
+    def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None):
+        """Solve the full space or selected little-group blocks, keeping complete partners."""
+        if symmetry or irreps is not None:
+            from lr.irrep import solve_irreps
+            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver))
         n = self.gaps.size
         count = min(n, 6) if nroots is None else index(nroots)
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
@@ -259,6 +276,8 @@ def main():
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
     cli.add_argument("--libxc")
+    cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
+    cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
     cli.add_argument("--exx-symmetry", action="store_true",
                      help="Select directed exchange output blocks using the actual input symmetry")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
@@ -280,16 +299,19 @@ def main():
         cli.error("Use the Python interface for spin-resolved transitions")
     sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
                         libxc=args.libxc, exx_symmetry=args.exx_symmetry)
-    roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver)
+    roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
+                         symmetry=args.symmetry, irreps=args.irreps)
     def output():
         print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")
+        extra = {} if roots.irrep_indices is None else dict(irrep_indices=roots.irrep_indices)
         for i, (e, r) in enumerate(zip(roots.energies_ry, roots.residuals_ry), 1):
-            print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry")
+            label = "" if not extra else f"   irrep {roots.irrep_indices[i-1]}"
+            print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry{label}")
         if args.output:
             save_result(args.output, dict(q=sector.q, k=g.k, k_weights=g.weights, electron_k_indices=sector.partner,
                         kernel=sector.kernel, exx_alpha=sector.alpha,
                         occupied=np.arange(sector.occ.start, sector.occ.stop), virtual=np.arange(sector.virt.start, sector.virt.stop),
-                        energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry))
+                        energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry, **extra))
         if args.stateid:
             groups = [[int(x) for x in value.split(",")] for value in args.groups] if args.groups else None
             report = roots.analyze(groups)

@@ -45,3 +45,67 @@ class DirectedExchange(unittest.TestCase):
             self.assertEqual(len(s.exchange_stars.sectors), count)
         with self.assertRaises(ValueError):
             s.apply_block(x.T)
+
+    def test_hybrid_spectrum_and_selected_blocks(self):
+        s = FiniteQTDA(self.g, np.zeros(3))
+        ref = s.solve(3, solver="direct")
+        roots = s.solve(3, symmetry=True)
+        np.testing.assert_allclose(roots.energies_ry, ref.energies_ry, atol=2e-11, rtol=0.)
+        np.testing.assert_allclose(roots.x.conj().T @ roots.x, np.eye(3), atol=2e-12)
+        np.testing.assert_array_less(roots.full_residuals(), 2e-11)
+        np.testing.assert_allclose(roots.to_stateid().data.x, roots.x)
+        m = s.symmetry.multiplicities
+        self.assertEqual(sorted(m[m > 0]), [1, 2])
+        label = np.argmax(m)
+        two = s.solve(irreps=[label], solver="direct")
+        np.testing.assert_allclose(two.energies_ry, ref.energies_ry[roots.irrep_indices == label], atol=2e-11)
+        np.testing.assert_array_equal(two.irrep_indices, [label, label])
+        for wrong in ([], [-1], [label, label], [np.argmin(m)], [len(m)]):
+            with self.assertRaises(ValueError):
+                s.solve(irreps=wrong)
+        with self.assertRaises(ValueError):
+            s.solve(3, irreps=[label])
+
+
+@unittest.skipUnless(SYMMETRY, "requires stateid[symmetry]")
+class MultiplicitySpace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from dft import run_scf
+        g = PeriodicOrbitals.from_scf(run_scf(ROOT/"dft/examples/si"))
+        cls.sector = FiniteQTDA(g, np.zeros(3), kernel="rpa")
+
+    def test_star_basis_and_adjoint(self):
+        s = self.sector
+        sym = s.symmetry
+        # The shifted MP mesh preserves a subgroup of the crystal group.
+        dimensions = np.array([d.shape[-1] for d in sym.irreps])
+        self.assertEqual(sym.multiplicities @ dimensions, s.gaps.size)
+        rng = np.random.default_rng(180)
+        v = rng.normal(size=s.gaps.size)+1j*rng.normal(size=s.gaps.size)
+        for label in np.flatnonzero(sym.multiplicities):
+            b = s.irrep(label)
+            m = len(b.gaps)
+            z = rng.normal(size=m)+1j*rng.normal(size=m)
+            z /= np.linalg.norm(z)
+            x = b.partners(z)
+            np.testing.assert_allclose(x.conj().T @ x, np.eye(b.dimension), atol=2e-12)
+            for op, d in enumerate(b.irrep):
+                np.testing.assert_allclose(sym.transform(op, x), x @ d, atol=2e-12)
+            for j, column in enumerate(x.T):
+                np.testing.assert_allclose(column, b.expand(z, j), atol=1e-13)
+                np.testing.assert_allclose(np.vdot(column, v), np.vdot(z, b.project(v, j)), atol=1e-12)
+            np.testing.assert_allclose(b.partners(b.apply(z)), s.apply_block(x), atol=2e-12)
+            w = np.column_stack([b.expand(e) for e in np.eye(m)])
+            np.testing.assert_allclose(b.gaps, abs(w.T)**2 @ s.gaps.ravel(), atol=2e-12)
+        with self.assertRaisesRegex(ValueError, "window"):
+            FiniteQTDA(s.g, s.q, nocc=1).solve(1, symmetry=True)
+
+    def test_iterative_keeps_full_doublet(self):
+        s = self.sector
+        label = next(i for i, d in enumerate(s.symmetry.irreps) if d.shape[-1] == 2)
+        two = s.solve(1, irreps=[label])
+        ref = s.solve(2, irreps=[label], solver="direct")
+        self.assertEqual(two.x.shape, (s.gaps.size, 2))
+        np.testing.assert_allclose(two.energies_ry, ref.energies_ry, atol=2e-10, rtol=0.)
+        np.testing.assert_array_less(two.full_residuals(), 1.1e-10)
