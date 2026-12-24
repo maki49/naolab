@@ -45,6 +45,11 @@ class GridOrbits:
         if np.any(self.owner == len(reps)) or not np.array_equal(reps[self.owner], best):
             raise ValueError("Incomplete grid orbits")
 
+    def storage(self, nk, norbitals, mapping):
+        """Largest rank's complex orbital samples and projected table, in bytes."""
+        return (16*self.max_local*nk*norbitals,
+                16*self.max_local*mapping.dimension*mapping.size)
+
     def weights(self, irrep):
         return self.phase[:, None]*irrep[self.move, :, 0]
 
@@ -67,8 +72,7 @@ class DensityMap:
     @classmethod
     def prepare(cls, orbits, integrator, k, coeff, weights, partner, holes, electrons,
                 mapping, options, reserved):
-        samples = 16*orbits.max_local*len(k)*coeff.shape[-1]
-        table = 16*orbits.max_local*mapping.dimension*mapping.size
+        samples, table = orbits.storage(len(k), coeff.shape[-1], mapping)
         mode = options.grid_mode(samples, table, reserved)
         if mode == "ao":
             return None

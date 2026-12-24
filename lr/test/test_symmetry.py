@@ -203,6 +203,23 @@ class PartnerExchange(unittest.TestCase):
         roots = s.solve(2, solver="direct", irreps=[0, 1])
         np.testing.assert_array_less(roots.full_residuals(), 2e-11)
 
+    def test_forced_grid_has_priority_over_auto_exchange(self):
+        # Fill the shared cache first. On one rank the requested table plus
+        # its orbital samples fit in 1 MiB only without the RI half transforms.
+        s = FiniteQTDA(self.g, [0, 0, 0], symmetry_exchange="matrix")
+        products = s.exchange.pair_products(s.occ, s.virt, 16 << 20)
+        t = FiniteQTDA(self.g, [0, 0, 0], symmetry_exchange="auto",
+                       symmetry_grid="table", symmetry_memory_mib=1)
+        b = t.irrep(5)
+        z = np.arange(1., b.size+1)
+        ref = b.project(s._apply_full(b.expand(z)))
+        np.testing.assert_allclose(b.apply(z), ref, atol=2.e-11, rtol=0.)
+        self.assertEqual(b.grid_map.mode, "table")
+        if self.g.comm.size == 1:
+            self.assertIsNotNone(products)
+            self.assertIsNone(b.exchange_matrix)
+            self.assertIsNone(s.exchange.products)
+
     def test_projected_exchange_and_shared_fit(self):
         rng = np.random.default_rng(67)
         for q, label in (([0, 0, 0], 8), ([.5, .5, 0], 0)):

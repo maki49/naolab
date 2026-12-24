@@ -33,7 +33,7 @@ class SCFIntegrals:
         return self._potential(self.kernel @ p)[None]
 
 
-def _exchange(orbitals, options, mapping, frame, partner):
+def _exchange(orbitals, options, mapping, frame, partner, required_grid):
     g, sym, comm = orbitals.g, orbitals.sym, orbitals.comm
     if not g.alpha or options.exchange == "ao":
         return None
@@ -44,7 +44,9 @@ def _exchange(orbitals, options, mapping, frame, partner):
             return None
         raise
     size = 16*mapping.size**2
-    if not options.fits(size):
+    # RI half transforms are released before sampling the grid. Only the
+    # final exchange matrix must fit alongside the required grid data.
+    if not options.fits(size+required_grid):
         return None
     products = PairProducts.fit(g.lattice, g.sites, g.species, g.orbitals, sym.k, sym.weights,
                                 np.diff(orbitals.offsets), frame, g.ri, g.thresholds, comm,
@@ -65,12 +67,15 @@ def prepare_integrals(orbitals, options):
     if not options.enabled:
         return None
     mapping = InvariantDensityMap(sym, orbitals.s, orbitals.blocks)
-    frame = mapping.orbital_frame()
     partner = np.arange(len(sym.k))
-    kernel = _exchange(orbitals, options, mapping, frame, partner)
-    grid = None
+    orbits = grid = None
+    required_grid = 0
     if options.grid != "ao":
         orbits = GridOrbits(orbitals.domain, mapping.operations, np.zeros(3))
+        required_grid = options.required_grid(*orbits.storage(len(sym.k), mapping.n, mapping))
+    frame = mapping.orbital_frame()
+    kernel = _exchange(orbitals, options, mapping, frame, partner, required_grid)
+    if orbits is not None:
         grid = DensityMap.prepare(orbits, orbitals.grid, sym.k, frame, sym.weights, partner,
                                   slice(None), slice(None), mapping, options,
                                   0 if kernel is None else kernel.nbytes)

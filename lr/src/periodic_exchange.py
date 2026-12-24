@@ -55,6 +55,12 @@ class PeriodicExchange:
         self.weights = g.weights
         self.products = self.window = None
 
+    def trim_products(self, max_bytes):
+        """Drop a previous Q's half transforms if the new grid needs the space."""
+        if self.products is not None and self.products.nbytes > max_bytes:
+            self.products = None
+        return self.products.nbytes if self.products is not None else 0
+
     def pair_products(self, occ, virt, max_bytes):
         """One primitive-cell RI half transform shared across Q and small irreps."""
         from ao.products import PairProducts

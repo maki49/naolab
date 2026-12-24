@@ -36,6 +36,13 @@ class Integrals:
     def enabled(self):
         return self.exchange != "ao" or self.grid != "ao"
 
+    def required_grid(self, samples, table):
+        """Reserve explicit requests before considering an optional exchange cache."""
+        if self.grid in ("auto", "ao"):
+            return 0
+        self.grid_mode(samples, table, 0)
+        return samples + (table if self.grid == "table" else 0)
+
     def grid_mode(self, samples, table, reserved):
         """Include the temporary orbital samples during table construction."""
         if self.grid == "ao":

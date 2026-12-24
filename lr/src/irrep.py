@@ -36,10 +36,22 @@ class IrrepBlock(TransitionMap):
             self.gaps[sl] = (abs(basis).power(2).T @ delta) * (len(star.members)/d)
 
     @property
+    def required_grid(self):
+        s = self.sector
+        if s.integrals.grid in ("ao", "auto"):
+            return 0
+        nk, no, nv = s.gaps.shape
+        return s.integrals.required_grid(*s.grid_orbits.storage(nk, no+nv, self))
+
+    @property
+    def matrix_bytes(self):
+        return 16*self.size**2
+
+    @property
     def projection_bytes(self):
         nt = int(np.prod(self.sym.shape[1:]))
         copies = sum(len(star.members)*(sl.stop-sl.start) for star, sl, _ in self.parts)
-        return 16*(self.size**2 + self.dimension*copies*nt)
+        return self.matrix_bytes + 16*self.dimension*copies*nt
 
     def _prepare_grid(self):
         s = self.sector
@@ -82,12 +94,21 @@ def _prepared_blocks(blocks):
     s = blocks[0].sector
     options = s.integrals
     products = None
-    if s.exchange is not None and options.exchange != "ao":
-        required = min(b.projection_bytes for b in blocks)
-        if options.fits(required):
-            products = s.exchange.pair_products(s.occ, s.virt, options.limit-required)
-            if products is None and options.exchange == "matrix":
-                raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+    shared = 0
+    if s.exchange is not None and options.enabled:
+        # Unlike SCF, LR retains the half transforms across Q. Every requested
+        # table must fit with them, including blocks using the AO exchange.
+        largest_grid = max(b.required_grid for b in blocks)
+        shared = s.exchange.trim_products(options.limit-largest_grid)
+        if options.exchange != "ao":
+            peak = [max(b.projection_bytes, b.matrix_bytes+b.required_grid) for b in blocks]
+            required = max(largest_grid, max(peak) if options.exchange == "matrix" else min(peak))
+            if options.fits(required):
+                products = s.exchange.pair_products(s.occ, s.virt, options.limit-required)
+                if products is None and options.exchange == "matrix":
+                    raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+                if products is not None:
+                    shared = products.nbytes
 
     def prepare(batch):
         nk, no, nv = s.gaps.shape
@@ -102,19 +123,27 @@ def _prepared_blocks(blocks):
             item._prepare_grid()
             yield item
 
-    pending, used = [], 0
+    pending = []
+    projection = matrices = grid = 0
     for block in blocks:
-        if products is None or not options.fits(products.nbytes+block.projection_bytes):
-            block._reserved = products.nbytes if products is not None else 0
+        if products is None or not options.fits(
+                shared+max(block.projection_bytes, block.matrix_bytes+block.required_grid)):
+            block._reserved = shared
             block._prepare_grid()
             yield block
             continue
-        cost = block.projection_bytes
-        if pending and products.nbytes+used+cost > options.limit:
+        # Projection slabs are gone when grid sampling starts. Matrices
+        # coexist within a batch, whereas only one grid is live at a time.
+        size, cost, required = block.matrix_bytes, block.projection_bytes, block.required_grid
+        peak = max(projection+cost, matrices+size+max(grid, required))
+        if pending and shared+peak > options.limit:
             yield from prepare(pending)
-            pending, used = [], 0
+            pending = []
+            projection = matrices = grid = 0
         pending.append(block)
-        used += cost
+        projection += cost
+        matrices += size
+        grid = max(grid, required)
     if pending:
         yield from prepare(pending)
 
