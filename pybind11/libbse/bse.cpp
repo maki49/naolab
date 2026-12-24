@@ -1,4 +1,4 @@
-#include "../librpa/input.h"
+#include "../librpa/screening.h"
 #ifdef PYLRI_BSE_ELPA
 #include "solver.h"
 #endif
@@ -7,6 +7,7 @@
 #include <bse/molecular_lri.h>
 #include <RI/ri/Cell_Nearest.h>
 #include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
+#include <cmath>
 #include <optional>
 #include <set>
 
@@ -40,6 +41,68 @@ using Momentum = std::array<double, 3>;
 using Components = std::array<bool, 4>;
 constexpr Components all_components{true, true, true, true};
 
+#ifdef LIBBSE_HAS_SHARED_CELL_INPUT
+// Fill one node window from distributed auxiliary rows. A single node
+// requires no communication after W(q) has been reduced to row owners.
+// Otherwise exchange one real-space cell at a time, never the entire mesh.
+static void transform_screening(const StaticScreening& w, const Cell& mesh, const LRI& lri,
+                                libbse::ScreenedCellStore* cells,
+                                libbse::TensorMap<Complex>& blocks) {
+    const auto& in = *w.owner;
+    const int n = in.naux();
+    std::vector<Complex> slice, matrix;
+    for (int ix = 0; ix < mesh[0]; ++ix)
+        for (int iy = 0; iy < mesh[1]; ++iy)
+            for (int iz = 0; iz < mesh[2]; ++iz) {
+                const Cell r{ix, iy, iz};
+                w.inverse(r, slice);
+                if (cells && cells->node_size() == in.size) {
+                    cells->store_rows(r, w.first, w.rows, slice.data());
+                    continue;
+                }
+                w.gather_cell(slice, matrix);
+                if (cells) {
+                    const size_t first = size_t(n)*cells->node_rank()/cells->node_size();
+                    const size_t end = size_t(n)*(cells->node_rank()+1)/cells->node_size();
+                    cells->store_rows(r, first, end-first, matrix.data()+first*n);
+                } else {
+                    for (int i : lri.local_i_atoms())
+                        for (int j : lri.local_j_atoms()) {
+                            RI::Tensor<Complex> block({size_t(in.aux[i]), size_t(in.aux[j])});
+                            for (int a = 0; a < in.aux[i]; ++a)
+                                std::copy_n(matrix.data()+size_t(in.aux_offsets[i]+a)*n+in.aux_offsets[j],
+                                            in.aux[j], block.ptr()+size_t(a)*in.aux[j]);
+                            blocks[i][{j, r}] = std::move(block);
+                        }
+                }
+            }
+}
+
+// Reuse the existing V(q) array in input order. Integer mesh indices
+// identify equivalent momenta at zone boundaries and on permuted meshes.
+static LRI::BareLookup bare_lookup(const Array<Complex>& vq, const Cell& mesh,
+                                   const std::vector<librpa_int::Vector3_Order<double>>& points) {
+    const auto key = [mesh](const Momentum& q) {
+        Cell cell{};
+        for (int d = 0; d < 3; ++d) {
+            const double x = q[d]*mesh[d];
+            const int i = int(std::round(x));
+            if (std::abs(x-i) > 1.e-8)
+                throw py::value_error("Direct V(q) requires a Gamma-centred mesh");
+            cell[d] = (i%mesh[d] + mesh[d])%mesh[d];
+        }
+        return cell;
+    };
+    std::map<Cell, int> index;
+    for (const auto& q : points)
+        if (!index.emplace(key({q.x,q.y,q.z}), int(index.size())).second)
+            throw py::value_error("Duplicate V(q) point");
+    return [index=std::move(index), key, vq](const Momentum& q) {
+        return vq.data(index.at(key(q)), 0, 0);
+    };
+}
+#endif
+
 // MolecularLri borrows the dataset, options and band layout. Their addresses
 // must stay stable until the last kernel has been assembled.
 struct BSE {
@@ -49,10 +112,12 @@ struct BSE {
     std::unique_ptr<LRI> molecular;
     librpa_int::ArrayDesc desc, gathered;
     int dim;
+    bool direct_v = false;
 
     BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
         const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan,
-        bool partitioned_w = false);
+        bool partitioned_w = false, const StaticScreening* screening = nullptr,
+        py::object vq = py::none());
     BSE(const BSE&) = delete;
     BSE& operator=(const BSE&) = delete;
     void require_open() const {
@@ -64,7 +129,7 @@ struct BSE {
 
 BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
          const std::string& log_dir, Momentum q, std::optional<Cell> w_mesh, bool scan,
-         bool partitioned_w)
+         bool partitioned_w, const StaticScreening* screening, py::object vq)
     : owner(std::move(input)),
       desc(librpa_int::api::get_dataset_instance(owner->handler.get())->blacs_h) {
     const auto& in = *owner;
@@ -126,8 +191,17 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
             coefficients[i][{int(key.first), key.second}] = RI::Global_Func::convert<Complex>(c);
     libbse::TensorMap<Complex> bare, screened;
     in.read_blocks([&] {
-        bare = interaction(vs, in, in.partitioned);
-        screened = interaction(ws, in, partitioned_w, w_mesh ? &nearest : nullptr);
+#ifdef LIBBSE_HAS_SHARED_CELL_INPUT
+        if (screening && (screening->owner.get() != &in || w_mesh || partitioned_w))
+            throw py::value_error("Static screening needs its original Dataset and mesh");
+        if (molecular->uses_shared_kernel() && !vq.is_none()) {
+            const auto v = checked<Complex>(vq, {in.nk, in.naux(), in.naux()}, "V(q)");
+            molecular->set_bare_lookup(bare_lookup(v, ds->pbc.period_array, ds->pbc.kfrac_list));
+            direct_v = true;
+        }
+#endif
+        if (!direct_v) bare = interaction(vs, in, in.partitioned);
+        if (!screening) screened = interaction(ws, in, partitioned_w, w_mesh ? &nearest : nullptr);
     });
     if (in.size > 1) {
         // MolecularLri disables LibRI's automatic communication. Collect
@@ -141,10 +215,33 @@ BSE::BSE(std::shared_ptr<Input> input, const py::dict& vs, const py::dict& ws,
         for (size_t i = 0; i < in.ao.size(); ++i) all.insert(i);
         const auto comm = ds->comm_h.comm;
         coefficients = comm_map2_first(comm, coefficients, either, all);
-        bare = comm_map2_first(comm, bare, left, right);
-        screened = comm_map2_first(comm, screened, left, right);
+        auto bare_rows = left, screened_rows = left;
+#ifdef LIBBSE_HAS_SHARED_CELL_INPUT
+        if (molecular->uses_shared_kernel()) {
+            std::set<int> writers;
+            for (int atom : all)
+                if (molecular->owns_cell_row(atom)) writers.insert(atom);
+            bare_rows = writers;
+            if (molecular->shares_screened_cells()) screened_rows = writers;
+        }
+#endif
+        if (!direct_v) bare = comm_map2_first(comm, bare, bare_rows, right);
+        if (!screening) screened = comm_map2_first(comm, screened, screened_rows, right);
     }
+#ifdef LIBBSE_HAS_SHARED_CELL_INPUT
+    LRI::ScreenedWriter write;
+    if (screening) {
+        if (molecular->shares_screened_cells())
+            write = [&](libbse::ScreenedCellStore& cells) {
+                transform_screening(*screening, ds->pbc.period_array, *molecular, &cells, screened);
+            };
+        else
+            transform_screening(*screening, ds->pbc.period_array, *molecular, nullptr, screened);
+    }
+    molecular->initialize(coefficients, bare, screened, write);
+#else
     molecular->initialize(coefficients, bare, screened);
+#endif
 
     dim = in.nk * opts.nocc * opts.nvirt;
     gathered.reset_handler(ds->blacs_h);
@@ -233,11 +330,35 @@ void bind_bse(py::module_& m, DatasetClass& dataset) {
        py::arg("factor"), py::arg("tda"), py::arg("both"), py::arg("nstates")=-1,
        "Collectively solve from local kernel tiles and replicated transition energies in Ha.");
 #endif
+#ifdef LIBBSE_HAS_SHARED_CELL_INPUT
+    m.attr("shared_bse_input") = true;
+    prepared.def_readonly("direct_v", &BSE::direct_v)
+        .def_property_readonly("shared_w", [](const BSE& bse) {
+            bse.require_open();
+            return bse.molecular->shares_screened_cells();
+        })
+        .def_property_readonly("shared_v", [](const BSE& bse) {
+            bse.require_open();
+            return bse.molecular->shares_bare_cells();
+        });
+    dataset.def("prepare_bse", [](std::shared_ptr<Input> in, const py::dict& vs,
+                                  py::object ws, std::optional<Cell> mesh, bool partitioned_w,
+                                  py::object vq) {
+        const auto* screening = py::isinstance<StaticScreening>(ws)
+            ? ws.cast<const StaticScreening*>() : nullptr;
+        const auto blocks = screening ? py::dict() : ws.cast<py::dict>();
+        return std::make_unique<BSE>(std::move(in), vs, blocks, "", Momentum{}, mesh, true,
+                                     partitioned_w, screening, std::move(vq));
+    }, py::arg("vs"), py::arg("ws"), py::arg("w_mesh")=py::none(), py::arg("partitioned_w")=false,
+       py::arg("vq")=py::none(), "Prepare from W(R) blocks or this Dataset's static screening. "
+       "Optional V(q) is borrowed on the shared path and must stay unchanged.");
+#else
     dataset.def("prepare_bse", [](std::shared_ptr<Input> in, const py::dict& vs,
                                   const py::dict& ws, std::optional<Cell> mesh, bool partitioned_w) {
         return std::make_unique<BSE>(std::move(in), vs, ws, "", Momentum{}, mesh, true, partitioned_w);
     }, py::arg("vs"), py::arg("ws"), py::arg("w_mesh")=py::none(), py::arg("partitioned_w")=false,
        "Transform the RI coefficients once for a scan over exciton momenta.");
+#endif
 #endif
     dataset.def("bse_kernels", [](std::shared_ptr<Input> in, const py::dict& vs,
                                   const py::dict& ws, const std::string& log, Momentum q,

@@ -247,8 +247,20 @@ class GWScreening:
         return _hermitian(np.linalg.solve(dielectric, self.vq), "W(q)")
 
     @cached_property
+    def _screening(self):
+        """Static W(q,0) partitioned over contiguous auxiliary rows."""
+        return self.dataset.static_screening(self.nfreq, self.minimax_emax)
+
+    @cached_property
     def wq(self):
         """Full W(q,0) in Ha. Use the dense reference with older or absent bindings."""
+        if "_screening" in vars(self):
+            # Diagnostics must not trigger another response calculation.
+            w = self._screening.dense()
+            if self._bse is not None and self._bse.source is self._screening:
+                self._bse.source = w
+            del self._screening
+            return w
         mbpt = _optional_mbpt()
         if not hasattr(mbpt, "static_wq") or (self.spinor and not getattr(mbpt, "spinor_gw", False)):
             return self.dense_wq
@@ -302,7 +314,14 @@ class GWScreening:
         if self.spinor and not getattr(mbpt, "spinor_bse", False):
             raise RuntimeError("Rebuild pylri with a LibBSE checkout supporting spinor kernels")
         if hasattr(self.dataset, "prepare_bse"):
-            mesh, source = (None, self.wq) if screened is None else (tuple(screened[0]), screened[1])
+            shared_input = getattr(mbpt, "shared_bse_input", False)
+            # Respect a previously materialized (possibly edited) W(q) and
+            # explicit coarse-grid blocks. The default needs neither.
+            distributed_w = screened is None and shared_input and "wq" not in vars(self)
+            if screened is None:
+                mesh, source = None, self._screening if distributed_w else self.wq
+            else:
+                mesh, source = tuple(screened[0]), screened[1]
             cache = self._bse
             rebuild = cache is None or cache.mesh != mesh or cache.source is not source
             # Object identity is rank-local. All ranks must make the same
@@ -310,9 +329,12 @@ class GWScreening:
             if self.comm.size > 1:
                 rebuild = self.comm.allreduce(int(rebuild))
             if rebuild:
-                partitioned = screened is None and self.comm.size > 1
-                blocks = self.real_space(source, local=partitioned) if screened is None else source
-                kwargs = {"partitioned_w": True} if partitioned else {}
+                kwargs = {"vq": self.vq} if shared_input else {}
+                blocks = source
+                if screened is None and not distributed_w:
+                    blocks = self.real_space(source, local=self.comm.size > 1)
+                    if self.comm.size > 1:
+                        kwargs["partitioned_w"] = True
                 native = self.dataset.prepare_bse(self.vs, blocks, w_mesh=mesh, **kwargs)
                 self.clear_bse_cache()
                 self._bse = cache = _BSECache(mesh, source, native,

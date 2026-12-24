@@ -164,6 +164,46 @@ class TestGW(unittest.TestCase):
         actual = mbpt.static_wq(data, m.cs, m.vq[order], nfreq=20)
         np.testing.assert_allclose(actual, m.dense_wq[order], atol=1e-10, rtol=0.)
 
+    @unittest.skipUnless(getattr(mbpt, "shared_bse_input", False), "needs shared LibBSE input")
+    def test_distributed_screening(self):
+        from lr.bse import GWScreening
+
+        m = GWScreening(self.state, integrals=(self.model.cs, self.model.vs))
+        self.addCleanup(m.clear_bse_cache)
+        sectors = m.g.k[[1, 2, 0]]
+        kernels = [m.libbse_kernels(q) for q in sectors]
+        self.assertNotIn("wq", vars(m))
+        w = m._screening
+        intervals = m.comm.allgather((w.first_row, w.local_rows))
+        start = 0
+        for i, (first, rows) in enumerate(intervals):
+            self.assertEqual(first, start)
+            self.assertEqual(rows, m.naux // m.comm.size + (i < m.naux % m.comm.size))
+            start += rows
+        self.assertEqual(start, m.naux)
+
+        direct = m._bse.native
+        self.assertEqual(direct.direct_v, direct.shared_w)
+        self.assertFalse(direct.shared_v)
+        if m.comm.size <= 4:
+            self.assertTrue(direct.shared_w)
+        # Omit the reciprocal-space lookup to exercise V(R) on the same mesh.
+        cells = m.dataset.prepare_bse(m.vs, w)
+        self.addCleanup(cells.close)
+        self.assertEqual(cells.shared_v, direct.shared_w)
+        self.assertFalse(cells.direct_v)
+        for q, expected in zip(sectors, kernels):
+            np.testing.assert_allclose(cells.kernels(q), expected, atol=1e-11, rtol=0.)
+        with self.assertRaisesRegex(ValueError, "original Dataset"):
+            self.model.dataset.prepare_bse(m.vs, w)
+        # Explicit diagnostics reuse the response and keep the prepared plan.
+        np.testing.assert_allclose(m.wq, m.dense_wq, atol=1e-10, rtol=0.)
+        self.assertNotIn("_screening", vars(m))
+        for q, expected in zip(sectors, kernels):
+            np.testing.assert_allclose(expected, m.dense_kernels(q), atol=1e-11, rtol=0.)
+            m.libbse_kernels(q)
+            self.assertIs(m._bse.native, direct)
+
     def test_shared_dataset(self):
         m = self.model
         v = m.vq.copy()
@@ -431,7 +471,12 @@ class TestGW(unittest.TestCase):
             np.testing.assert_allclose(state.energies, ref.energies, atol=1e-11, rtol=0.)
             overlap = ref.x.conj().T @ state.x - ref.y.conj().T @ state.y
             np.testing.assert_allclose(abs(overlap), np.eye(len(state.x)), atol=1e-10, rtol=0.)
-        self.assertEqual(m.real_space.call_count, 1)
+        if getattr(mbpt, "shared_bse_input", False):
+            self.assertEqual(m.real_space.call_count, 0)
+            self.assertEqual(m.dataset.static_screening.call_count, 1)
+            self.assertNotIn("wq", vars(m))
+        else:
+            self.assertEqual(m.real_space.call_count, 1)
         self.assertEqual(m.dataset.prepare_bse.call_count, 1)
         self.assertLessEqual(len(m._bse.sectors), 2)
         self.assertFalse(m.libbse_kernels(plus)[0].flags.writeable)
@@ -514,6 +559,9 @@ class TestGW(unittest.TestCase):
             q = m.g.k[1]
             np.testing.assert_allclose(m.libbse_kernels(q), m.dense_kernels(q),
                                        atol=1e-11, rtol=0.)
+            if getattr(mbpt, "shared_bse_input", False) and m.comm.size == 4:
+                self.assertEqual(m._bse.native.shared_w, mesh == 3)
+                self.assertEqual(m._bse.native.direct_v, mesh == 3)
             for tda in (False, True):
                 ref = m.solve(qp, q, solver="numpy", tda=tda, nstates=2)
                 got = m.solve(qp, q, solver="elpa", tda=tda, nstates=2)
@@ -532,6 +580,9 @@ class TestGW(unittest.TestCase):
         screened = ((2, 1, 1), blocks)
         q = [.25, 0, 0]
         actual = model.libbse_kernels(q, screened=screened)
+        if getattr(mbpt, "shared_bse_input", False) and model.comm.size <= 4:
+            self.assertTrue(model._bse.native.shared_w)
+            self.assertTrue(model._bse.native.direct_v)
         result = model.solve(model.e, q, screened=screened, tda=True)
         model.wq = a + np.cos(2*np.pi*model.g.k[:, 0, None, None])*b
         expected = model.dense_kernels(q)

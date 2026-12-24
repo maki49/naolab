@@ -51,10 +51,10 @@ from lr.bse import GWScreening
 state = run_scf("lr/examples/bse_h2", project_vxc=True)
 model = GWScreening(state, lcao_ecut=60., nfreq=16)
 gw = model.g0w0()
-wq = model.wq  # 完整的 W(q,0)，首次使用时计算并缓存
 momenta = [[0, 0, 0], [1/3, 0, 0], [-1/3, 0, 0]]
 for states in model.solve_many(gw["qp"], momenta, tda=False):
     print(states.q, states.backend, states.solver, states.energies, states.residuals)
+model.clear_bse_cache()
 ```
 
 `project_vxc=True` 用最后一轮 SCF 的 XC 势求出含空带的 `vxc_Ry`。工作流将其和 KS 能量由 Ry 转为 Ha。`gw` 的 `exx`、`sigc_re`、`sigc_im`、`qp` 均按 `(k, band)` 排列。`states.x` 和 `states.y` 的每一列对应一个激发态，行按 `(k, v, c)` 依次展开，$c$ 变化最快。完整 BSE 中 $X$ 对应 $Q$，$Y$ 对应 $-Q$，归一化为 $X^\dagger X-Y^\dagger Y=I$。
@@ -91,12 +91,19 @@ mpiexec -n 4 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_b
 | 阶段 | 分工与结果 |
 |---|---|
 | SCF 和 RI | SCF 沿用实空间网格并行，各进程得到完整 KS 态。进程 $r$ 只为 $i \bmod P=r$ 的原子计算 RI 行，$P$ 为进程数。允许进程没有本地行。`model.cs`、`model.vs` 保存本地块。 |
-| GW 和屏蔽 | 对局部 $V(R)$ 作傅里叶变换并归约为完整 $V(q)$。绑定调用 LibRPA 的上三角原子对分配，每对保存所有 $q$。LibRI 负责收缩所需的系数通信。解析延拓与准粒子迭代按 $k$ 点分工，聚合后各进程得到完整的带能量。LibRPA 的静态 $W_c$ 以 BLACS 局部块返回，绑定结合本地 $V$ 归约得到完整 $W(q,0)$。 |
-| BSE 核 | 默认按本地原子行逆变换 $W(R)$。初始化时通过 LibRI 把三中心系数发给拥有相应行或列原子的进程，把相互作用发给拥有相应原子对的进程。LibBSE 将收缩结果写入二维块循环分布的矩阵。 |
+| GW | 对局部 $V(R)$ 作傅里叶变换并归约为各进程完整的 `model.vq`。LibRPA 按上三角原子对分配，每对保存所有 $q$。LibRI 负责系数通信。解析延拓与准粒子迭代按 $k$ 点分工，聚合后各进程得到完整的带能量。 |
+| 静态屏蔽 | 绑定将 $W_c$ 的 BLACS 块和 $V$ 的原子对块按行分批归约。每个进程保留所有 $q$ 上一段连续的辅助基行，在本地逆变换出这部分 $W(R)$。 |
+| BSE 核 | 满足节点共享条件时，单节点上各进程直接把自己的行写入共享窗口。跨节点或采用 LibRI 原子分块时，每次汇集一个 $R$，分别写入本节点的窗口或取出本进程所需的原子块。核矩阵按二维块循环分布。 |
 | 分布式 ELPA | 核按 BLACS 局部块缓存。原生绑定逐块组装矩阵，检查两个 $A$ 厄米及 $B_Q=B_{-Q}^T$，再分布式对角化并计算本征残差。只有请求的振幅在返回 Python 时汇总到各进程。 |
 | NumPy | 进程 0 取得完整矩阵并对角化，再广播能量、振幅和残差。可作为小体系的独立对照。 |
 
-从 LibBSE [`17d11be`](https://github.com/maki49/LibBSE/commit/17d11be6409621c9da8bdda6a2304a7c50fcb14b) 起，标量有限 $Q$ 可以按节点共享 AO 到 MO 变换结果。每个进程都能访问全部原子和轨道、且可分配的 $k$ 点对足够时，日志显示 `node-shared AO->MO coefficients`。否则自动按 LibRI 原子和 $k$ 点分块。有限 $Q$ 仍从 $V(R)$ 计算 $V(Q)$，屏蔽收缩按左右两侧的尺寸选择矩阵相乘顺序。
+从 LibBSE [`17d11be`](https://github.com/maki49/LibBSE/commit/17d11be6409621c9da8bdda6a2304a7c50fcb14b) 起，标量有限 $Q$ 可以按节点共享 AO 到 MO 变换结果。每个进程都能访问全部原子和轨道、且可分配的 $k$ 点对足够时，日志显示 `node-shared AO->MO coefficients`。否则自动按 LibRI 原子和 $k$ 点分块。屏蔽收缩按左右两侧的尺寸选择矩阵相乘顺序。
+
+使用 [`ca473c7`](https://github.com/maki49/LibBSE/commit/ca473c7a262f18688d0551d11db75b832fa04d83) 或更新版本重编绑定后，可用 `getattr(mbpt, "shared_bse_input", False)` 检查新接口。零动量和有限 $Q$ 共用相同的存储规则。
+
+- 静态 $W(R)$ 在共享路径上每节点存一份，扫描时按传递动量 $q$ 插值并收缩。工作流直接从 `model.vq` 读取对应的 $V(Q)$。底层接口未传 `vq` 时，每节点保存一份 $V(R)$，切换 $Q$ 后按需变换。可用 `plan.shared_w`、`plan.direct_v`、`plan.shared_v` 核实实际选择。
+- 设辅助基维数为 $M$。默认屏蔽对象的本地数据为 $N_q M m_r$ 个复数，$m_r$ 为进程 $r$ 分到的行数，最多 $\lceil M/P\rceil$。共享的 $W(R)$ 每节点约占 $16 N_R M^2$ 字节。各进程仍持有完整的 `model.vq`，LibRPA 计算响应时另需工作空间。
+- 需要完整数组时，所有进程按相同顺序读取 `model.wq`。若已求解过，工作流会从分布式行收集 $W(q,0)$，复用已有的屏蔽和核。若先读取或替换 `model.wq`，后续求解按本地原子行逆变换这个数组。旧版绑定也走此路径。
 
 令 $N=N_kN_vN_c$。ELPA 路径的 TDA 请求 $n$ 个本征矢，完整 BSE 需先越过负频段，故请求 $N+n$ 个本征矢。对角化依然需要分布式稠密存储。各进程返回的 $X,Y$ 各有 $N\times n$ 个复数，存储量随 `nstates` 线性增加。显式调用 `model.libbse_kernels` 也会把核恢复成各进程上的完整数组，生产计算可直接调用 `solve_many`。
 
@@ -104,7 +111,7 @@ mpiexec -n 4 .venv/bin/python -m unittest discover -s pybind11/test -p test_gw_b
 
 ## 积分与屏蔽
 
-首次调用时，`model.dataset` 建立一个 `pylri.mbpt.Dataset(model.data, model.cs, model.vq)`。同一模型的 `dataset.g0w0(vxc, nfreq)`、`dataset.static_wq(nfreq)` 和 `dataset.bse_kernels(vs, ws, q=Q)` 共用一次 KS、RI 系数和库仑块的装载。输入按构造时的值保存。变更基态、基组或积分时请新建模型。GW 返回数组后释放动态响应和自能，静态计算可复用原子对分配和相同参数的求积网格。下列模块级函数仍可独立调用，每次创建临时 Dataset。
+首次调用时，`model.dataset` 建立一个 `pylri.mbpt.Dataset(model.data, model.cs, model.vq)`。同一模型的 `dataset.g0w0(vxc, nfreq)`、`dataset.static_screening(nfreq)` 和 `dataset.prepare_bse(vs, ws)` 共用一次 KS、RI 系数和库仑块的装载。输入按构造时的值保存。变更基态、基组或积分时请新建模型。GW 返回数组后释放动态响应和自能，静态计算可复用原子对分配和相同参数的求积网格。下列模块级函数仍可独立调用，每次创建临时 Dataset。
 
 1. `GWScreening` 默认调用 `pyabacus.ModuleRI.RIIntegrator`。Spencer 球形截断半径由整个 Born–von Kármán 超胞体积决定。也可用 `integrals=(Cs, Vs)` 传入相同约定的完整原胞块。键为 `(i,j,R)`，两种张量的轴分别为 `(aux_i,ao_i,ao_j)` 和 `(aux_i,aux_j)`。传入多点数据时应保留原子对及其平移标签。
 2. `pylri.mbpt.g0w0(model.data, model.cs, model.vq, model.vxc, nfreq)` 设置 KS 态和 RI 数据，让 LibRPA 在构造动态相关自能时准备交换项，随后求解准粒子方程。标量占据数为 2 或 0，旋量为 1 或 0，LibRPA 内部除以 $N_k$。费米能置于带隙中点。默认 16 个 minimax 节点并用 Padé 解析延拓。两能级单 Γ 点的最小和最大跃迁能重合，因而默认将拟合上限取为能谱跨度和 16 倍带隙中的较大者。用 `--nfreq` 和 `--minimax-emax`（Ha）检查收敛。
@@ -129,7 +136,8 @@ $$
 
 `model.solve_many(qp, momenta, spin=None, tda=False)` 按输入顺序返回结果，等价动量共享同一份结果。完整 BSE 同时请求 $Q$ 和 $-Q$ 时只对角化一次。$Q$ 扇区中能量为 $-\omega$ 的本征矢 $(X,Y)$ 对应于 $-Q$ 扇区中能量为 $\omega$ 的 $(Y^*,X^*)$。此关系只需要 $B_Q=B_{-Q}^T$ 和两个 $A$ 矩阵的厄米性，允许两侧正能谱不同。TDA 逐个求解不同的 $Q$。
 
-- 新版绑定提供 `plan = model.dataset.prepare_bse(model.vs, model.real_space(model.wq))` 和 `plan.kernels(q, components=(True, True, True, True))`。四个开关按 $(X_A,D_A,X_B,D_B)$ 排列，跳过的项返回 `None`。只需一个直接项时可用 `(False, True, False, False)`。
+- 底层分布式接口可先调用 `w = model.dataset.static_screening(model.nfreq, model.minimax_emax)`，再调用 `plan = model.dataset.prepare_bse(model.vs, w, vq=model.vq)`。屏蔽对象限原 Dataset 和原网格使用，`first_row` 和 `local_rows` 给出本地行区间，所有进程一起调用 `w.dense()` 可恢复完整数组。共享路径会借用传入的 $V(q)$，在 `plan.close()` 前应保持其内容不变。
+- 也可传入实空间块 `plan = model.dataset.prepare_bse(model.vs, model.real_space(model.wq))`。两种接口都用 `plan.kernels(q, components=(True, True, True, True))` 计算核。四个开关按 $(X_A,D_A,X_B,D_B)$ 排列，跳过的项返回 `None`。只需一个直接项时可用 `(False, True, False, False)`。
 - `solve` 和 `solve_many` 在首次使用同一份屏蔽时把 $W(q)$ 变换到 $W(R)$，建立原生对象并完成一次 AO 到 MO 变换。扫描只缓存最近一对 $\pm Q$ 的只读核，按需补算缺少的项。TDA 跳过 $B$，三重态跳过交换项。传入新的准粒子能量只改变对角项。返回的多组激发态仍需各自的存储空间。
 - 换用另一份 `model.wq` 或另一个粗网格块字典会重建原生对象。原地修改屏蔽数据后需调用 `model.clear_bse_cache()`。若使用了节点共享的 AO 到 MO 系数，释放 MPI 共享窗口是集合操作。有循环引用或长期保留模型时，所有进程应按相同顺序调用 `model.clear_bse_cache()`，直接使用底层接口时调用 `plan.close()`。旧版 LibBSE 缺少 `prepare_bse` 时仍走单次核接口。
 
@@ -158,9 +166,9 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 
 [测试](../pybind11/test/test_gw_bse.py)用独立的 Adler–Wiser 求和、显式实频 RPA 极点和留数核对 $W(q,0)$ 和相关自能。16 个 minimax 节点时，三点 H₂ 的静态屏蔽与直接求和的最大元素差约 $1.8\times10^{-12}$ Ha。三点 H₂ 的相关自能实部最大差约 $2\times10^{-6}$ Ha。再把三份原胞折叠成 Γ 点超胞，调用 LibBSE 构造所有跃迁，按总动量提取四个核。有限 $Q$ 与原胞直接收缩的最大差小于 $5\times10^{-16}$ Ha。测试还比较超胞直接对角化与三个动量扇区合并后的谱。插值测试从四点网格取两个静态屏蔽样本，与独立余弦插值在 $Q=(1/4,0,0)$ 的四个核及 TDA 能量比较，容差 $10^{-11}$ Ha。
 
-多进程回归比较完整与分布式 RI 输入，覆盖空原子行、局部错误传播、跨进程缓存更新和振幅归约。单 Γ 点的 H₂ 只有一个跃迁，用于检查空 BLACS 块。H₄ 在原晶胞的 $y=2,6$ Bohr 处放置两个 H₂ 分子，三点网格上有 12 个跃迁，用于检查多带索引。
+多进程回归比较完整与分布式 RI 输入，覆盖空原子行、局部错误传播、跨进程缓存更新和振幅归约。三点 H₂ 比较直接读取 $V(Q)$、从共享 $V(R)$ 变换和稠密参考得到的四个核，容差为 $10^{-11}$ Ha。单 Γ 点的 H₂ 只有一个跃迁，用于检查空 BLACS 块。H₄ 在原晶胞的 $y=2,6$ Bohr 处放置两个 H₂ 分子，三点网格上有 12 个跃迁，用于检查多带索引。
 
-固定同一次 H₂ 计算的准粒子能量和屏蔽，在 1、2、4 个进程各 2 个 OpenMP 线程下对照 ELPA 和 NumPy。比较 $Q=0,\pm1/3$ 的前两个单重态、三重态，覆盖完整 BSE 和 TDA，最大激发能差为 $1.78\times10^{-15}$ Ha。若独立运行两次命令行，差异还包含 SCF 和 GW 的数值波动。
+固定同一次 H₂ 计算的准粒子能量和屏蔽，在 1、2、4 个进程各 2 个 OpenMP 线程下对照 ELPA 和 NumPy。比较 $Q=0,\pm1/3$ 的前两个单重态、三重态，覆盖完整 BSE 和 TDA，最大激发能差为 $2.22\times10^{-15}$ Ha。若独立运行两次命令行，差异还包含 SCF 和 GW 的数值波动。
 
 一次固定 KS 输入的本机对照中，每个进程使用两个 OpenMP 线程。H₂ 和 H₄ 均计算 $Q=0,\pm1/3$，取 2、4 进程分别相对单进程的最大绝对差。
 
@@ -173,4 +181,4 @@ states = fine.solve(qp_fine, [1/4, 0, 0], screened=screened)
 
 旋量回归对 H₂ 的每个 $(k,n)$ 双重态独立作复酉旋转。使用同一套准粒子能量时，三个动量的 TDA 和完整 BSE 都恢复了一套单重态和三套三重态。全相对论 Si 的 Γ 点测试独立检查交换自能、相关自能、静态屏蔽和四个核，并把 TDA 振幅传给 [STE 载流子密度](../ste/README.md)。另在 $2\times2\times2$ Si 网格上以四进程求解 $Q=0$ 和 $(1/2,1/2,0)$ 的完整 BSE，最大本征残差小于 $8\times10^{-15}$ Ha。
 
-**这些数值用于接口回归。** 对 16 带 Si 使用 $3\times1\times1$ 粗网格时，静态屏蔽与稠密参考一致，但 16 节点 Padé 延拓在部分能带的实频相关自能与显式极点求和相差约 $0.15$ Ha，最低 TDA 激发能为负。应独立检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正或金属部分占据。破坏时间反演的磁性体系尚未验证。返回的静态屏蔽和 BSE 矩阵采用稠密存储，分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。
+**这些数值用于接口回归。** 对 16 带 Si 使用 $3\times1\times1$ 粗网格时，静态屏蔽与稠密参考一致，但 16 节点 Padé 延拓在部分能带的实频相关自能与显式极点求和相差约 $0.15$ Ha，最低 TDA 激发能为负。应独立检查基组、空带数、频率网格、解析延拓、库仑截断和 $k$ 采样的收敛。这里未引入长波极限的介电矩阵头翼修正或金属部分占据。破坏时间反演的磁性体系尚未验证。显式收集的完整静态屏蔽和 BSE 矩阵分别按 $N_q N_\mathrm{aux}^2$ 和 $(N_k N_v N_c)^2$ 增长。Python 参考路径还需要存储 $N_k^2 N_b^2 N_\mathrm{aux}$ 个轨道乘积系数。
