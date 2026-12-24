@@ -1,91 +1,20 @@
 """In-memory unitary little group of a scalar, finite-Q transition window."""
-from dataclasses import dataclass
-from functools import cached_property
-
 import numpy as np
 
-from symbasis.group import little_group, orbital_map, scalar_operations, stars
+from symbasis.group import little_group, scalar_operations
+from symbasis.sewing import PairSymmetry, band_sewing
 
 
-@dataclass(frozen=True)
-class KStar:
-    representative: int
-    members: np.ndarray
-    moves: np.ndarray           # one operation from the representative to each member
-    stabilizer: np.ndarray
-    multiplicities: np.ndarray  # independent local intertwiners per small irrep
-
-
-class TransitionSymmetry:
-    """Keep U_g as two small sewing matrices and a permutation of hole k."""
-
+class TransitionSymmetry(PairSymmetry):
+    """Transition window with optional exchange reduction for general probes."""
     def __init__(self, sector, *, atol=2e-6):
-        from stateid.symmetry import project_sewing_matrix
-
         g = sector.g
         if g.nspin != 1:
             raise ValueError("Finite-Q symmetry requires a scalar closed shell")
-        self.reference, self.operations = little_group(scalar_operations(g), sector.q)
-        self.irreps = self.reference.matrices
-        self.q = sector.q
-        self.shape = sector.gaps.shape
-        self.holes, self.electrons = [], []
-        for op in self.operations:
-            dst = op.targets
-            if not np.array_equal(dst[sector.partner], sector.partner[dst]):
-                raise ValueError("Symmetry breaks the k to k+Q pairing")
-            ao = orbital_map(op, g.k)
-
-            def sew(bands):
-                blocks = []
-                for k, target in enumerate(dst):
-                    result = project_sewing_matrix(
-                        g.c[k, :, bands], g.c[target, :, bands], ao[k], g.s[k], g.s[target],
-                        orthonormalize_basis=False, atol=atol)
-                    b = result.matrix
-                    delta = g.e[target, bands, None] - g.e[k, None, bands]
-                    if (max(result.closure_error, result.ao_metric_error) > atol
-                            or not np.allclose(b.conj().T @ b, np.eye(len(b)), atol=atol, rtol=0.)
-                            or np.max(abs(b * delta)) > atol):
-                        raise ValueError("KS band window is not closed under the little group; "
-                                         "include complete multiplets or disable symmetry")
-                    blocks.append(b)
-                return np.array(blocks)
-
-            self.holes.append(sew(sector.occ).conj())
-            self.electrons.append(sew(sector.virt)[sector.partner])
-        self.holes = np.asarray(self.holes)
-        self.electrons = np.asarray(self.electrons)
-
-    @cached_property
-    def stars(self):
-        """Count local intertwiners by characters before building any basis."""
-        characters = np.array([np.trace(d, axis1=1, axis2=2) for d in self.irreps])
-        result = []
-        for r, members, moves, h in stars(self.operations):
-            trace = (np.trace(self.holes[h, r], axis1=1, axis2=2)
-                     * np.trace(self.electrons[h, r], axis1=1, axis2=2))
-            counts = characters[:, h].conj() @ trace / len(h)
-            m = np.rint(counts.real).astype(int)
-            if np.any(m < 0) or not np.allclose(m, counts, atol=1e-5, rtol=0.):
-                raise ValueError("Nonintegral multiplicity on the k stabilizer")
-            result.append(KStar(r, members, moves, h, m))
-        return tuple(result)
-
-    @cached_property
-    def multiplicities(self):
-        m = np.sum([star.multiplicities for star in self.stars], axis=0)
-        if m @ [d.shape[-1] for d in self.irreps] != np.prod(self.shape):
-            raise ValueError("Incomplete little-group decomposition of the transition space")
-        return m
-
-    def transform(self, index, vectors):
-        """U_g X in the original KS gauge. Columns are independent probes."""
-        x = vectors.T.reshape(-1, *self.shape)
-        out = np.empty(x.shape, complex)
-        out[:, self.operations[index].targets] = (
-            self.holes[index] @ x @ self.electrons[index].swapaxes(-1, -2))
-        return out.reshape(len(x), -1).T
+        ref, ops = little_group(scalar_operations(g), sector.q)
+        occ, virt = band_sewing(ops, sector.partner, g.k, g.c, g.s, g.e,
+                                sector.occ, sector.virt, atol=atol)
+        super().__init__(ref, ops, sector.q, sector.partner, occ, virt)
 
     def exchange_actions(self, vectors):
         """Find all g for which (U_g X) B_g = X, without assigning irreps.

@@ -33,6 +33,14 @@ for d in calculate_many(ground, points, symmetry=True):
 - [力常数](src/phonons.py)在存在相位为 $-1$ 的原胞平移，或有操作同时反转位移和响应矩阵时，从正向力恢复负向力。其余方向显式求两次力。`max_cells` 限制直接求力时构造的超胞体积。
 - `representative_q`、`representative_directions` 和 `force_supercell` 记录实际求解的波矢、从零编号的 $3\kappa+\alpha$ 和求力周期。`iterations` 对未直接求解的方向填零。重建方向的三组残差记录参与重建的代表响应中各项的最大值。每个点重新检查力常数厄米性，在 $\Gamma$ 施加所选的声学求和规则，然后进行声子对角化及按模投影。
 
+### 在位移小表示内求解屏蔽
+
+`calculate(ground, q, symmetry_basis=True)` 或 `--symmetry-basis` 同时启用上述波矢、方向约化，需要标量闭壳层、spglib 和带小表示支持的 stateid。默认仍用原 AO 方程。单独指定 `--symmetry` 仍使用原实空间交换块约化。
+
+[屏蔽求解](src/adapted.py)保留完整的已知响应，在占据到空带、空带到占据两个方向组成的电子空间内求修正。对每个小表示先找出请求的位移在伙伴空间内的独立组合，多个源共用同一个复数 GMRES 算符。即使 $2q$ 是倒格矢，单个小表示也可能采用复规范。最后逐方向验证完整 AO 方程，必要时从当前解继续全空间复数 GMRES。力常数和顶角仍由原有流程生成。
+
+`WaveVector(ground, q, symmetry_basis=True).solve_many([(0, 0), (1, 2)])` 可以共享同一批源项。输出中的 `response_irreps`、`response_block_sizes`、`response_block_rhs` 和 `response_block_iterations` 按代表 $q$ 的小表示记录编号、约化维数、独立右端数和实际 GMRES 步数。`response_refinements` 按代表方向记录全空间续解步数。每个方向的 `iterations` 包含其参与块的共享步数，统计总工作量时只对各块和续解步数分别求和，并且每个 $q$ 星只计一次。
+
 ## 闭壳层 PBE0 和固定比例 DDH
 
 全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
