@@ -138,7 +138,7 @@ class FiniteQTDA:
                     core = CoreCharge(gamma, abs(np.linalg.det(g.lattice)), g.upf, g.input["pseudo_rcut"])
                     rho = rho + core.density(g.sites, g.species)
                 self.grad0 = gamma.field((1j*gamma.g*gamma.keep[..., None])*gamma.spectrum(rho)[..., None]).real
-                sigma = np.sum(self.grad0**2, axis=-1)
+                sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
                 if self.kernel == "hse":
                     self.gga = hse_derivatives(rho, sigma, float(inp["exx_erfc_alpha"]), float(inp["exx_erfc_omega"]), libxc)
                 else:
@@ -163,7 +163,7 @@ class FiniteQTDA:
         if self.gga is not None:
             grad = fft.field(self.ig*spectrum[..., None])
             def divergence(flux):
-                return fft.field(np.sum(self.ig*fft.spectrum(flux), axis=-1))
+                return fft.field(np.einsum("...i,...i->...", self.ig, fft.spectrum(flux)))
             v += 4*gga_response(density, grad, self.grad0, self.gga, divergence)
         return v
 

@@ -30,7 +30,7 @@ out_mat_dh_vl   0
 | $\partial V_\mathrm{NL}$ | `build_projectors` 和 `TwoCenterIntegrator.snap(..., True)` 给出 $B_{\mu m}=\langle\mu\vert\beta_m\rangle$、$\partial B$ 和 UPF 的通道耦合 $D$，按投影子中心累加 $(\partial B)DB^T+BD(\partial B)^T$ |
 | $\partial V_\mathrm{ion,loc}$ | AO 运动由 `cal_gint_fvl` 收缩。赝势中心运动由 `LocalIonicPotential.force` 在倒空间与密度收缩 |
 | $\rho_P$、局域势投影及 AO 的力 | `GridIntegrator.density`、`local_matrix` 和 `cal_gint_fvl` 负责原生格点积分及收缩。Python 按 `block_layout` 打包每个 $\Gamma$ 密度矩阵 |
-| Hartree、LDA 和离子贡献 | NumPy FFT 按 `ecutrho` 截断，Libxc C ABI 返回 $v_\mathrm{xc},f_\mathrm{xc},g_\mathrm{xc}$，离子 Ewald 力由晶格、坐标和 UPF 价电荷算出 |
+| Hartree、LDA 和离子贡献 | SciPy FFT 按 `ecutrho` 截断，Libxc C ABI 返回 $v_\mathrm{xc},f_\mathrm{xc},g_\mathrm{xc}$，离子 Ewald 力由晶格、坐标和 UPF 价电荷算出 |
 
 在 naolab 根目录调用模块，入口返回能量单位 Ry、力单位 eV/Å。Libxc 必须启用三阶导数 KXC。示例使用 Libxc 5.2.3 和 ABACUS `v3.11.0-beta14`，替换验收命令中的可执行文件和动态库路径即可复跑。[原生可选的 AO 导数输出](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_io/module_dhs/write_dh_terms.cpp#L260)
 

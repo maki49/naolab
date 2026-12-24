@@ -1,9 +1,13 @@
 """Scalar and collinear derivatives of the XC energy density in Hartree atomic units."""
 import ctypes as ct
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from ctypes.util import find_library
 from functools import lru_cache
 
 import numpy as np
+
+from linalg.threads import cpu_workers
 
 
 HSE_SIGMA_FLOOR = 1e-6
@@ -13,8 +17,49 @@ _ptr = ct.c_void_p
 
 @lru_cache(maxsize=None)
 def _library(path):
-    # Resolve the shared object once per process. Each evaluation owns its functional.
-    return ct.CDLL(str(path or find_library("xc") or "libxc.so"))
+    # Configure the shared ctypes prototypes before starting any workers.
+    lib = ct.CDLL(str(path or find_library("xc") or "libxc.so"))
+    lib.xc_func_alloc.restype = _ptr
+    lib.xc_func_init.argtypes = (_ptr, ct.c_int, ct.c_int)
+    lib.xc_func_end.argtypes = lib.xc_func_free.argtypes = (_ptr,)
+    lib.xc_func_end.restype = lib.xc_func_free.restype = None
+    lib.xc_func_get_info.argtypes = (_ptr,)
+    lib.xc_func_get_info.restype = _ptr
+    lib.xc_func_info_get_flags.argtypes = (_ptr,)
+    lib.xc_func_info_get_n_ext_params.argtypes = (_ptr,)
+    lib.xc_func_set_ext_params.argtypes = (_ptr, _array)
+    lib.xc_func_set_ext_params.restype = None
+    lib.xc_func_set_dens_threshold.argtypes = (_ptr, ct.c_double)
+    lib.xc_func_set_dens_threshold.restype = None
+    return lib
+
+
+@contextmanager
+def _functional(lib, functional, polarized, order, parameters, threshold):
+    """Each block owns its Libxc state, including hybrid parameters and cutoffs."""
+    func = lib.xc_func_alloc()
+    if not func:
+        raise MemoryError("Libxc functional allocation failed")
+    try:
+        if lib.xc_func_init(func, functional, 2 if polarized else 1):
+            raise ValueError(f"Libxc failed to initialize functional {functional}")
+        try:
+            info = lib.xc_func_get_info(func)
+            if order == 3:
+                # Calling KXC on a functional without this flag terminates the process.
+                if not lib.xc_func_info_get_flags(info) & (1 << 3):
+                    raise ValueError(f"Libxc functional {functional} needs a build with KXC enabled")
+            if parameters is not None:
+                if lib.xc_func_info_get_n_ext_params(info) != len(parameters):
+                    raise ValueError("Unexpected Libxc external parameter count")
+                lib.xc_func_set_ext_params(func, np.asarray(parameters, dtype=np.float64))
+            if threshold is not None:
+                lib.xc_func_set_dens_threshold(func, threshold)
+            yield func
+        finally:
+            lib.xc_func_end(func)
+    finally:
+        lib.xc_func_free(func)
 
 
 def _coefficients(rho, sigma, functional, library, order, threshold, parameters=None, *, energy=False, polarized=False):
@@ -35,52 +80,42 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
         family = "gga"
 
     lib = _library(library)
-    lib.xc_func_alloc.restype = _ptr
-    lib.xc_func_init.argtypes = (_ptr, ct.c_int, ct.c_int)
-    lib.xc_func_end.argtypes = lib.xc_func_free.argtypes = (_ptr,)
-    lib.xc_func_get_info.argtypes = (_ptr,)
-    lib.xc_func_get_info.restype = _ptr
-    func = lib.xc_func_alloc()
-    if not func:
-        raise MemoryError("Libxc functional allocation failed")
-    try:
-        if lib.xc_func_init(func, functional, 2 if polarized else 1):
-            raise ValueError(f"Libxc failed to initialize functional {functional}")
-        try:
-            info = lib.xc_func_get_info(func)
-            if order == 3:
-                # Calling KXC on a functional without this flag terminates the process.
-                lib.xc_func_info_get_flags.argtypes = (_ptr,)
-                if not lib.xc_func_info_get_flags(info) & (1 << 3):
-                    raise ValueError(f"Libxc functional {functional} needs a build with KXC enabled")
-            if parameters is not None:
-                lib.xc_func_info_get_n_ext_params.argtypes = (_ptr,)
-                if lib.xc_func_info_get_n_ext_params(info) != len(parameters):
-                    raise ValueError("Unexpected Libxc external parameter count")
-                lib.xc_func_set_ext_params.argtypes = (_ptr, _array)
-                lib.xc_func_set_ext_params(func, np.asarray(parameters, dtype=np.float64))
-            if threshold is not None:
-                lib.xc_func_set_dens_threshold.argtypes = (_ptr, ct.c_double)
-                lib.xc_func_set_dens_threshold(func, threshold)
-            result = []
-            for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
-                count = degree + 1 if sigma is not None else 1
-                # Polarized Libxc packs rr=(uu,ud,dd), rs=(2 x 3) and ss=(upper triangle).
-                widths = ([2, 3] if degree == 1 else [3, 6, 6])[:count] if polarized else [1]*count
-                if energy and degree == 1:
-                    name = "exc_vxc"
-                    widths.insert(0, 1)
-                fields = [np.empty(shape if n == 1 else shape+(n,)) for n in widths]
-                call = getattr(lib, f"xc_{family}_{name}")
-                call.argtypes = [_ptr, ct.c_size_t] + [_array] * (len(inputs) + len(fields))
-                call.restype = None
-                call(func, rho.size//(2 if polarized else 1), *inputs, *fields)
-                result.extend(fields)
-            return result
-        finally:
-            lib.xc_func_end(func)
-    finally:
-        lib.xc_func_free(func)
+    points = rho.size//(2 if polarized else 1)
+    # Split by grid point, keeping all spin components and packed derivatives
+    # together. Write into final storage, including for a non-contiguous input.
+    inputs = [a.reshape(-1, width) for a, width in zip(inputs, (2, 3) if polarized else (1, 1))]
+    result, calls = [], []
+    for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
+        count = degree + 1 if sigma is not None else 1
+        # Polarized Libxc packs rr=(uu,ud,dd), rs=(2 x 3) and ss=(upper triangle).
+        widths = ([2, 3] if degree == 1 else [3, 6, 6])[:count] if polarized else [1]*count
+        if energy and degree == 1:
+            name = "exc_vxc"
+            widths.insert(0, 1)
+        fields = [np.empty(shape if n == 1 else shape+(n,)) for n in widths]
+        call = getattr(lib, f"xc_{family}_{name}")
+        call.argtypes = [_ptr, ct.c_size_t] + [_array] * (len(inputs) + len(fields))
+        call.restype = None
+        calls.append((call, inputs + [a.reshape(-1, w) for a, w in zip(fields, widths)]))
+        result.extend(fields)
+
+    def evaluate(i):
+        start, stop = points*i//blocks, points*(i+1)//blocks
+        with _functional(lib, functional, polarized, order, parameters, threshold) as func:
+            for call, arrays in calls:
+                call(func, stop-start, *(a[start:stop] for a in arrays))
+
+    # Vacuum is much cheaper than dense regions. Schedule several blocks per
+    # worker, with enough grid points to amortize functional setup and dispatch.
+    workers = min(cpu_workers(), points//8192)
+    if workers <= 1:
+        blocks = 1
+        evaluate(0)
+    else:
+        blocks = min(8*workers, points//8192)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(evaluate, range(blocks)))
+    return result
 
 
 def collinear_xc(rho, sigma, functional, library=None, *, order=1, alpha=0., omega=.11):

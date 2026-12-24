@@ -37,7 +37,7 @@ LR-TDDFT 目前求解 Casida 方程的共振 TDA 块。默认按需作用算子�
 
 水分子和 Si 入口中的 `repo` 是包含 [tests/](../tests/README.md) 的数据根目录，在 naolab 中传 `.` 即可。读取已有基态时，保留 `INPUT.info` 中指定的轨道和赝势路径。生成新的原生参考需要支持相应功能的 ABACUS 可执行文件。Si 的插桩对照还需要原生 Ninja 构建目录，详见 [Si 多 $k$ 点对照](SI_MULTIK_TDA.md#复现)。
 
-[实 Γ 点的 Hartree 与 LDA 对照](test/lr_tda_hartree.py)读取 H₂O 的基态，用 pyabacus、NumPy FFT、SciPy 和可选的 Libxc 复算 RPA/LDA 单重态 TDA 激发能。对已有的 `ks-lr` 输出执行 `.venv/bin/python -m lr.test.lr_tda_hartree . /path/to/water`。
+[实 Γ 点的 Hartree 与 LDA 对照](test/lr_tda_hartree.py)读取 H₂O 的基态，用 pyabacus、SciPy 和可选的 Libxc 复算 RPA/LDA 单重态 TDA 激发能。对已有的 `ks-lr` 输出执行 `.venv/bin/python -m lr.test.lr_tda_hartree . /path/to/water`。
 
 ## 单元测试
 
@@ -86,7 +86,7 @@ export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mpiexec -n 2 .venv/bin/python -m lr.hse_force . "$ks" --nvirt 2 --nroots 2 --libxc "$xc"
 ```
 
-默认模式的外层 MPI 按列分配 LOBPCG 试探向量，按激发态分配 Z-vector 与力。选择显式矩阵时还会分配矩阵列。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何和 AO 网格，Hartree 卷积仍使用本地 NumPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pybind11/README.md)
+默认模式的外层 MPI 按列分配 LOBPCG 试探向量，按激发态分配 Z-vector 与力。选择显式矩阵时还会分配矩阵列。rank 0 生成一次几何 RI 张量并广播，在每个 rank 中 Gint 和 LibRI 使用原生线程并行。上述 BLAS 线程设置用于把 OpenMP 内核与 BLAS 各自的线程数区分开。所有 rank 均得到完整的根和力。每个 rank 保存一份 RI 几何和 AO 网格，Hartree 卷积使用本地 SciPy FFT。单次交换收缩需要跨 rank 分布时，pylri 另外接受显式的 MPI 通信器。[任务分配](src/parallel.py) · [LibRI 通信器接口](../pybind11/README.md)
 
 在装有 CUDA 版 pyabacus 和 pylri 的节点上，给 HSE 命令加 `--device cuda`。Fisherd 作业 2418 使用两个 rank 共用一张 RTX 3090，每个 rank 均运行了 Gint 与 DDLA 的 CUDA kernel。使用多张卡时，可以由启动器对每个进程设置单卡可见。当多卡同时可见时，Gint 与 LibDDLA 0.0.7 使用相同的节点内进程序号选卡。真实设备验收覆盖同节点单卡。[GPU 验收](HSE_FORCE.md)
 
@@ -101,6 +101,18 @@ mpiexec -n 2 .venv/bin/python -m lr.test.verify_mpi hse-force . "$ks" \
 ```
 
 `verify_mpi` 也支持 HF/HSE 的 `tda` 和按原生输入选取跃迁窗口与根数的 `lda-force`。需要核对物理参考时，使用带原生分项和 18 个位移的验证程序。[HF/HSE TDA](HYBRID_TDA.md) · [LDA 解析力](LDA_FORCE.md) · [HSE 解析力](HSE_FORCE.md)
+
+### CPU 格点并行
+
+[GridDomain](src/domain.py) 把每个 MPI 进程的线程预算传给 `scipy.fft` 的 `workers`，大网格的 [Libxc 调用](../xc/README.md#libxc-接口)按格点分块。两者使用各自的工作线程，Gint 和 LibRI 使用 OpenMP。每进程的非 OpenMP 工作线程数取 `OMP_NUM_THREADS` 的第一项，并受 `OMP_THREAD_LIMIT` 和进程可用 CPU 亲和集限制。未设置时取 1。运行多进程任务时给每个 rank 绑定足够的核，建议保持 BLAS 单线程。
+
+实 $\Gamma$ 的 LDA 解析力和 HF/HSE 响应使用 `rfftn`、`irfftn`，沿 $z$ 存储 $\lfloor N_z/2\rfloor+1$ 个频率。分布式模式先压缩再转置。对实输入 $f$，原有算法取 $\operatorname{Re}\mathcal F^{-1}[M(G)\mathcal Ff]$。为使半谱结果相同，Hartree 和梯度的乘子改用
+
+$$
+M_{\rm real}(G)=\frac{M(G)+M(-G)^*}{2}.
+$$
+
+这里的 $-G$ 按 FFT 网格取余，偶数轴的 Nyquist 坐标映回自身。斜晶胞中同一对网格指标的截断掩码也可能不同。复跃迁密度的 `FiniteQTDA` 始终使用完整复谱，包括 $Q=0$。[串行和 MPI 检查](test/test_parallel.py)覆盖奇偶网格、非正交晶胞和向量场。
 
 ### 分布式网格、RI 和 AO 矩阵
 

@@ -22,10 +22,10 @@ class SemilocalForce:
     def __init__(self, system, rho, libxc):
         self.system = system
         self.domain = system.domain
-        sigma = np.sum(system.grad0**2, axis=-1)
+        sigma = np.einsum("...i,...i->...", system.grad0, system.grad0)
         args = system.alpha, system.omega, libxc
         coefficients = hse_coefficients(rho, sigma, *args, 1, 1e-10)
-        hartree = self.domain.ifftn(.5*system.coulomb*self.domain.fftn(rho)).real
+        hartree = self.domain.irfftn(.5*system.coulomb*self.domain.rfftn(rho))
         self.gs_potential = hartree + 2*gga_potential(rho, system.grad0, sigma, coefficients, system.divergence)
         raw = hse_coefficients(rho, sigma, *args, 2, 1e-14)[1:]
         # KernelXC::Purpose::GroundStateResponse retries using the LR floor only on nonfinite raw coefficients.
@@ -37,13 +37,13 @@ class SemilocalForce:
         self.jacobian = sigma > HSE_SIGMA_FLOOR
 
     def gs_response(self, rho):
-        spectrum = self.domain.fftn(rho)
+        spectrum = self.domain.rfftn(rho)
         grad = self.system.gradient(spectrum)
-        hartree = self.domain.ifftn(.5*self.system.coulomb*spectrum).real
+        hartree = self.domain.irfftn(.5*self.system.coulomb*spectrum)
         return hartree + 2*gga_response(rho, grad, self.system.grad0, self.gs_fxc, self.system.divergence)
 
     def third(self, density):
-        grad = self.system.gradient(self.domain.fftn(density))
+        grad = self.system.gradient(self.domain.rfftn(density))
         fxc = self.system.vs, self.system.rr, self.system.rs, self.system.ss
         return 4*gga_third_response(density, grad, self.system.grad0, fxc, self.kxc,
                                     self.jacobian, self.system.divergence)

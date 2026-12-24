@@ -12,11 +12,11 @@ def _gradient(fft, field):
 
 def _divergence(fft, flux):
     ig = 1j*fft.g*fft.keep[..., None]
-    return fft.field(np.sum(ig*fft.spectrum(flux), axis=-1))
+    return fft.field(_dot(ig, fft.spectrum(flux)))
 
 
 def _dot(left, right):
-    return np.sum(left*right, axis=-1)
+    return np.einsum("...i,...i->...", left, right)
 
 
 def _flux(vsigma, gradients):

@@ -19,7 +19,7 @@ run_dir=$(mktemp -d)
   --libxc "$xc_lib" --nvirt 2 --nroots 2
 ```
 
-返回的 `excitation_force` 是 $-\partial\Omega_s/\partial R$，`total_force` 是 $-\partial(E_0+\Omega_s)/\partial R$，两者单位 eV/Å。`--device cuda` 传给 pyabacus 的格点积分器和 pylri 的交换上下文，要求二者均已启用 GPU。FFT 当前使用 NumPy，TDA 对角化与 Z 线性方程使用 SciPy，半局域泛函调用启用 KXC 的 Libxc。显式构建两粒子矩阵的内存随 $(n_on_v)^2$ 增长。当前实现限实 $\Gamma$、闭壳层单重态、完整占据窗口及固定晶胞。
+返回的 `excitation_force` 是 $-\partial\Omega_s/\partial R$，`total_force` 是 $-\partial(E_0+\Omega_s)/\partial R$，两者单位 eV/Å。`--device cuda` 传给 pyabacus 的格点积分器和 pylri 的交换上下文，要求二者均已启用 GPU。FFT 当前使用 SciPy，TDA 对角化与 Z 线性方程使用 SciPy，半局域泛函调用启用 KXC 的 Libxc。显式构建两粒子矩阵的内存随 $(n_on_v)^2$ 增长。当前实现限实 $\Gamma$、闭壳层单重态、完整占据窗口及固定晶胞。
 
 默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pybind11/LIBGDLA.md)
 
@@ -129,7 +129,7 @@ work="$(mktemp -d)/water"
 
 可给第二条命令增加 `--ground-state "$ks_work"`，向解析力算法单独提供相同结构的纯 `ksdft` 基态。该路径使用基态结构、赝势与轨道、`INPUT.info`、`running_scf.log` 和 `wf_nao.txt`。独立校验器才读取 `$work` 中的原生激发能、力和位移结果。
 
-Python 的 `device="cuda"` 同时选择原生 Gint 的密度、局域势和 AO 梯度收缩，以及 pylri 对交换势和交换力的 DDLA 收缩。CUPTI 记录到了 `ModuleGint::set_phi_dphi_kernel`、`ModuleGint::phi_dot_dphi_kernel` 和 DDLA 的 `gemm_template_vbatched_{nt,tn,tt}_kernel`。双中心表、RI 的 $C,V,dC,dV$ 拟合、Libxc 的各阶导数、NumPy FFT 与 SciPy 的 TDA 和 Z 求解仍在 CPU 执行。[pylri 设备选取](../pybind11/libri/exchange.cpp) · [独立 HSE 力](src/hse_force.py)
+Python 的 `device="cuda"` 同时选择原生 Gint 的密度、局域势和 AO 梯度收缩，以及 pylri 对交换势和交换力的 DDLA 收缩。CUPTI 记录到了 `ModuleGint::set_phi_dphi_kernel`、`ModuleGint::phi_dot_dphi_kernel` 和 DDLA 的 `gemm_template_vbatched_{nt,tn,tt}_kernel`。双中心表、RI 的 $C,V,dC,dV$ 拟合、Libxc 的各阶导数、SciPy FFT 与 SciPy 的 TDA 和 Z 求解仍在 CPU 执行。[pylri 设备选取](../pybind11/libri/exchange.cpp) · [独立 HSE 力](src/hse_force.py)
 
 原生可执行的 `device` 与 `device_exx` 各自配置。首次对照（Fisherd 作业 2386）使用 GPU 格点和 cuSOLVER，`device_exx` 取默认的 `cpu`。显式指定 `device_exx gpu` 后，KS 的 EXX 工作区选择 GPU。该提交的 LR 计算另建交换工作区，在其中共享已拟合的几何张量，但 `make_lr_workspace` 未传递 LibRI 的 `cal_mode`，新工作区沿用 CPU 默认值。此处适用于原生参考的 LR 交换，独立 Python 直接给其 LR 交换工作区设置设备。[原生 KS 的设备设置](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/setup_exx.cpp#L78) · [原生 LR 工作区](https://github.com/deepmodeling/abacus-develop/blob/09b6f95e2959bac057b56d43041ad04c9c43ed04/source/source_lcao/module_ri/exx_workspace.cpp#L66)
 

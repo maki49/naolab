@@ -106,15 +106,10 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
     rho_dm = ao_density(grid, gs_dm, symmetric=True)
     rho0 = rho_dm * (occ.sum() / (grid.grid_weight * domain.sum(rho_dm.sum())))
     vxc, fxc, gxc = derivatives_lda(rho0, libxc)
-    miller = domain.miller()
-    reciprocal = 2 * np.pi * np.linalg.inv(lattice).T
-    g2 = np.sum((miller @ reciprocal)**2, axis=-1)
-    keep = (g2 > 0) & (g2 <= float(fields['ecutrho']))
-    kernel_g = np.zeros_like(g2)
-    kernel_g[keep] = 8*np.pi/g2[keep]
+    kernel_g, _ = domain.gamma_kernels(lattice, float(fields['ecutrho']))
 
     def hartree(rho):
-        return domain.ifftn(kernel_g * domain.fftn(rho)).real
+        return domain.irfftn(kernel_g * domain.rfftn(rho))
 
     def kernel(rho):
         return hartree(rho) + 2*fxc*rho

@@ -74,21 +74,17 @@ class WaterTDA:
         self.occ = c[:, :nocc]
         self.virt = c[:, nocc:nocc+nvirt]
         self.gaps = eps[None, nocc:nocc+nvirt] - eps[:nocc, None]
-        miller = self.domain.miller()
-        gv = miller @ (2*np.pi*np.linalg.inv(self.lattice).T)
-        g2 = np.sum(gv*gv, axis=-1)
-        keep = (g2 > 0.) & (g2 <= float(inp["ecutrho"]))
-        self.coulomb = np.zeros_like(g2)
-        self.coulomb[keep] = 16*np.pi/g2[keep]
-        self.ig = 1j*gv*keep[..., None]
+        self.coulomb, self.ig = self.domain.gamma_kernels(self.lattice, float(inp["ecutrho"]),
+                                                          gradient=self.kernel == "hse")
+        self.coulomb *= 2  # Closed-shell singlet.
         self.alpha = float(inp["exx_erfc_alpha"] if self.kernel == "hse" else inp["exx_fock_alpha"])
         self.omega = float(inp["exx_erfc_omega"]) if self.kernel == "hse" else 0.
         if self.kernel == "hse":
             row, col = self.domain.ao_axes(self.grid, self.occ)
             rho = ao_density(self.grid, 2*row @ col.T, symmetric=True)
             rho *= occupations.sum() / (self.domain.sum(rho.sum())*self.grid.grid_weight)
-            self.grad0 = self.gradient(self.domain.fftn(rho))
-            sigma = np.sum(self.grad0**2, axis=-1)
+            self.grad0 = self.gradient(self.domain.rfftn(rho))
+            sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
             self.vs, self.rr, self.rs, self.ss = hse_derivatives(rho, sigma, self.alpha, self.omega, libxc)
         self.c_threshold = float(inp["exx_c_threshold"])
         self.v_threshold = float(inp["exx_v_threshold"])
@@ -140,14 +136,14 @@ class WaterTDA:
         return exchange
 
     def gradient(self, spectrum):
-        return self.domain.ifftn(self.ig*spectrum[..., None]).real
+        return self.domain.irfftn(self.ig*spectrum[..., None])
 
     def divergence(self, flux):
-        return self.domain.ifftn(np.sum(self.ig*self.domain.fftn(flux), axis=-1)).real
+        return self.domain.irfftn(np.einsum("...i,...i->...", self.ig, self.domain.rfftn(flux)))
 
     def local_potential(self, rho):
-        rg = self.domain.fftn(rho)
-        potential = self.domain.ifftn(self.coulomb*rg).real
+        rg = self.domain.rfftn(rho)
+        potential = self.domain.irfftn(self.coulomb*rg)
         if self.kernel == "hse":
             grad = self.gradient(rg)
             potential += 4*gga_response(rho, grad, self.grad0, (self.vs, self.rr, self.rs, self.ss), self.divergence)

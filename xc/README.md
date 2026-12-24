@@ -16,6 +16,14 @@ DFT、LR 和 DFPT 共用 `xc`。[Libxc 接口](libxc.py)按 Hartree 返回能量
 - `gga_response` 作用于一阶密度及其梯度。[有限动量 LR](../lr/FINITE_Q_TDA.md) 对响应场使用 $i(\mathbf G+\mathbf q)$，对基态使用 $i\mathbf G$。
 - `gga_third_response` 用同一个实跃迁密度收缩两次三阶核。HSE 线性响应在 Libxc 求值时取 $\max(\sigma,10^{-6})$，显式梯度保留原值。三阶项另计截断函数的导数。
 
+### 格点收缩和分块
+
+三分量点积和散度用 `einsum("...i,...i->...", a, b)` 直接累加，省去形状为 $(N_x,N_y,N_z,3)$ 的乘积临时数组。这里按原式做双线性收缩，复数响应不对任一因子额外取共轭。
+
+`_coefficients` 沿格点切分连续数组，同一格点的自旋分量和各阶导数均留在同一块。每个 MPI 进程按[线程预算](../linalg/threads.py)分配工作线程，每块至少 8192 点，每个线程至多对应 8 块的调度预算。多个块可以缓解真空区与高密度区计算量不均。每块独立初始化和释放泛函，保留外部杂化参数及密度阈值，直接写入最终结果的独立区间。单线程和小网格直接调用 Libxc。若使用自身开启多线程的 Libxc 构建，需留意嵌套并行。
+
+[分块检查](test_libxc.py)逐项比较单块和多块的标量、共线自旋及 HSE 系数。缺少 KXC 支持时跳过三阶导数验证。
+
 ## 数值对照
 
 [超胞折叠验证](../lr/FINITE_Q_TDA.md#超胞折叠验证)核对 LDA、PBE 和 HSE 的 TDA 矩阵。[LDA](../lr/LDA_FORCE.md#验收与复跑)和 [HSE06](../lr/HSE_FORCE.md#cpu-验收) 的水分子测试逐项比较解析力、原生力和中心差分。[DFPT 的 H₂ 算例](../dfpt/README.md#h₂-验收)检查 LDA 屏蔽势及其对声子和电声耦合的影响。

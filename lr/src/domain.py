@@ -2,10 +2,12 @@
 from math import isqrt
 
 import numpy as np
+from scipy import fft
 from scipy.sparse.linalg import LinearOperator
 
 from ao import density as ao_density, two_center_derivatives, vlocal
 from linalg import hermitian_eigenpairs
+from linalg.threads import cpu_workers
 from lr.parallel import collective_solver, root_call
 from lr.solvers import solve_z
 
@@ -13,6 +15,7 @@ from lr.solvers import solve_z
 class GridDomain:
     def __init__(self, mesh, comm=None):
         self.mesh = tuple(mesh)
+        self.workers = cpu_workers()
         self.comm = comm
         self.size = comm.size if comm is not None else 1
         # Parallel_Blkcyclic::init_grid without swap_grid uses the closest factors, Pr <= Pc.
@@ -33,6 +36,28 @@ class GridDomain:
     def miller(self):
         axes = [(np.fft.fftfreq(n)*n)[s] for n, s in zip(self.mesh, self.reciprocal_slice)]
         return np.stack(np.meshgrid(*axes, indexing='ij'), axis=-1)
+
+    def gamma_kernels(self, lattice, cutoff, *, gradient=False):
+        """Hartree (Ry) and optional iG for the real Gamma half spectrum."""
+        reciprocal = 2*np.pi*np.linalg.inv(lattice).T
+        indices = [np.arange(n)[s] for n, s in zip(self.mesh, self.reciprocal_slice)]
+        indices[2] = indices[2][:self.mesh[2]//2+1]
+
+        def symbols(sign):
+            axes = [(np.fft.fftfreq(n)*n)[sign*i] for i, n in zip(indices, self.mesh)]
+            gv = np.stack(np.meshgrid(*axes, indexing='ij'), axis=-1) @ reciprocal
+            g2 = np.einsum('...i,...i->...', gv, gv)
+            keep = (g2 > 0.) & (g2 <= cutoff)
+            potential = np.zeros_like(g2)
+            potential[keep] = 8*np.pi/g2[keep]
+            return potential, gv*keep[..., None] if gradient else None
+
+        # Reproduce real(ifft(M*rho_G)) with (M[G]+M[-G].conj())/2.
+        # Nyquist coordinates are their own negatives modulo the grid. In a
+        # skew cell even the cutoff mask can differ at the paired indices.
+        v, g = symbols(1)
+        vm, gm = symbols(-1)
+        return .5*(v+vm), .5j*(g-gm) if gradient else None
 
     def sum(self, value):
         if self.size == 1:
@@ -63,15 +88,28 @@ class GridDomain:
 
     def fftn(self, a):
         if self.size == 1:
-            return np.fft.fftn(a, axes=(0, 1, 2))
-        yz = np.fft.fftn(a, axes=(1, 2))
-        return np.fft.fft(self._transpose(yz, True), axis=0)
+            return fft.fftn(a, axes=(0, 1, 2), workers=self.workers)
+        yz = fft.fftn(a, axes=(1, 2), workers=self.workers)
+        return fft.fft(self._transpose(yz, True), axis=0, workers=self.workers)
 
     def ifftn(self, a):
         if self.size == 1:
-            return np.fft.ifftn(a, axes=(0, 1, 2))
-        x = np.fft.ifft(a, axis=0)
-        return np.fft.ifftn(self._transpose(x, False), axes=(1, 2))
+            return fft.ifftn(a, axes=(0, 1, 2), workers=self.workers)
+        x = fft.ifft(a, axis=0, workers=self.workers)
+        return fft.ifftn(self._transpose(x, False), axes=(1, 2), workers=self.workers)
+
+    def rfftn(self, a):
+        """Compress z before the slab transpose, leaving trailing components intact."""
+        if self.size == 1:
+            return fft.rfftn(a, axes=(0, 1, 2), workers=self.workers)
+        yz = fft.rfftn(a, axes=(1, 2), workers=self.workers)
+        return fft.fft(self._transpose(yz, True), axis=0, workers=self.workers)
+
+    def irfftn(self, a):
+        if self.size == 1:
+            return fft.irfftn(a, s=self.mesh, axes=(0, 1, 2), workers=self.workers)
+        x = fft.ifft(a, axis=0, workers=self.workers)
+        return fft.irfftn(self._transpose(x, False), s=self.mesh[1:], axes=(1, 2), workers=self.workers)
 
     def integrator(self, lattice, sites, species, basis, device='cpu', *, block_size=8):
         from pyabacus.ModuleGint import GridIntegrator, DistributedGridIntegrator
