@@ -188,3 +188,11 @@ OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m lr.test.verify_finite_q --wor
 ```
 
 PBE0 使用 v3.11.0-beta13 本地构建，其他五种核使用 v3.11.0-beta14。双进程通过相同对照。另一项解析平面波回归检验非零 $q$ 的 Coulomb 首项、跨区折回和独立轨道相位。内存接口的回归对占据/空轨道和二维简并根同时施加复数规范变换，并逐操作核对特征标。[相位与内存接口回归](test/test_finite_q.py)
+
+## 在小表示中缓存交换
+
+闭壳层杂化 TDA 可选 `--symmetry-exchange matrix`。该选项启用小表示求解，可结合 `--irreps` 指定块。默认 `ao` 保留逐次 AO 收缩，`auto` 在预算足够时缓存，否则使用既有路径。Python 入口为 `FiniteQTDA(..., symmetry_exchange="matrix")`。普通 `apply` 和 `full_residuals()` 保留独立的 AO 检查能力。
+
+在完整等权的 Γ 中心网格上，按原胞拟合 RI，半变换在同一基态和带窗口下跨 $Q$ 复用。按 $(k,l)$ 同时变换的轨道分批投影，先对全部伙伴取迹，再用轨道大小和伙伴数加权。已含反序对的轨道只计算一次。每个 MPI 进程先合并各原子行的半变换，再按动量对分工，最终每个进程持有相同的小矩阵。
+
+`--symmetry-memory-mib`（Python 的 `symmetry_memory_mib`）默认 1024，单位 MiB，按进程限制新增表、半变换及投影列的批大小。显式要求的矩阵无法放入时报告内存错误。这个预算不包含原生积分器、FFT、求解器和瞬时收缩工作区，实际进程峰值会更高。

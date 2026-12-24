@@ -52,6 +52,23 @@ class PeriodicExchange:
         self.options = ri_options(g.input, kernel, g.auxiliary)
         self.ct, self.vt = float(g.input["exx_c_threshold"]), float(g.input["exx_v_threshold"])
         self.repeat = None
+        self.weights = g.weights
+        self.products = self.window = None
+
+    def pair_products(self, occ, virt, max_bytes):
+        """One primitive-cell RI half transform shared across Q and small irreps."""
+        from ao.products import PairProducts
+
+        window = slice(occ.start, virt.stop)
+        if self.window != window:
+            self.products = None
+        if self.products is None:
+            thresholds = dict(c_threshold=self.ct, v_threshold=self.vt)
+            self.products = PairProducts.fit(self.lattice, self.sites, self.species, self.files,
+                                             self.k, self.weights, self.counts, self.c[:, :, window],
+                                             self.options, thresholds, self.comm, max_bytes)
+            self.window = window
+        return self.products
 
     def cell_repeat(self, partner):
         delta = self.indices[partner[0]] - self.indices[0]

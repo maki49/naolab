@@ -141,6 +141,28 @@ class PartnerExchange(unittest.TestCase):
         phases = np.random.default_rng(61).normal(size=(len(c), 1, c.shape[-1]))
         cls.g = PeriodicOrbitals.from_scf(dict(state, coefficients=c*np.exp(1j*phases)))
 
+    def test_projected_exchange_and_shared_fit(self):
+        rng = np.random.default_rng(67)
+        for q, label in (([0, 0, 0], 8), ([.5, .5, 0], 0)):
+            s = FiniteQTDA(self.g, q, symmetry_exchange="matrix")
+            b = s.irrep(label)
+            z = rng.normal(size=b.size)+1j*rng.normal(size=b.size)
+            ref = b.project(s._apply_full(b.expand(z)))
+            with patch.object(s.exchange, "apply", side_effect=AssertionError("AO exchange")):
+                np.testing.assert_allclose(b.apply(z), ref, atol=2e-11, rtol=0)
+                np.testing.assert_allclose(b.apply(1j*z), 1j*ref, atol=2e-11, rtol=0)
+            if label:
+                products = s.exchange.products
+            else:
+                self.assertIs(s.exchange.products, products)
+            np.testing.assert_allclose(b.exchange_matrix, b.exchange_matrix.conj().T, atol=1e-14)
+        with patch.object(s.exchange, "pair_products", return_value=None):
+            fallback = FiniteQTDA(self.g, q, symmetry_exchange="auto").irrep(label)
+            np.testing.assert_allclose(fallback.apply(z), ref, atol=2e-11, rtol=0)
+            self.assertIsNone(fallback.exchange_matrix)
+            with self.assertRaises(MemoryError):
+                s.irrep(label).apply(z)
+
     def test_full_group_and_line_stabilizer(self):
         rng = np.random.default_rng(278)
         for q, d, total, representatives in (([0, 0, 0], 3, 32, 5), ([.5, .5, 0], 2, 128, 6)):
