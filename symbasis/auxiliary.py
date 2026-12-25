@@ -169,6 +169,28 @@ class _Vertex:
         yield from out
 
 
+def _apply_blocks(left, right, x, y, weight):
+    """Accumulate sum_p L_p X R_p^T without a Cartesian product of blocks.
+
+    Each strip uses one panel T[p,i,b] per partner. Sum over all j before
+    traversing the right blocks, even when several output a share the same b.
+    Transposing the whole product exchanges the two possible contraction orders.
+    """
+    if y.shape[2]*x.shape[1] < y.shape[1]*x.shape[2]:
+        left, right = right, left
+        x, y = x.swapaxes(1, 2), y.swapaxes(1, 2)
+    for u, v in zip(x, y):
+        panel = np.zeros((len(left[0][2]), len(v), u.shape[1]), complex)
+        for i, j, l in left:
+            panel[:, i] += l @ u[j]
+        for a, b, r in right:
+            v[:, a] += weight*(panel[:, :, b] @ r.swapaxes(1, 2)).sum(axis=0)
+
+
+def _adjoint(blocks):
+    return [(j, i, v.conj().swapaxes(1, 2)) for i, j, v in blocks]
+
+
 class AuxiliaryExchange(FactorizedExchange):
     """Select auxiliary channels for both vertices of each ordered pair."""
 
@@ -216,24 +238,31 @@ class AuxiliaryExchange(FactorizedExchange):
         if reverse is not None:
             u = i.z.T @ reverse[0] @ a.z.conj()
             back = np.zeros_like(x)
-        width = max(1, (32 << 20)//(16*(len(i.z)*len(j.z)+len(a.z)*len(b.z))))
-        left = _Vertex(p, k, l, dest[0], src[0], i, j, width)
+        entries = len(i.z)*len(j.z)+len(a.z)*len(b.z)
+        panel = min(len(i.z)*len(b.z), len(j.z)*len(a.z))
+        rows = max(1, (32 << 20)//(16*entries))
+        width = max(1, (32 << 20)//(16*(entries+panel)))
+        left = _Vertex(p, k, l, dest[0], src[0], i, j, rows)
         same = k == K and l == L and dest[0] == dest[1] and src[0] == src[1]
-        right = left if same else _Vertex(p, K, L, dest[1], src[1], a, b, width)
+        right = left if same else _Vertex(p, K, L, dest[1], src[1], a, b, rows)
         for channel in self.channels[tuple((p.indices[l]-p.indices[k]) % p.mesh)]:
             hh = i.allowed(j, channel.character, order)
             ee = hh if same else a.allowed(b, channel.character, order)
             if not hh or not ee:
                 continue
             for weighted, plain in channel.strips(width):
-                factors = [(r, s, v.conj()) for r, s, v in left.project(weighted, hh)]
-                for t, w, rv in right.project(plain, ee):
-                    for r, s, lv in factors:
-                        # With Q=0 and a scalar density both P and K are block diagonal.
-                        if same and (r != t or s != w):
-                            continue
-                        adj = None if reverse is None else (u[:, r, t], back[:, s, w])
-                        add_factors(lv, rv, x[:, s, w], out[:, r, t], weight, adj)
+                ls = [(r, s, v.conj()) for r, s, v in left.project(weighted, hh)]
+                rs = right.project(plain, ee)
+                if same:
+                    # A scalar density couples only matching diagonal blocks.
+                    for (r, s, lv), (_, _, rv) in zip(ls, rs):
+                        adj = None if reverse is None else (u[:, r, r], back[:, s, s])
+                        add_factors(lv, rv, x[:, s, s], out[:, r, r], weight, adj)
+                else:
+                    rs = list(rs)
+                    _apply_blocks(ls, rs, x, out, weight)
+                    if reverse is not None:
+                        _apply_blocks(_adjoint(ls), _adjoint(rs), u, back, weight)
         y += i.z.conj() @ out @ a.z.T
         if reverse is not None:
             reverse[1][:] += j.z.conj() @ back @ b.z.T

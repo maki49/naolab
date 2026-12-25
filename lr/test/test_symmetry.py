@@ -333,6 +333,33 @@ class PartnerExchange(unittest.TestCase):
 
 
 class Strips(unittest.TestCase):
+    def test_shared_block_panels(self):
+        from symbasis.auxiliary import _adjoint, _apply_blocks
+
+        rng = np.random.default_rng(731)
+
+        def rand(*shape):
+            return rng.normal(size=shape)+1j*rng.normal(size=shape)
+
+        def split(n, m):
+            # Both a repeated input column and a repeated output row.
+            v = rand(3, n, m)
+            v[:, 1:, 1:] = 0.
+            head, tail = slice(0, 1), slice(1, None)
+            return v, [(i, j, v[:, i, j]) for i, j in
+                       ((head, head), (tail, head), (head, tail))]
+
+        for ni, nj in ((3, 6), (6, 3)):
+            l, left = split(ni, nj)
+            r, right = split(4, 5)
+            x, u = rand(2, nj, 5), rand(2, ni, 4)
+            y, v = u.copy(), x.copy()
+            _apply_blocks(left, right, x, y, .5)
+            _apply_blocks(_adjoint(left), _adjoint(right), u, v, .5)
+            ref = np.einsum("pij,pab->iajb", l, r)
+            np.testing.assert_allclose(y, u+.5*np.einsum("iajb,djb->dia", ref, x), atol=1.e-12)
+            np.testing.assert_allclose(v, x+.5*np.einsum("iajb,dia->djb", ref.conj(), u), atol=1.e-12)
+
     def test_two_auxiliary_tiles_with_rectangular_windows(self):
         from ao.products import PairProducts
         from symbasis.factorized import add_factors
