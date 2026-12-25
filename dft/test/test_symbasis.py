@@ -102,6 +102,20 @@ class AdaptedSCF(unittest.TestCase):
         self.assertAlmostEqual(result["energy_Ry"], -2.397117410993386, delta=1.e-9)
 
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_factorized_exchange(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            with patch("ao.products.PairProducts.direct", side_effect=AssertionError("dense RI")):
+                result = self.compare(case, symmetry_exchange="ri", symmetry_grid="orbitals")
+            self.assertEqual(result["symmetry_exchange"], "ri")
+            with patch("ao.products.PairProducts.fit", return_value=None):
+                with self.assertRaisesRegex(MemoryError, "RI half transforms"):
+                    run_scf(case, symmetry_exchange="ri")
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_random_hermitian_and_time_reversal(self):
         from dft.src.adapted import prepare_integrals
         from dft.src.exchange import Fock

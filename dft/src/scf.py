@@ -183,7 +183,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     symmetry_basis uses the unitary little group inside each scalar representative.
     It selects symmetry=1 when no symmetry override is given.
     symmetry_grid ("table", "orbitals", "auto") and symmetry_exchange
-    ("matrix", "auto") imply symmetry_basis. Both default to "ao".
+    ("matrix", "ri", "auto") imply symmetry_basis. Both default to "ao".
     Auto modes use symmetry_memory_mib per rank for projected integrals.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
@@ -200,7 +200,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     options = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
     symmetry_basis = symmetry_basis or options.enabled
     g = System(case)
-    if options.exchange == "matrix" and not g.alpha:
+    if options.require_exchange and not g.alpha:
         raise ValueError("Projected exchange needs a hybrid functional")
     if symmetry is not None:
         g.symmetry = symmetry
@@ -224,7 +224,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     projected = cached is not None and cached.kernel is not None
     exchange = Fock(orbitals, exx_backend, device) if g.alpha and not projected else None
     grid_mode = cached.grid.mode if orbitals.cached_grid else "ao"
-    exchange_mode = "matrix" if projected else "ao"
+    exchange_mode = (options.exchange if options.factorized else "matrix") if projected else "ao"
     if options.enabled and verbose and not comm.rank:
         print(f"Symmetry integrals: grid={grid_mode}, exchange={exchange_mode}")
     if exchange and exchange.stars and verbose and not comm.rank:

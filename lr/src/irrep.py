@@ -6,6 +6,7 @@ import numpy as np
 from lr.parallel import root_call
 from lr.solvers import casida_roots
 from symbasis.exchange import project_exchange
+from symbasis.factorized import FactorizedExchange
 from symbasis.grid import DensityMap
 from symbasis.pairs import TransitionMap
 
@@ -15,7 +16,7 @@ class IrrepBlock(TransitionMap):
 
     def __init__(self, sector, label):
         self.sector = sector
-        self.grid_map = self.exchange_matrix = None
+        self.grid_map = self.exchange_matrix = self.ri_exchange = None
         self._reserved = 0
         self._prepared = False
         super().__init__(sector.symmetry, label, collect=lambda f: root_call(sector.g.comm, f))
@@ -62,7 +63,7 @@ class IrrepBlock(TransitionMap):
             next(_prepared_blocks([self]))
         s = self.sector
         z = np.asarray(z).reshape(self.size)
-        native_exchange = s.exchange is not None and self.exchange_matrix is None
+        native_exchange = s.exchange is not None and self.exchange_matrix is None and self.ri_exchange is None
         n = next(iter(self.actions.values())).shape[0] if native_exchange and s.exx_symmetry else 1
         batch = self._columns(z, np.arange(n)).T.reshape(n, *s.gaps.shape)
         x = batch[0]
@@ -81,6 +82,8 @@ class IrrepBlock(TransitionMap):
             out += self.grid_map.project(s.potential(rho))
         if self.exchange_matrix is not None:
             out += self.exchange_matrix @ z
+        elif self.ri_exchange is not None:
+            out += self.ri_exchange.apply(self, z)
         return out
 
 
@@ -95,6 +98,19 @@ def _prepared_blocks(blocks):
         # table must fit with them, including blocks using the AO exchange.
         largest_grid = max(b.required_grid for b in blocks)
         shared = s.exchange.trim_products(options.limit-largest_grid)
+        if options.factorized:
+            nk, no, nv = s.gaps.shape
+            products = s.exchange.pair_products(s.occ, s.virt, options.limit-largest_grid)
+            if products is None:
+                raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+            action = FactorizedExchange(products, s.symmetry.operations, s.partner, slice(0, no),
+                                        slice(no, no+nv), -2*s.alpha/nk, s.g.comm)
+            for block in blocks:
+                block.ri_exchange = action
+                block._reserved = action.nbytes
+                block._prepare_grid()
+                yield block
+            return
         if options.exchange != "ao":
             peak = [max(b.projection_bytes, b.matrix_bytes+b.required_grid) for b in blocks]
             required = max(largest_grid, max(peak) if options.exchange == "matrix" else min(peak))
@@ -165,7 +181,7 @@ def solve_irreps(sector, labels, nroots, tol, solver):
         k = min(block.gaps.size, (count+d-1)//d)
         w, z, res = casida_roots(block.apply, block.gaps, k, tol, comm=sector.g.comm,
                                   dtype=complex, solver=solver)
-        block.grid_map = block.exchange_matrix = None
+        block.grid_map = block.exchange_matrix = block.ri_exchange = None
         candidates.extend((e, block, v, error) for e, v, error in zip(w, z.T, res))
 
     candidates.sort(key=lambda item: item[0])

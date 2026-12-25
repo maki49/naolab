@@ -191,7 +191,7 @@ PBE0 使用 v3.11.0-beta13 本地构建，其他五种核使用 v3.11.0-beta14�
 
 ## 在小表示中缓存交换
 
-闭壳层杂化 TDA 可选 `--symmetry-exchange matrix`。该选项启用小表示求解，可结合 `--irreps` 指定块。默认 `ao` 保留逐次 AO 收缩，`auto` 在预算足够时缓存，否则使用既有路径。Python 入口为 `FiniteQTDA(..., symmetry_exchange="matrix")`。普通 `apply` 和 `full_residuals()` 保留独立的 AO 检查能力。
+闭壳层杂化 TDA 可选 `--symmetry-exchange matrix`，也可以用 [`--symmetry-exchange ri`](../symbasis/README.md) 保留半变换并按需收缩。该选项启用小表示求解，可结合 `--irreps` 指定块。默认 `ao` 保留逐次 AO 收缩，`auto` 在预算足够时缓存，否则使用既有路径。Python 入口为 `FiniteQTDA(..., symmetry_exchange="matrix")`。普通 `apply` 和 `full_residuals()` 保留独立的 AO 检查能力。
 
 在完整等权的 Γ 中心网格上，按原胞拟合 RI，半变换在同一基态和带窗口下跨 $Q$ 复用。按 $(k,l)$ 同时变换的轨道分批投影，先对全部伙伴取迹，再用轨道大小和伙伴数加权。已含反序对的轨道只计算一次。每个 MPI 进程先合并各原子行的半变换，再按动量对分工，最终每个进程持有相同的小矩阵。
 

@@ -4,7 +4,7 @@ from operator import index
 
 
 GRID = ("ao", "auto", "table", "orbitals")
-EXCHANGE = ("ao", "auto", "matrix")
+EXCHANGE = ("ao", "auto", "matrix", "ri")
 
 
 @dataclass(frozen=True)
@@ -25,10 +25,18 @@ class Integrals:
     def limit(self):
         return self.memory_mib << 20
 
+    @property
+    def factorized(self):
+        return self.exchange == "ri"
+
+    @property
+    def require_exchange(self):
+        return self.exchange == "matrix" or self.factorized
+
     def fits(self, required):
         if required <= self.limit:
             return True
-        if self.exchange == "matrix":
+        if self.require_exchange:
             raise MemoryError("Projected exchange exceeds symmetry_memory_mib; use auto or ao")
         return False
 
@@ -58,7 +66,7 @@ class Integrals:
 
 def add_integral_arguments(parser):
     parser.add_argument("--symmetry-exchange", choices=EXCHANGE, default="ao",
-                        help="Project RI exchange into the symmetry basis or keep the AO path")
+                        help="Use AO exchange, a projected matrix or matrix-free RI factors")
     parser.add_argument("--symmetry-grid", choices=GRID, default="ao",
                         help="Store pair density tables or orbitals on grid representatives")
     parser.add_argument("--symmetry-memory-mib", type=int, default=1024,

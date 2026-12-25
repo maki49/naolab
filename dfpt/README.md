@@ -48,7 +48,7 @@ for d in calculate_many(ground, points, symmetry=True):
 | 参数 | 默认 | 可选模式 |
 |---|---|---|
 | `symmetry_grid` | `ao` | `table` 缓存每个伙伴的代表格点密度表，`orbitals` 只采样轨道，`auto` 按上述顺序尝试，预算不足用 AO |
-| `symmetry_exchange` | `ao` | 杂化泛函用 `matrix` 缓存当前小表示的交换矩阵，`auto` 在内存不足时用 AO |
+| `symmetry_exchange` | `ao` | 杂化泛函用 `matrix` 缓存当前小表示的交换矩阵，或用 [`ri`](../symbasis/README.md) 逐次收缩两支带对。`auto` 在内存不足时用 AO |
 | `symmetry_memory_mib` | `1024` | 每进程积分缓存预算，含 RI 半变换、投影所用带对列、格点采样和缓存表，不限制进程总内存 |
 
 每个表示只保留当前块的积分，输出 `symmetry_grid` 和 `symmetry_exchange` 按 `response_irreps` 的顺序记录实际模式。强制模式放不下时抛出 `MemoryError`。构造投影交换时直接读取已筛选的 $C,V$ 的首个原胞行，重排胞索引，计入 $ov$、$vo$ 之间的两项交叉作用。格点模式仍在完整 FFT 网格上应用 Hartree 和 XC 核。两种缓存只用于迭代，源项和最终完整残差检查仍走 AO。

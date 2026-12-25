@@ -43,7 +43,7 @@ class PairProducts:
         self.ao = _slices(counts)
         self.coeff = coeff
         self.naux = sum(aux)
-        slices = _slices(aux)
+        self.aux = slices = _slices(aux)
         vq = np.zeros((*mesh, self.naux, self.naux))
         for (i, j, r), v in vs.items():
             if thresholds is None or np.max(abs(v)) > thresholds['v_threshold']:
@@ -62,17 +62,56 @@ class PairProducts:
         self.vq = np.fft.ifftn(vq, axes=(0, 1, 2), norm="forward")
         self.nbytes = self.vq.nbytes + sum(x.nbytes for x in self.half)
 
-    def vertex(self, k, l, bands, other=None):
-        """B[P,mn] for psi_m(k)^* psi_n(l), including the reversed RI centre."""
+    def vertex(self, k, l, bands, other=None, *, rows=None):
+        """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows."""
         if other is None:
             other = bands
-        result = []
-        for u, half in zip(self.ao, self.half):
+        start, stop = (0, self.naux) if rows is None else (rows.start, rows.stop)
+        result = np.empty((stop-start, self.coeff[k, :, bands].shape[1],
+                           self.coeff[l, :, other].shape[1]), complex)
+        for u, aux, half in zip(self.ao, self.aux, self.half):
+            lo, hi = max(start, aux.start), min(stop, aux.stop)
+            if lo >= hi:
+                continue
+            part = slice(lo-aux.start, hi-aux.start)
             left = self.coeff[k, u, bands].conj().T
             right = self.coeff[l, u, other]
-            backward = half[k, :, :, bands].conj().swapaxes(1, 2)
-            result.append(left @ half[l, :, :, other] + backward @ right)
-        return np.concatenate(result).reshape(self.naux, -1)
+            backward = half[k, part, :, bands].conj().swapaxes(1, 2)
+            result[lo-start:hi-start] = left @ half[l, part, :, other] + backward @ right
+        return result.reshape(stop-start, -1)
+
+    def factors(self, k, l, K, L, h, j, e, b, *, strip_bytes=32 << 20):
+        """Yield (B_ij^H V, B_ab) with the shared auxiliary axis first.
+
+        Stage the smaller vertex when possible. For large windows tile both
+        indices of V, including all off-diagonal tiles of the Coulomb metric.
+        """
+        ni, nj, na, nb = (self.coeff[0, :, s].shape[1] for s in (h, j, e, b))
+        metric = self.vq[tuple((self.indices[l]-self.indices[k]) % self.mesh)]
+        swap = ni*nj > na*nb
+        if swap:
+            k, l, K, L, h, j, e, b = K, L, k, l, e, b, h, j
+            metric = metric.T
+        width = max(1, strip_bytes//(16*(ni*nj + na*nb + min(ni*nb, nj*na))))
+        step = max(1, strip_bytes//(16*min(ni*nj, na*nb)))
+
+        def smaller(rows=None):
+            v = self.vertex(k, l, h, j, rows=rows)
+            return v if swap else v.conj()
+
+        cached = smaller() if step >= self.naux else None
+        for start in range(0, self.naux, width):
+            rows = slice(start, min(start+width, self.naux))
+            if cached is not None:
+                first = metric[:, rows].T @ cached
+            else:
+                first = np.zeros((rows.stop-start, min(ni*nj, na*nb)), complex)
+                for i in range(0, self.naux, step):
+                    cols = slice(i, min(i+step, self.naux))
+                    first += metric[cols, rows].T @ smaller(cols)
+            second = self.vertex(K, L, e, b, rows=rows)
+            left, right = (second.conj(), first) if swap else (first, second)
+            yield left.reshape(-1, ni, nj), right.reshape(-1, na, nb)
 
     def direct(self, k, l, partner, holes, electrons, *, source=None):
         """Yield (ia,jb) strips, with optional different (j,b) windows for DFPT."""

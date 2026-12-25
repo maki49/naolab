@@ -108,7 +108,7 @@ class WaveVector:
         if self.symmetry_basis:
             if ground.nspin != 1:
                 raise ValueError("Symmetry-adapted DFPT requires scalar nspin=1")
-            if symmetry_exchange == "matrix" and not ground.alpha:
+            if self.integrals.require_exchange and not ground.alpha:
                 raise ValueError("Projected DFPT exchange requires a hybrid functional")
             if not little_group:
                 from .symmetry import _operations, _same, image_q

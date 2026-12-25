@@ -120,7 +120,7 @@ python -m dft dfpt/examples/h2-ddh --output scf.npz \
 | `run_scf` 参数 | 可选值与行为 |
 |---|---|
 | `symmetry_grid` | 默认 `"ao"`。使用 `"table"` 缓存代表格点上的密度表，使用 `"orbitals"` 只保存轨道采样。`"auto"` 依次尝试密度表、轨道采样和 AO |
-| `symmetry_exchange` | 默认 `"ao"`。使用 `"matrix"` 预先构造不变密度空间的交换矩阵，需要有精确交换且网格为 Γ 中心等权直积。`"auto"` 在偏移网格或预算不足时沿用 AO 交换 |
+| `symmetry_exchange` | 默认 `"ao"`。使用 `"matrix"` 预先构造不变密度空间的交换矩阵，或用 [`"ri"`](../symbasis/README.md) 保留 RI 因子、逐轮收缩。两者均需要有精确交换且网格为 Γ 中心等权直积。`"auto"` 在偏移网格或预算不足时沿用 AO 交换 |
 | `symmetry_memory_mib` | 每进程的积分缓存预算，默认 1024 MiB。显式格点请求优先于自动交换。先准备交换，释放 RI 半变换后用剩余空间准备格点。显式指定的缓存超出预算会报错 |
 
 启用缓存选项时，结果中的 `symmetry_grid` 与 `symmetry_exchange` 给出实际选择。有缓存时还会输出 `invariant_density_size`。内存预算涵盖交换矩阵和 RI 半变换，以及轨道采样与密度表。轨道基、稀疏映射、原生积分、FFT、求解器和临时收缩数组另占空间。自动选择只考虑支持范围和内存。小体系、低对称性体系或迭代次数很少时，建表开销可能超过节省的时间。

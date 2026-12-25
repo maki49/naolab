@@ -152,6 +152,22 @@ class HybridScreening(unittest.TestCase):
                 exact = z-b.project(space.pack(wave.induced_response(dp)))
                 np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
 
+    def test_factorized_exchange(self):
+        q = [1/3, 0., 0.]
+        wave = WaveVector(self.g, q, symmetry_grid="table", symmetry_exchange="ri")
+        space = wave.response_space
+        with patch("ao.products.PairProducts.direct", side_effect=AssertionError):
+            for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
+                z = np.arange(b.size)+1j*np.arange(b.size)[::-1]
+                dp = space.unpack(b.expand(z))
+                exact = z-b.project(space.pack(wave.induced_response(dp)))
+                with patch.object(wave.exchange, "induced", side_effect=AssertionError):
+                    np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
+                self.assertIsNone(b.exchange_matrix)
+            result = wave.solve(0, 0)
+        compare(result, WaveVector(self.g, q).solve(0, 0))
+        self.assertEqual(set(wave.symmetry_info["symmetry_exchange"]), {"ri"})
+
     def test_exchange_budget(self):
         # Simulate RI factors which are too large even for the smallest block.
         q = [1/3, 0., 0.]

@@ -193,6 +193,21 @@ class PartnerExchange(unittest.TestCase):
                 lhs = self.g.domain.sum(np.vdot(b.grid_map.density(z), v))*self.g.dv
                 np.testing.assert_allclose(lhs, np.vdot(z, b.grid_map.project(v)), atol=2e-12, rtol=0)
 
+    def test_factorized_exchange(self):
+        rng = np.random.default_rng(802)
+        for q, label in (([0., 0., 0.], 8), ([.5, .5, 0.], 0)):
+            s = FiniteQTDA(self.g, q, symmetry_exchange="ri", symmetry_grid="orbitals")
+            b = s.irrep(label)
+            for _ in range(2):
+                z = rng.normal(size=b.size)+1j*rng.normal(size=b.size)
+                ref = b.project(s._apply_full(b.expand(z)))
+                with (patch("ao.products.PairProducts.direct", side_effect=AssertionError),
+                      patch.object(s.exchange, "apply", side_effect=AssertionError),
+                      patch.object(b, "slabs", side_effect=AssertionError)):
+                    np.testing.assert_allclose(b.apply(z), ref, atol=2.e-11, rtol=0.)
+                self.assertIsNone(b.exchange_matrix)
+                self.assertIs(b.ri_exchange.products, s.exchange.products)
+
     def test_projected_batch_and_grid_fallback(self):
         from symbasis.options import Integrals
         policy = Integrals(grid="auto", memory_mib=1)
@@ -295,3 +310,34 @@ class PartnerExchange(unittest.TestCase):
             y = b.apply(z)
             self.assertEqual(len(s.exchange_stars.indices), len(sym.operations))
             np.testing.assert_allclose(b.expand(y), s._apply_full(b.expand(z)), rtol=0., atol=2e-11)
+
+
+class Strips(unittest.TestCase):
+    def test_two_auxiliary_tiles_with_rectangular_windows(self):
+        from ao.products import PairProducts
+        from symbasis.factorized import add_factors
+
+        rng = np.random.default_rng(33)
+
+        def rand(*shape):
+            return rng.normal(size=shape)+1j*rng.normal(size=shape)
+
+        products = PairProducts.__new__(PairProducts)
+        products.mesh = np.array([2, 1, 1])
+        products.indices = np.array([[0, 0, 0], [1, 0, 0]])
+        products.ao = (slice(0, 2), slice(2, 5))
+        products.aux = (slice(0, 3), slice(3, 7))
+        products.coeff = rand(2, 5, 5)
+        products.half = [rand(2, 3, 2, 5), rand(2, 4, 3, 5)]
+        products.naux = 7
+        products.vq = rand(2, 1, 1, 7, 7)
+        for n, m in ((1, 3), (4, 3), (2, 3)):
+            h, j, e, b = slice(0, n), slice(0, m), slice(n, 5), slice(m, 5)
+            ref = np.vstack([t for _, t in products.direct(
+                0, 1, np.array([1, 0]), h, e, source=(j, b))])
+            x, u = rand(2, m, 5-m), rand(2, n, 5-n)
+            y, v = np.zeros_like(u), np.zeros_like(x)
+            for left, right in products.factors(0, 1, 1, 0, h, j, e, b, strip_bytes=64):
+                add_factors(left, right, x, y, .5, (u, v))
+            np.testing.assert_allclose(y.reshape(2, -1), .5*x.reshape(2, -1) @ ref.T, atol=1.e-10)
+            np.testing.assert_allclose(v.reshape(2, -1), .5*u.reshape(2, -1) @ ref.conj(), atol=1.e-10)

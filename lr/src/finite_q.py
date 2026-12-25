@@ -92,7 +92,7 @@ class FiniteQTDA:
         if exx_symmetry not in (False, True, "auto", "partners"):
             raise ValueError("Choose a boolean, 'auto' or 'partners' for exx_symmetry")
         self.integrals = Integrals(grid=symmetry_grid, exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
-        if symmetry_exchange == "matrix" and self.kernel not in HYBRIDS:
+        if self.integrals.require_exchange and self.kernel not in HYBRIDS:
             raise ValueError("Projected exchange needs a hybrid kernel")
         self.exx_symmetry = exx_symmetry
         self.exchange_stars = None

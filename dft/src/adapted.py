@@ -6,6 +6,7 @@ import numpy as np
 from ao.products import PairProducts
 from ao.ri import bvk_mesh
 from symbasis.exchange import project_exchange
+from symbasis.factorized import FactorizedExchange
 from symbasis.grid import DensityMap, GridOrbits
 from symbasis.invariant import InvariantDensityMap
 
@@ -15,7 +16,7 @@ class SCFIntegrals:
     """Fixed-geometry maps. Both operators consume the same packed density."""
     mapping: InvariantDensityMap
     grid: DensityMap | None
-    kernel: np.ndarray | None
+    kernel: np.ndarray | FactorizedExchange | None
     gamma: bool
 
     def _potential(self, vector):
@@ -30,6 +31,8 @@ class SCFIntegrals:
         return self.grid.density(p).real.reshape(-1, *mesh[1:])
 
     def exchange(self, p):
+        if isinstance(self.kernel, FactorizedExchange):
+            return self._potential(self.kernel.apply(self.mapping, p))[None]
         return self._potential(self.kernel @ p)[None]
 
 
@@ -43,26 +46,30 @@ def _exchange(orbitals, options, mapping, frame, partner, required_grid):
         if options.exchange == "auto":
             return None
         raise
-    size = 16*mapping.size**2
-    # RI half transforms are released before sampling the grid. Only the
-    # final exchange matrix must fit alongside the required grid data.
+    size = frame.nbytes if options.factorized else 16*mapping.size**2
+    # Matrix mode releases the RI half transforms before sampling the grid.
+    # Factorized mode retains them instead of the projected matrix.
     if not options.fits(size+required_grid):
         return None
     products = PairProducts.fit(g.lattice, g.sites, g.species, g.orbitals, sym.k, sym.weights,
                                 np.diff(orbitals.offsets), frame, g.ri, g.thresholds, comm,
-                                options.limit-size)
+                                options.limit-size-(required_grid if options.factorized else 0))
     if products is None:
-        if options.exchange == "matrix":
+        if options.require_exchange:
             raise MemoryError("RI half transforms exceed symmetry_memory_mib")
         return None
     # P is spin summed. The shared direct kernel is unsigned, in Hartree.
     scale = -2*g.alpha/(g.degeneracy*len(sym.k))
+    if options.factorized:
+        action = FactorizedExchange(products, mapping.operations, partner, slice(None), slice(None), scale, comm)
+        action.nbytes += frame.nbytes  # Owned by this SCF cache, unlike LR/DFPT's KS frame.
+        return action
     return project_exchange(products, mapping.operations, partner, slice(None), slice(None),
                             [mapping], scale, comm)[0]
 
 
 def prepare_integrals(orbitals, options):
-    """Release the common orbital frame and RI half transforms before iterating."""
+    """Plan fixed-geometry exchange and representative-grid caches together."""
     sym = orbitals.sym
     if not options.enabled:
         return None

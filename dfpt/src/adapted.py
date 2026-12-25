@@ -7,6 +7,7 @@ from ao.products import PairProducts
 from linalg import solve_linear
 from symbasis.basis import intertwiners
 from symbasis.exchange import project_exchange
+from symbasis.factorized import FactorizedExchange
 from symbasis.grid import DensityMap, GridOrbits
 from symbasis.group import little_group
 from symbasis.pairs import TransitionMap
@@ -77,7 +78,7 @@ class ResponseBlock:
         self.dimension = self.irrep.shape[-1]
         self.size = 0
         self.windows = []
-        self.grid_map = self.exchange_matrix = None
+        self.grid_map = self.exchange_matrix = self.ri_exchange = None
         chi = []
         for (initial, final, sym), response in zip(space.branches, space.chi):
             if sym.multiplicities[label]:
@@ -103,11 +104,11 @@ class ResponseBlock:
     def apply(self, wave, z):
         """J^H (1 - chi_0 K) J on one partner, with independent grid and RI choices."""
         space = self.space
-        if self.grid_map is None and self.exchange_matrix is None:
+        if self.grid_map is None and self.exchange_matrix is None and self.ri_exchange is None:
             dp = space.unpack(self.expand(z))
             return z - self.project(space.pack(wave.induced_response(dp)))
 
-        native_exchange = wave.g.alpha and self.exchange_matrix is None
+        native_exchange = wave.g.alpha and self.exchange_matrix is None and self.ri_exchange is None
         if self.grid_map is None or native_exchange:
             dp = space.unpack(self.expand(z))
         if self.grid_map is None:
@@ -121,6 +122,8 @@ class ResponseBlock:
             y += self.project(space.potential(wave.exchange.induced(dp)))
         elif self.exchange_matrix is not None:
             y += self.exchange_matrix @ z
+        elif self.ri_exchange is not None:
+            y += self.ri_exchange.apply(self, z)
         return z - self.chi*y
 
     def solve(self, wave, sources, out, tol):
@@ -157,7 +160,9 @@ def _products(wave, peak, grid):
         return None
     # One set of half transforms serves every irrep. Even an optional
     # exchange cache must leave room for every explicitly requested grid.
-    required = max(grid, max(peak) if options.exchange == "matrix" else min(peak))
+    required = grid
+    if not options.factorized:
+        required = max(required, max(peak) if options.exchange == "matrix" else min(peak))
     if not options.fits(required):
         return None
     exchange = wave.exchange
@@ -165,7 +170,7 @@ def _products(wave, peak, grid):
                                         exchange.primitive_blocks(exchange.exx.c),
                                         exchange.primitive_blocks(exchange.exx.v),
                                         options.limit-required)
-    if products is None and options.exchange == "matrix":
+    if products is None and options.require_exchange:
         raise MemoryError("RI half transforms exceed symmetry_memory_mib")
     return products
 
@@ -191,12 +196,18 @@ def prepared_blocks(wave, blocks):
     products = _products(wave, peak, max(grid))
     shared = products.nbytes if products is not None else 0
     full = slice(None)
+    scale = -2*g.alpha/(g.channels[0].degeneracy*len(g.k))
+    action = None
+    if options.factorized:
+        action = FactorizedExchange(products, wave.response_space.operations, wave.partner, full, full, scale, None)
+        shared = action.nbytes
     for block, cost, (samples, table) in zip(blocks, peak, storage):
         reserved = shared
-        if products is not None and shared+cost <= options.limit:
+        if action is not None:
+            block.ri_exchange = action
+        elif products is not None and shared+cost <= options.limit:
             if shared+cost+samples > options.limit:
                 psi = None
-            scale = -2*g.alpha/(g.channels[0].degeneracy*len(g.k))
             block.exchange_matrix = project_exchange(products, block.space.operations, wave.partner,
                                                       full, full, [block], scale, None)[0]
             reserved += block.exchange_matrix.nbytes
@@ -208,7 +219,7 @@ def prepared_blocks(wave, blocks):
         try:
             yield block
         finally:
-            block.grid_map = block.exchange_matrix = None
+            block.grid_map = block.exchange_matrix = block.ri_exchange = None
 
 
 def screen(wave, directions, rhs, tol):
@@ -222,7 +233,8 @@ def screen(wave, directions, rhs, tol):
     for block in prepared_blocks(wave, space.blocks(directions)):
         n = block.solve(wave, sources, out, tol)
         grids.append(block.grid_map.mode if block.grid_map is not None else "ao")
-        exchanges.append("matrix" if block.exchange_matrix is not None else "ao")
+        exchanges.append(wave.integrals.exchange if block.ri_exchange is not None else
+                         "matrix" if block.exchange_matrix is not None else "ao")
         labels.append(block.label)
         sizes.append(block.size)
         nrhs.append(block.mix.shape[1])
