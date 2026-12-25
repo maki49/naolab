@@ -73,3 +73,12 @@ class FactorizedExchange:
             from mpi4py import MPI
             self.comm.Allreduce(MPI.IN_PLACE, out)
         return out
+
+
+def factorized_exchange(options, products, operations, partner, holes, electrons, scale, comm, reserved):
+    """One operator for all requested irreps at the same Q and in the same band gauge."""
+    args = products, operations, partner, holes, electrons, scale, comm
+    if options.exchange == "ri-aux":
+        from .auxiliary import AuxiliaryExchange
+        return AuxiliaryExchange(*args, max_bytes=options.limit-reserved)
+    return FactorizedExchange(*args)

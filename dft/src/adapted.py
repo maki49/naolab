@@ -6,7 +6,7 @@ import numpy as np
 from ao.products import PairProducts
 from ao.ri import bvk_mesh
 from symbasis.exchange import project_exchange
-from symbasis.factorized import FactorizedExchange
+from symbasis.factorized import FactorizedExchange, factorized_exchange
 from symbasis.grid import DensityMap, GridOrbits
 from symbasis.invariant import InvariantDensityMap
 
@@ -61,7 +61,8 @@ def _exchange(orbitals, options, mapping, frame, partner, required_grid):
     # P is spin summed. The shared direct kernel is unsigned, in Hartree.
     scale = -2*g.alpha/(g.degeneracy*len(sym.k))
     if options.factorized:
-        action = FactorizedExchange(products, mapping.operations, partner, slice(None), slice(None), scale, comm)
+        action = factorized_exchange(options, products, mapping.operations, partner, slice(None),
+                                     slice(None), scale, comm, required_grid+frame.nbytes)
         action.nbytes += frame.nbytes  # Owned by this SCF cache, unlike LR/DFPT's KS frame.
         return action
     return project_exchange(products, mapping.operations, partner, slice(None), slice(None),

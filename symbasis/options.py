@@ -4,7 +4,7 @@ from operator import index
 
 
 GRID = ("ao", "auto", "table", "orbitals")
-EXCHANGE = ("ao", "auto", "matrix", "ri")
+EXCHANGE = ("ao", "auto", "matrix", "ri", "ri-aux")
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ class Integrals:
 
     @property
     def factorized(self):
-        return self.exchange == "ri"
+        return self.exchange in ("ri", "ri-aux")
 
     @property
     def require_exchange(self):

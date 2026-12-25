@@ -7,7 +7,7 @@ from ao.products import PairProducts
 from linalg import solve_linear
 from symbasis.basis import intertwiners
 from symbasis.exchange import project_exchange
-from symbasis.factorized import FactorizedExchange
+from symbasis.factorized import factorized_exchange
 from symbasis.grid import DensityMap, GridOrbits
 from symbasis.group import little_group
 from symbasis.pairs import TransitionMap
@@ -166,10 +166,11 @@ def _products(wave, peak, grid):
     if not options.fits(required):
         return None
     exchange = wave.exchange
-    products = PairProducts.from_blocks(g.period, g.k, np.diff(g.ints.offsets), g.c,
-                                        exchange.primitive_blocks(exchange.exx.c),
-                                        exchange.primitive_blocks(exchange.exx.v),
-                                        options.limit-required)
+    labels = exchange.exx.auxiliary
+    products = PairProducts.from_blocks(
+        g.period, g.k, np.diff(g.ints.offsets), g.c,
+        exchange.primitive_blocks(exchange.exx.c), exchange.primitive_blocks(exchange.exx.v),
+        options.limit-required, auxiliary=None if labels is None else labels[:len(g.sites)])
     if products is None and options.require_exchange:
         raise MemoryError("RI half transforms exceed symmetry_memory_mib")
     return products
@@ -199,7 +200,8 @@ def prepared_blocks(wave, blocks):
     scale = -2*g.alpha/(g.channels[0].degeneracy*len(g.k))
     action = None
     if options.factorized:
-        action = FactorizedExchange(products, wave.response_space.operations, wave.partner, full, full, scale, None)
+        action = factorized_exchange(options, products, wave.response_space.operations, wave.partner,
+                                     slice(0, g.no), slice(g.no, g.c.shape[-1]), scale, None, max(grid))
         shared = action.nbytes
     for block, cost, (samples, table) in zip(blocks, peak, storage):
         reserved = shared

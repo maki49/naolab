@@ -183,7 +183,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     symmetry_basis uses the unitary little group inside each scalar representative.
     It selects symmetry=1 when no symmetry override is given.
     symmetry_grid ("table", "orbitals", "auto") and symmetry_exchange
-    ("matrix", "ri", "auto") imply symmetry_basis. Both default to "ao".
+    ("matrix", "ri", "ri-aux", "auto") imply symmetry_basis. Both default to "ao".
     Auto modes use symmetry_memory_mib per rank for projected integrals.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """

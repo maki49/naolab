@@ -152,9 +152,18 @@ class HybridScreening(unittest.TestCase):
                 exact = z-b.project(space.pack(wave.induced_response(dp)))
                 np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
 
+    def test_auxiliary_exchange(self):
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        self.check_factorized("ri-aux")
+
     def test_factorized_exchange(self):
+        self.check_factorized("ri")
+
+    def check_factorized(self, mode):
         q = [1/3, 0., 0.]
-        wave = WaveVector(self.g, q, symmetry_grid="table", symmetry_exchange="ri")
+        wave = WaveVector(self.g, q, symmetry_grid="table", symmetry_exchange=mode)
         space = wave.response_space
         with patch("ao.products.PairProducts.direct", side_effect=AssertionError):
             for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
@@ -166,7 +175,7 @@ class HybridScreening(unittest.TestCase):
                 self.assertIsNone(b.exchange_matrix)
             result = wave.solve(0, 0)
         compare(result, WaveVector(self.g, q).solve(0, 0))
-        self.assertEqual(set(wave.symmetry_info["symmetry_exchange"]), {"ri"})
+        self.assertEqual(set(wave.symmetry_info["symmetry_exchange"]), {mode})
 
     def test_exchange_budget(self):
         # Simulate RI factors which are too large even for the smallest block.

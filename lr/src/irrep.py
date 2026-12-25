@@ -6,7 +6,7 @@ import numpy as np
 from lr.parallel import root_call
 from lr.solvers import casida_roots
 from symbasis.exchange import project_exchange
-from symbasis.factorized import FactorizedExchange
+from symbasis.factorized import factorized_exchange
 from symbasis.grid import DensityMap
 from symbasis.pairs import TransitionMap
 
@@ -103,8 +103,8 @@ def _prepared_blocks(blocks):
             products = s.exchange.pair_products(s.occ, s.virt, options.limit-largest_grid)
             if products is None:
                 raise MemoryError("RI half transforms exceed symmetry_memory_mib")
-            action = FactorizedExchange(products, s.symmetry.operations, s.partner, slice(0, no),
-                                        slice(no, no+nv), -2*s.alpha/nk, s.g.comm)
+            action = factorized_exchange(options, products, s.symmetry.operations, s.partner, slice(0, no),
+                                         slice(no, no+nv), -2*s.alpha/nk, s.g.comm, largest_grid)
             for block in blocks:
                 block.ri_exchange = action
                 block._reserved = action.nbytes

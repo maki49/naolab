@@ -21,12 +21,14 @@ class PairProducts:
     def fit(cls, lattice, sites, species, files, k, weights, counts, coeff, options,
             thresholds, comm, max_bytes):
         mesh = bvk_mesh(k, weights)
-        cs, vs = fit_periodic(lattice, sites, species, files, mesh, options, comm)[:2]
+        cs, vs, _, _, labels = fit_periodic(lattice, sites, species, files, mesh, options, comm,
+                                            return_auxiliary=True)
         return cls.from_blocks(mesh, k, counts, coeff, cs, vs, max_bytes,
-                               thresholds=thresholds, comm=comm)
+                               thresholds=thresholds, comm=comm, auxiliary=labels)
 
     @classmethod
-    def from_blocks(cls, mesh, k, counts, coeff, cs, vs, max_bytes, *, thresholds=None, comm=None):
+    def from_blocks(cls, mesh, k, counts, coeff, cs, vs, max_bytes, *, thresholds=None, comm=None,
+                    auxiliary=None):
         """Reuse folded RI blocks. Omit thresholds only for already screened tensors."""
         aux = {i: c.shape[0] for (i, j, r), c in cs.items() if i == j and not any(r)}
         if comm is not None and comm.size > 1:
@@ -35,7 +37,9 @@ class PairProducts:
         size = 16*len(k)*(sum(aux)**2 + int(np.dot(aux, counts))*coeff.shape[-1])
         if size > max_bytes:
             return None
-        return cls(mesh, k, counts, aux, coeff, cs, vs, thresholds, comm)
+        result = cls(mesh, k, counts, aux, coeff, cs, vs, thresholds, comm)
+        result.auxiliary = auxiliary
+        return result
 
     def __init__(self, mesh, k, counts, aux, coeff, cs, vs, thresholds, comm):
         self.mesh = mesh
@@ -62,8 +66,12 @@ class PairProducts:
         self.vq = np.fft.ifftn(vq, axes=(0, 1, 2), norm="forward")
         self.nbytes = self.vq.nbytes + sum(x.nbytes for x in self.half)
 
-    def vertex(self, k, l, bands, other=None, *, rows=None):
-        """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows."""
+    def vertex(self, k, l, bands, other=None, *, rows=None, rotations=None):
+        """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows.
+
+        Apply any band rotations on the atom-local halves once, before
+        combining the two centres or splitting the auxiliary channels.
+        """
         if other is None:
             other = bands
         start, stop = (0, self.naux) if rows is None else (rows.start, rows.stop)
@@ -74,10 +82,14 @@ class PairProducts:
             if lo >= hi:
                 continue
             part = slice(lo-aux.start, hi-aux.start)
-            left = self.coeff[k, u, bands].conj().T
-            right = self.coeff[l, u, other]
-            backward = half[k, part, :, bands].conj().swapaxes(1, 2)
-            result[lo-start:hi-start] = left @ half[l, part, :, other] + backward @ right
+            left, right = self.coeff[k, u, bands], self.coeff[l, u, other]
+            x, y = half[k, part, :, bands], half[l, part, :, other]
+            if rotations is not None:
+                a, b = rotations
+                left, right = left @ a, right @ b
+                x = (x.reshape(-1, len(a)) @ a).reshape(x.shape)
+                y = (y.reshape(-1, len(b)) @ b).reshape(y.shape)
+            result[lo-start:hi-start] = left.conj().T @ y + x.conj().swapaxes(1, 2) @ right
         return result.reshape(stop-start, -1)
 
     def factors(self, k, l, K, L, h, j, e, b, *, strip_bytes=32 << 20):

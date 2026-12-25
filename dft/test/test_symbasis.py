@@ -116,6 +116,59 @@ class AdaptedSCF(unittest.TestCase):
                     run_scf(case, symmetry_exchange="ri")
 
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_auxiliary_selection_and_exchange(self):
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        from dft.src.adapted import prepare_integrals
+        from dft.src.inputs import System
+        from dft.src.scf import _Orbitals
+        from lr.domain import GridDomain
+        from lr.parallel import get_comm
+        from symbasis.options import Integrals
+        from symbasis.auxiliary import _Vertex, _auxiliary_operations
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            g, comm = System(case), get_comm()
+            g.symmetry = 1
+            domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
+            orb = _Orbitals(g, domain, comm, "cpu", symmetry_basis=True)
+            aux = prepare_integrals(orb, Integrals(exchange="ri-aux"))
+            ref = prepare_integrals(orb, Integrals(exchange="matrix"))
+            op, mapping = aux.kernel, aux.mapping
+            rng = np.random.default_rng(300)
+            z = rng.normal(size=mapping.size)+1j*rng.normal(size=mapping.size)
+            np.testing.assert_allclose(op.apply(mapping, z), ref.kernel @ z, atol=2.e-10, rtol=0.)
+            # Independently rotate ALL vertices before screening. Test zero
+            # blocks, including nonsymmorphic phases at the zone boundary.
+            products = op.products
+            full = slice(None)
+            missing = 0
+            for k, l in ((0, 0), (0, 1), (1, 2)):
+                a, b = op._frame(k, full), op._frame(l, full)
+                order = np.count_nonzero(op.stabilizers[:, k] & op.stabilizers[:, l])
+                q = tuple((products.indices[l]-products.indices[k]) % products.mesh)
+                raw = products.vertex(k, l, full)
+                tiled = _Vertex(products, k, l, full, full, a, b, width=3)
+                for channel in op.channels[q]:
+                    allowed = a.allowed(b, channel.character, order)
+                    v = (channel.z.conj().T @ raw).reshape(-1, len(a.z), len(b.z))
+                    projected = a.z.conj().T @ v @ b.z
+                    for i, j, data in tiled.project(channel.z, allowed):
+                        np.testing.assert_allclose(data, projected[:, i, j], atol=2.e-11, rtol=0.)
+                    for i in a.slices:
+                        for j in b.slices:
+                            if (i, j) not in allowed:
+                                missing += 1
+                                np.testing.assert_allclose(projected[:, i, j], 0., atol=1.e-9, rtol=0.)
+            self.assertGreater(missing, 0)
+            products.auxiliary = None
+            with self.assertRaisesRegex(RuntimeError, "auxiliary_indices"):
+                list(_auxiliary_operations(mapping.operations, products))
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_random_hermitian_and_time_reversal(self):
         from dft.src.adapted import prepare_integrals
         from dft.src.exchange import Fock
@@ -150,6 +203,11 @@ class AdaptedSCF(unittest.TestCase):
             p = mapping.pack_density(dm)
             np.testing.assert_allclose(mapping.project(mapping.partners(p)), p, atol=1.e-12)
             np.testing.assert_allclose(projected.exchange(p), reference, atol=3.e-10, rtol=0.)
+            from pyabacus.ModuleRI import RIIntegrator
+            if hasattr(RIIntegrator, "auxiliary_indices"):
+                streamed = prepare_integrals(orb, Integrals(exchange="ri-aux"))
+                self.assertFalse(streamed.kernel.channels)
+                np.testing.assert_allclose(streamed.exchange(p), reference, atol=3.e-10, rtol=0.)
             np.testing.assert_allclose(projected.project(v), potential, atol=3.e-10, rtol=0.)
             charge = projected.density(p)
             trace = np.einsum("k,kij,kji->", g.weights, dm, potential).real

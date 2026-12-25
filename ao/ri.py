@@ -50,12 +50,14 @@ def atom_rows(natoms, comm):
 
 
 def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False,
-                 rows=None, period=None):
+                 rows=None, period=None, return_auxiliary=False):
     """Fit and fold one first-atom row at a time, before any screening.
 
     repeat sets the Spencer volume. The contraction period defaults to repeat
     and doubles on half-shifted axes. Derivatives are for relative atomic
     displacements, not strain (which needs the original image vectors).
+    return_auxiliary appends the labels of each primitive atom or None
+    for builds without the RI auxiliary index interface.
     """
     from pyabacus.ModuleRI import RIIntegrator
 
@@ -82,6 +84,14 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
 
     for i in rows:
         add_row(i)
+    if return_auxiliary:
+        # Read from the actual fit, including extra files and post-PCA filtering.
+        # Older pyabacus wheels remain usable without auxiliary symmetry.
+        labels = None
+        if hasattr(ri, "auxiliary_indices"):
+            by_type = {it: ri.auxiliary_indices(it) for it in set(species)}
+            labels = tuple(by_type[it] for it in species)
+        return cs, vs, dc, dv, labels
     return cs, vs, dc, dv
 
 

@@ -19,8 +19,9 @@ class Fock:
         self.offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in species])
         self.period = bvk_mesh(k, np.full(len(k), 1/len(k)))
         self.rows = range(len(sites))
-        cs, vs, dc, dv = fit_periodic(lattice, sites, species, g.orbitals, self.period, g.ri,
-                                       None, derivatives=derivatives, rows=self.rows)
+        cs, vs, dc, dv, self.auxiliary = fit_periodic(
+            lattice, sites, species, g.orbitals, self.period, g.ri, None,
+            derivatives=derivatives, rows=self.rows, return_auxiliary=True)
         inp = g.exchange_input
         ct, vt = float(inp["exx_c_threshold"]), float(inp["exx_v_threshold"])
         self.c = _screen(cs, ct)

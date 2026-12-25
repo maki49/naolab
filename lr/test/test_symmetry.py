@@ -193,10 +193,19 @@ class PartnerExchange(unittest.TestCase):
                 lhs = self.g.domain.sum(np.vdot(b.grid_map.density(z), v))*self.g.dv
                 np.testing.assert_allclose(lhs, np.vdot(z, b.grid_map.project(v)), atol=2e-12, rtol=0)
 
+    def test_auxiliary_exchange(self):
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        self.check_factorized("ri-aux")
+
     def test_factorized_exchange(self):
+        self.check_factorized("ri")
+
+    def check_factorized(self, mode):
         rng = np.random.default_rng(802)
         for q, label in (([0., 0., 0.], 8), ([.5, .5, 0.], 0)):
-            s = FiniteQTDA(self.g, q, symmetry_exchange="ri", symmetry_grid="orbitals")
+            s = FiniteQTDA(self.g, q, symmetry_exchange=mode, symmetry_grid="orbitals")
             b = s.irrep(label)
             for _ in range(2):
                 z = rng.normal(size=b.size)+1j*rng.normal(size=b.size)
@@ -207,6 +216,17 @@ class PartnerExchange(unittest.TestCase):
                     np.testing.assert_allclose(b.apply(z), ref, atol=2.e-11, rtol=0.)
                 self.assertIsNone(b.exchange_matrix)
                 self.assertIs(b.ri_exchange.products, s.exchange.products)
+
+    def test_auxiliary_budget(self):
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        from symbasis.factorized import factorized_exchange
+        s = FiniteQTDA(self.g, [.5, .5, 0.], symmetry_exchange="ri-aux")
+        p = s.exchange.pair_products(s.occ, s.virt, s.integrals.limit)
+        with self.assertRaisesRegex(MemoryError, "symmetry blocks"):
+            factorized_exchange(s.integrals, p, s.symmetry.operations, s.partner, s.occ, s.virt,
+                                -2*s.alpha/len(s.g.k), s.g.comm, s.integrals.limit-p.nbytes)
 
     def test_projected_batch_and_grid_fallback(self):
         from symbasis.options import Integrals
