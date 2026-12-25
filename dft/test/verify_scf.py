@@ -18,6 +18,21 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = ("h2", "water", "si")
 
 
+def si_input(case, *, hybrid=False, nbands=8):
+    """Diamond Si for paired DFT/LR symmetry tests. Use a full Gamma mesh for exchange."""
+    si = ROOT/"dft/examples/si"
+    inp = (si/"INPUT").read_text().replace("../../../tests/PP_ORB", str(ROOT/"tests/PP_ORB"))
+    kpt = (si/"KPT").read_text()
+    if hybrid:
+        inp = inp.replace("functional pbe", "functional pbe0")
+        ddh = (ROOT/"dfpt/examples/h2-ddh/INPUT").read_text().splitlines(keepends=True)
+        inp += "".join(line for line in ddh if line.startswith("exx_"))
+        kpt = kpt.replace("MP", "Gamma")
+    (case/"INPUT").write_text(inp.replace("nbands 8", f"nbands {nbands}"))
+    (case/"KPT").write_text(kpt)
+    (case/"STRU").write_bytes((si/"STRU").read_bytes())
+
+
 def prepare(case, name, pp_orb=None, *, forces=False):
     """Create inputs only. Reference output lives in a separate directory."""
     case.mkdir(parents=True)

@@ -19,8 +19,9 @@ class Fock:
         self.offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in species])
         self.period = bvk_mesh(k, np.full(len(k), 1/len(k)))
         self.rows = range(len(sites))
-        cs, vs, dc, dv = fit_periodic(lattice, sites, species, g.orbitals, self.period, g.ri,
-                                       None, derivatives=derivatives, rows=self.rows)
+        cs, vs, dc, dv, self.auxiliary = fit_periodic(
+            lattice, sites, species, g.orbitals, self.period, g.ri, None,
+            derivatives=derivatives, rows=self.rows, return_auxiliary=True)
         inp = g.exchange_input
         ct, vt = float(inp["exx_c_threshold"]), float(inp["exx_v_threshold"])
         self.c = _screen(cs, ct)
@@ -156,6 +157,19 @@ class ExchangeResponse(Supercell):
     def induced(self, dp):
         p = len(self.super_k)*self.fold(dp, self.partner)
         return self.unfold(self.exx.apply(p), self.partner)
+
+    def primitive_blocks(self, blocks):
+        """View the first primitive rows of a screened C or V on the full BvK mesh."""
+        nat = len(self.g.sites)
+        if len(self.cells) == 1:
+            return blocks
+        out = {}
+        for (i, b, r), tensor in blocks.items():
+            if i < nat:
+                cell, j = divmod(b, nat)
+                # R_prim = cell inside the q supercell + repeat * R_super.
+                out[i, j, tuple(self.cells[cell]+self.repeat*r)] = tensor
+        return out
 
     def real_induced(self, dp):
         """For real-space GMRES only. The folded single-spin input is real by construction."""

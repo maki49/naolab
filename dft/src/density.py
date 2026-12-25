@@ -47,12 +47,17 @@ class Density:
         g, grid = orbitals.g, orbitals.grid
         self.p, self.blocks = None, []
         self.kdm = []
+        self.reduced = None
+
+        def pack(component):
+            if orbitals.gamma:
+                return pack_density(grid, component[0].real, orbitals.offsets)
+            return pack_density(grid, component, orbitals.offsets, kpoints=g.k)
 
         def contract(component):
             if orbitals.gamma and not g.cal_force:
-                return density(grid, component[0], symmetric=True)
-            packed = (pack_density(grid, component[0], orbitals.offsets) if orbitals.gamma else
-                      pack_density(grid, component, orbitals.offsets, kpoints=g.k))
+                return density(grid, component[0].real, symmetric=True)
+            packed = pack(component)
             if g.cal_force:
                 self.blocks.append(packed)
             return density(grid, packed, symmetric=True, packed=True)
@@ -60,19 +65,29 @@ class Density:
         fields = []
         for c, f in zip(coeff, occupation):
             dm = weighted_matrix(c, f, g.weights)
-            if g.alpha:
-                self.kdm.append(dm/g.weights[:, None, None])
+            if g.alpha or orbitals.integrals is not None:
+                unweighted = dm/g.weights[:, None, None]
+                if g.alpha:
+                    self.kdm.append(unweighted)
+                if orbitals.integrals is not None:
+                    self.reduced = orbitals.integrals.mapping.pack_density(unweighted)
             if g.cal_force and not orbitals.comm.rank:
                 # Only the owner of the two-centre tables needs P(k).
                 self.p = dm if self.p is None else self.p+dm
             if g.spinor:
                 fields.extend(map(contract, pauli_components(dm)))
             else:
-                rho = contract(dm)
+                if orbitals.cached_grid:
+                    rho = orbitals.integrals.density(self.reduced)
+                    if g.cal_force:
+                        # ground_forces consumes this only for the converged iterate.
+                        self.blocks = map(pack, (dm,))
+                else:
+                    rho = contract(dm)
                 ne = g.weights @ f.sum(axis=1)
                 fields.append(normalize(rho, ne, grid.grid_weight, orbitals.domain) if ne else rho)
         self.fields = np.array(fields)
-        if orbitals.sym:
+        if orbitals.sym and not orbitals.cached_grid:
             self.fields = orbitals.sym.fields(self.fields)
         if g.spinor:
             if not g.noncolin:

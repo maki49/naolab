@@ -8,6 +8,49 @@
 
 `nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
 
+## 有向交换输出块的对称性约化
+
+闭壳层杂化计算可选 `sector = FiniteQTDA.from_scf(state, q, exx_symmetry=True)`，命令行对应 `--exx-symmetry`。需要带 `symmetry` 依赖的 stateid。程序用 SCF 的轨道系数、重叠矩阵及原子和网格信息在内存中计算缝合矩阵，`sector.symmetry.irreps` 同时给出与操作顺序对齐的小表示。选带窗口需要保留完整的对称伙伴。
+
+- `sector.apply(x)` 使用使当前振幅只差一个相位的操作。固定 $Q$ 的原胞平移对任意输入成立，在有限 $Q$ 的展开晶胞中只需收缩左端位于参考原胞的输出块。
+- `sector.apply_block(X)` 接受形状为 `(ntrans, ncolumns)` 的一批向量，保留使这批向量张成的空间封闭的操作。实际使用振幅检验封闭性，无需预先给它们指定不可约表示。一般的单个试探向量在 $Q=0$ 可能没有可省的块。
+- LibRI 仍接收完整的有向密度。实部和虚部收缩后合并，按相位、原子轨道旋转和列混合恢复其余输出。可在调用后查看 `len(sector.exchange_stars.sectors)` 和 `sector.exchange_stars.count` 比较代表块数与总块数。
+
+## 按 $Q$ 小群的不可约表示求解
+
+在闭壳层标量计算中，`sector.solve(nroots, symmetry=True)` 对所有非空表示分别求低根，按能量合并。只求部分表示时使用 `sector.solve(nroots, irreps=[...])`。命令行分别为 `--symmetry` 和 `--irreps`，均可配合迭代或直接对角化。默认仍在完整跃迁空间求解。
+
+```python
+from lr.finite_q import FiniteQTDA
+
+sector = FiniteQTDA.from_scf(state, q)
+sym = sector.symmetry
+for j, (D, m) in enumerate(zip(sym.irreps, sym.multiplicities)):
+    print(j, D.shape[-1], m)  # local index, partner dimension, block size
+roots = sector.solve(6, symmetry=True)
+print(roots.energies_ry, roots.irrep_indices)
+```
+
+编号从 0 开始，对应当前加权 $k$ 网格、FFT 网格和 $Q$ 共同允许的幺正操作。每个 `D[g]` 对应 `sym.operations[g]`，包含分数平移的相位。不同结构、网格和 $Q$ 下应重新核对编号。带窗口若截断了 KS 对称伙伴，程序会拒绝约化。可用 `roots.analyze()` 进一步分析恢复后的物理态。
+
+[局部基和矩阵作用](src/irrep.py)按每条 $k$ 轨道的稳定子投影构造独立基，全部代表点一起参与求解。对维数 $d_\lambda$、重数 $m_\lambda$ 的表示，求解器仅迭代长度为 $m_\lambda$ 的向量 $z$。每次作用按需展开一个伙伴，调用完整的 AO 计算，再按整条轨道回投。只保存局部稀疏基和缝合矩阵。可用 `sector.irrep(j)` 单独调用 `expand(z)`、`project(x)`、`apply(z)` 和 `partners(z)`。
+
+`nroots` 按所选表示中的物理态计数。最后一根所在的 $d_\lambda$ 重态会完整返回，实际根数可能多于请求值。跨表示的偶然简并需要另行检查。输出振幅恢复到原始 KS 规范，NPZ 的 `irrep_indices` 逐根标记表示。约化时 `residuals_ry` 为求解块内的残差，调用 `roots.full_residuals()` 可对每一列用未筛选的完整算符独立复核，MPI 时需要所有进程参加。若只需很少的根，遍历所有表示的代价可能高于直接迭代完整空间。
+
+### 在约化求解器中筛选 EXX 输出
+
+同时启用 `symmetry=True` 和 `exx_symmetry=True` 时，求解器直接复用已知的 $D^\lambda(g)$。若 $\mathcal U_g\mathbb X=\mathbb X D^\lambda(g)$，恢复目标列所需的伙伴系数就是 $D^\lambda(g)^\dagger e_0$。需要多列时只对交换分支提供同一 $z$ 的伙伴，格点响应和回投仍只处理第 0 列。
+
+- 默认策略先检查保持第 0 列方向的子群 $H=\{g:D^\lambda(g)e_0\propto e_0\}$。若 $[G_Q:H]=d_\lambda$，每个完整轨道至多分成 $d_\lambda$ 条子群轨道，单列收缩的总输出块数不会更多。此时只用一列。其余情况用全部伙伴。一维表示用一列即可利用整个 $G_Q$。
+- 指定 `exx_symmetry="partners"` 可强制使用所有伙伴和完整小群，比较两条路径。单独对任意振幅调用 `apply` 或 `apply_block` 时仍按实际输入判断封闭性。代表块数以一列为单位，评估工作量还应乘以实际收缩列数。
+
+```bash
+.venv/bin/python -m lr.finite_q h2-ddh.npz --q 0 0 0 --symmetry --exx-symmetry --nroots 3
+.venv/bin/python -m lr.finite_q h2-ddh.npz --q 0 0 0 --symmetry --exx-symmetry partners --nroots 3
+```
+
+[回归测试](test/test_symmetry.py)用金刚石结构 Si 的 $2^3$ 含 Γ 网格检查多维表示。在 $Q=(1/2,1/2,0)$，完整小群把 128 个有向块约化到每个伙伴 6 块，双重态共收缩 12 块。该算例的单列路径按表示需要 7 或 9 块。两种路径都用未筛选的算符核对。
+
 ## 为 STE 准备未畸变晶格的激子基
 
 每个 $Q$ 可独立选取根数。默认 `roots = sector.solve(nroots)` 迭代求低根，`sector.solve(nroots, solver="direct")` 对显式矩阵直接对角化。需要完整谱时传 `nroots=sector.gaps.size`。两条路径返回相同布局的能量、振幅和残差，都不会生成原子导数或求 Z 方程。命令行可以直接保存给 STE 使用的振幅。
@@ -145,3 +188,31 @@ OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m lr.test.verify_finite_q --wor
 ```
 
 PBE0 使用 v3.11.0-beta13 本地构建，其他五种核使用 v3.11.0-beta14。双进程通过相同对照。另一项解析平面波回归检验非零 $q$ 的 Coulomb 首项、跨区折回和独立轨道相位。内存接口的回归对占据/空轨道和二维简并根同时施加复数规范变换，并逐操作核对特征标。[相位与内存接口回归](test/test_finite_q.py)
+
+## 在小表示中缓存交换
+
+闭壳层杂化 TDA 可选 `--symmetry-exchange matrix`，也可以用 [`--symmetry-exchange ri` 或 `ri-aux`](../symbasis/README.md) 保留半变换并按需收缩。该选项启用小表示求解，可结合 `--irreps` 指定块。默认 `ao` 保留逐次 AO 收缩，`auto` 在预算足够时缓存，否则使用既有路径。Python 入口为 `FiniteQTDA(..., symmetry_exchange="matrix")`。普通 `apply` 和 `full_residuals()` 保留独立的 AO 检查能力。
+
+在完整等权的 Γ 中心网格上，按原胞拟合 RI，半变换在同一基态和带窗口下跨 $Q$ 复用。按 $(k,l)$ 同时变换的轨道分批投影，先对全部伙伴取迹，再用轨道大小和伙伴数加权。已含反序对的轨道只计算一次。每个 MPI 进程先合并各原子行的半变换，再按动量对分工，最终每个进程持有相同的小矩阵。
+
+`--symmetry-memory-mib`（Python 的 `symmetry_memory_mib`）默认 1024，单位 MiB，按进程限制新增表、半变换及投影列的批大小。显式选择 `table` 或 `orbitals` 时先预留格点空间，再判断自动交换缓存是否可用。跨 $Q$ 共享的半变换若占用了所需空间，会释放并退回 AO 交换。显式要求的矩阵无法放入时报告内存错误。这个预算不包含原生积分器、FFT、求解器和瞬时收缩工作区，实际进程峰值会更高。
+
+## 缓存代表点的格点数据
+
+`--symmetry-grid`（Python 的 `symmetry_grid`）与交换选项独立。两者任一选用非 `ao` 值就按小表示求解。不指定表示时遍历所有非空块。
+
+| 值 | 每个小表示的格点处理 |
+|---|---|
+| `ao` | 默认的 AO 密度与势回投 |
+| `table` | 在格点轨道代表上缓存所有伙伴的跃迁密度表 |
+| `orbitals` | 只缓存代表点上的左右轨道，随试探向量收缩 |
+| `auto` | 按上述内存预算依次尝试表、轨道和 AO 路径 |
+
+两种缓存都用完整 Seitz 操作和跨胞相位恢复原 FFT 网格上的密度。Hartree 和 GGA 仍在原网格上计算，势按恢复操作的伴随累加。MPI 只在本地格点代表上保存表或轨道。示例在给定的小表示中求两根。
+
+```bash
+python -m lr.finite_q scf.npz --q 0 0 0 --irreps 0 --nroots 2 \
+    --symmetry-exchange auto --symmetry-grid auto --symmetry-memory-mib 1024
+```
+
+轨道、格点、基组、KS 规范或带窗口有变化时重新构造基态和响应对象。小表示计算要求标量闭壳层、带窗口在小群下闭合，并安装 stateid 的对称性依赖。

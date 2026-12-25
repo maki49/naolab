@@ -14,7 +14,7 @@ W\tau_i+t=\tau_{p_i}+n_i,\qquad
 k'=(-1)^a W^{-T} k \pmod{\mathbb Z^3}.
 $$
 
-[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。每次迭代用全部操作投影[密度](src/density.py)，包括原子分数平移。MPI 用 `Alltoallv` 在各自的实空间分片间交换格点。最后以极矢量规则平均原子力。
+[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代用全部操作投影[密度](src/density.py)，包括原子分数平移。MPI 用 `Alltoallv` 在各自的实空间分片间交换格点。最后以极矢量规则平均原子力。
 
 [实球谐旋转](../ao/harmonics.py) $O_i(Q)$ 包含所有径向通道。在胞相位约定下，跨胞相位取目标波矢
 
@@ -100,4 +100,57 @@ export MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 I_MPI_PIN=0
 OMP_NUM_THREADS=1 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --basis dzp --repeats 11
 OMP_NUM_THREADS=2 mpiexec -n 2 .venv/bin/python -m dft.test.benchmark_exchange --size 3 --basis dzp --repeats 11
 OMP_NUM_THREADS=4 .venv/bin/python -m dft.test.benchmark_exchange --size 4 --basis dzp --device cuda --repeats 11
+```
+
+## 在代表点内部对角化
+
+`run_scf(case, symmetry_basis=True)` 或 `python -m dft CASE --symmetry-basis` 在标量闭壳层的各代表点上进一步按幺正小群分块。此选项启用空间群对称性，需要 stateid 的小表示依赖。保留普通 AO 路径作为默认。显式指定 `symmetry=0` 或 `-1` 时不能同时要求分块。磁性和 SOC 仍用原路径。
+
+每个原子轨道块按胞相位和实球谐旋转变换。对每个小表示求独立交织映射，再在各自重数空间用 $S$ 的 Cholesky 分解正交化，所有伙伴共用同一变换。每轮 SCF 只解一个伙伴的本征问题，恢复全部伙伴后按能量合并，再截断到所需带数。占据、额外验隙带、混合、力与原有输出顺序共享普通 SCF 实现。输出的 `max_symmetry_block` 为最大重数块维数。简并空间内的轨道规范可以改变，比较密度矩阵或整个子空间。
+
+## 固定几何下复用格点与交换积分
+
+格点和交换可以独立选择。任一项选用非 `ao` 值时自动启用上述单粒子分块。两项都用 `ao` 时，可单独加 `--symmetry-basis` 检验对角化。下面的输入使用完整等权的 Γ 中心网格。
+
+```bash
+python -m dft dfpt/examples/h2-ddh --output scf.npz \
+    --symmetry-grid auto --symmetry-exchange auto --symmetry-memory-mib 1024
+```
+
+| `run_scf` 参数 | 可选值与行为 |
+|---|---|
+| `symmetry_grid` | 默认 `"ao"`。使用 `"table"` 缓存代表格点上的密度表，使用 `"orbitals"` 只保存轨道采样。`"auto"` 依次尝试密度表、轨道采样和 AO |
+| `symmetry_exchange` | 默认 `"ao"`。使用 `"matrix"` 预先构造不变密度空间的交换矩阵，或用 [`"ri"` 或 `"ri-aux"`](../symbasis/README.md) 保留 RI 因子、逐轮收缩。三种方式均需要有精确交换且网格为 Γ 中心等权直积。`"auto"` 在偏移网格或预算不足时沿用 AO 交换 |
+| `symmetry_memory_mib` | 每进程的积分缓存预算，默认 1024 MiB。显式格点请求优先于自动交换。先准备交换，释放 RI 半变换后用剩余空间准备格点。显式指定的缓存超出预算会报错 |
+
+启用缓存选项时，结果中的 `symmetry_grid` 与 `symmetry_exchange` 给出实际选择。有缓存时还会输出 `invariant_density_size`。内存预算涵盖交换矩阵和 RI 半变换，以及轨道采样与密度表。轨道基、稀疏映射、原生积分、FFT、求解器和临时收缩数组另占空间。自动选择只考虑支持范围和内存。小体系、低对称性体系或迭代次数很少时，建表开销可能超过节省的时间。
+
+### 两条路径如何共用 SCF
+
+单粒子分块给出每个幺正星代表 $r$ 上的 $Z_{r\sigma\beta}$，满足 $Z^\dagger S Z=I$。$\sigma$ 标记小表示，$\beta$ 遍历它的 $d_\sigma$ 个伙伴，每个伙伴包含 $m_{r\sigma}$ 个独立列。即使只求部分能带，缓存也用完整的固定 $Z$。令 $P_r=C_r f_r C_r^\dagger$ 含两自旋占据，尚未乘星权重 $\omega_r$。每轮只需打包一次
+
+$$
+p_{r\sigma}=\sqrt{\frac{\omega_r}{d_\sigma}}
+\sum_{\beta} (S_r Z_{r\sigma\beta})^\dagger P_r (S_r Z_{r\sigma\beta}),
+\qquad M=\sum_{r\sigma}m_{r\sigma}^2 .
+$$
+
+[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
+
+$$
+\begin{aligned}
+  p &\xrightarrow{T} \rho_{\rm rep} \xrightarrow{E} \rho
+     \xrightarrow{\rm KS} v_{\rm loc}
+     \xrightarrow{\Delta V\, T^\dagger E^\dagger} y_{\rm loc},\\
+  p &\xrightarrow{K} y_{\rm x}.
+\end{aligned}
+$$
+
+时间反演若联系两个幺正星，在打包密度、还原势时分别处理复共轭和权重。对同一幺正星内的反幺正约束作平均。两个积分分支各自把结果还原为代表点 AO 势。整个 SCF 共用原有的占据、能量、Pulay 混合、残差和结果输出。解析力在收敛后仍调用原 AO 导数，投影交换路径在此时单独拟合带导数的 RI 积分。`exx_backend` 和 `exx_symmetry_realspace` 控制这些原生 AO 计算。
+
+[串行与 MPI 对照](test/test_symbasis.py)覆盖随机厄米矩阵、时间反演、势与密度的伴随关系、Γ 点与偏移网格、部分能带、内存回退、完整 SCF、解析力和输出势。
+
+```bash
+python -m unittest dft.test.test_symbasis
+mpirun -n 2 python -m unittest dft.test.test_symbasis lr.test.test_symmetry
 ```

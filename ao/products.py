@@ -1,0 +1,182 @@
+"""Periodic two-centre RI in an orthonormal orbital frame, in Hartree."""
+import numpy as np
+
+from .ri import bvk_mesh, fit_periodic
+
+
+def _slices(counts):
+    starts = np.cumsum([0, *counts])
+    return tuple(slice(a, b) for a, b in zip(starts, starts[1:]))
+
+
+class CoulombGrid:
+    """Store each pair V(q), V(-q) once, with a common dense read interface."""
+
+    def __init__(self, mesh, blocks):
+        self.mesh, self.blocks = mesh, blocks
+        self.nbytes = sum(v.nbytes for v in blocks.values())
+
+    @classmethod
+    def from_real(cls, values):
+        mesh = np.array(values.shape[:3])
+        # The first mesh axis decides lexicographic order. Transform it with
+        # the real FFT and conjugate to recover the positive Bloch phase.
+        half = np.fft.rfftn(values, axes=(2, 1, 0))
+        blocks = {}
+        for q in np.ndindex(*mesh):
+            opposite = tuple(-np.asarray(q) % mesh)
+            if q <= opposite:
+                blocks[q] = half[q].real.copy() if q == opposite else half[q].conj()
+        return cls(mesh, blocks)
+
+    def __getitem__(self, q):
+        conjugate = q not in self.blocks
+        v = self.blocks[tuple(-np.asarray(q) % self.mesh) if conjugate else q]
+        dense = v if isinstance(v, np.ndarray) else v.toarray()
+        return dense.conj() if conjugate else dense
+
+
+class PairProducts:
+    """Store the translated half of each vertex, never all (k,l) products.
+
+    Each rank fits complete rows of first atoms. Combine the half transforms
+    before multiplying vertices, so auxiliary indices on different ranks
+    contribute to the same matrix element.
+    """
+
+    @classmethod
+    def fit(cls, lattice, sites, species, files, k, weights, counts, coeff, options,
+            thresholds, comm, max_bytes):
+        mesh = bvk_mesh(k, weights)
+        cs, vs, _, _, labels = fit_periodic(lattice, sites, species, files, mesh, options, comm,
+                                            return_auxiliary=True)
+        return cls.from_blocks(mesh, k, counts, coeff, cs, vs, max_bytes,
+                               thresholds=thresholds, comm=comm, auxiliary=labels)
+
+    @classmethod
+    def from_blocks(cls, mesh, k, counts, coeff, cs, vs, max_bytes, *, thresholds=None, comm=None,
+                    auxiliary=None):
+        """Reuse folded RI blocks. Omit thresholds only for already screened tensors."""
+        aux = {i: c.shape[0] for (i, j, r), c in cs.items() if i == j and not any(r)}
+        if comm is not None and comm.size > 1:
+            aux = {i: n for part in comm.allgather(aux) for i, n in part.items()}
+        aux = [aux[i] for i in range(len(counts))]
+        size = 8*len(k)*(sum(aux)**2 + 2*int(np.dot(aux, counts))*coeff.shape[-1])
+        if size > max_bytes:
+            return None
+        result = cls(mesh, k, counts, aux, coeff, cs, vs, thresholds, comm)
+        result.auxiliary = auxiliary
+        return result
+
+    def __init__(self, mesh, k, counts, aux, coeff, cs, vs, thresholds, comm):
+        self.mesh = mesh
+        self.indices = np.rint(k*mesh).astype(int)
+        self.ao = _slices(counts)
+        self.coeff = coeff
+        self.naux = sum(aux)
+        self.aux = slices = _slices(aux)
+        vq = np.zeros((*mesh, self.naux, self.naux))
+        for (i, j, r), v in vs.items():
+            if thresholds is None or np.max(abs(v)) > thresholds['v_threshold']:
+                vq[tuple(r % mesh)][slices[i], slices[j]] += v
+        self.half = [np.zeros((len(k), p, n, coeff.shape[-1]), complex) for p, n in zip(aux, counts)]
+        for (i, j, r), c in cs.items():
+            if thresholds is not None and np.max(abs(c)) <= thresholds['c_threshold']:
+                continue
+            phase = np.exp(2j*np.pi*(k @ r))
+            right = coeff[:, self.ao[j]]*phase[:, None, None]
+            self.half[i] += (c.reshape(-1, c.shape[-1]) @ right).reshape(self.half[i].shape)
+        if comm is not None and comm.size > 1:
+            from mpi4py import MPI
+            for part in [vq, *self.half]:
+                comm.Allreduce(MPI.IN_PLACE, part)
+        self.vq = CoulombGrid.from_real(vq)
+
+    @property
+    def nbytes(self):
+        # A symmetry cache can replace the dense FFT grid with a per-transfer
+        # representation supporting the same vq[q] access for all consumers.
+        return self.vq.nbytes + sum(x.nbytes for x in self.half)
+
+    def transfer(self, k, l):
+        return tuple((self.indices[l]-self.indices[k]) % self.mesh)
+
+    def vertex(self, k, l, bands, other=None, *, rows=None, rotations=None):
+        """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows.
+
+        Apply any band rotations on the atom-local halves once, before
+        combining the two centres or splitting the auxiliary channels.
+        """
+        if other is None:
+            other = bands
+        start, stop = (0, self.naux) if rows is None else (rows.start, rows.stop)
+        result = np.empty((stop-start, self.coeff[k, :, bands].shape[1],
+                           self.coeff[l, :, other].shape[1]), complex)
+        for u, aux, half in zip(self.ao, self.aux, self.half):
+            lo, hi = max(start, aux.start), min(stop, aux.stop)
+            if lo >= hi:
+                continue
+            part = slice(lo-aux.start, hi-aux.start)
+            left, right = self.coeff[k, u, bands], self.coeff[l, u, other]
+            x, y = half[k, part, :, bands], half[l, part, :, other]
+            if rotations is not None:
+                a, b = rotations
+                left, right = left @ a, right @ b
+                x = (x.reshape(-1, len(a)) @ a).reshape(x.shape)
+                y = (y.reshape(-1, len(b)) @ b).reshape(y.shape)
+            result[lo-start:hi-start] = left.conj().T @ y + x.conj().swapaxes(1, 2) @ right
+        return result.reshape(stop-start, -1)
+
+    def factors(self, k, l, K, L, h, j, e, b, *, strip_bytes=32 << 20):
+        """Yield (B_ij^H V, B_ab) with the shared auxiliary axis first.
+
+        Stage the smaller vertex when possible. For large windows tile both
+        indices of V, including all off-diagonal tiles of the Coulomb metric.
+        """
+        ni, nj, na, nb = (self.coeff[0, :, s].shape[1] for s in (h, j, e, b))
+        metric = self.vq[self.transfer(k, l)]
+        swap = ni*nj > na*nb
+        if swap:
+            k, l, K, L, h, j, e, b = K, L, k, l, e, b, h, j
+            metric = metric.T
+        width = max(1, strip_bytes//(16*(ni*nj + na*nb + min(ni*nb, nj*na))))
+        step = max(1, strip_bytes//(16*min(ni*nj, na*nb)))
+
+        def smaller(rows=None):
+            v = self.vertex(k, l, h, j, rows=rows)
+            return v if swap else v.conj()
+
+        cached = smaller() if step >= self.naux else None
+        for start in range(0, self.naux, width):
+            rows = slice(start, min(start+width, self.naux))
+            if cached is not None:
+                first = metric[:, rows].T @ cached
+            else:
+                first = np.zeros((rows.stop-start, min(ni*nj, na*nb)), complex)
+                for i in range(0, self.naux, step):
+                    cols = slice(i, min(i+step, self.naux))
+                    first += metric[cols, rows].T @ smaller(cols)
+            second = self.vertex(K, L, e, b, rows=rows)
+            left, right = (second.conj(), first) if swap else (first, second)
+            yield left.reshape(-1, ni, nj), right.reshape(-1, na, nb)
+
+    def direct(self, k, l, partner, holes, electrons, *, source=None):
+        """Yield (ia,jb) strips, with optional different (j,b) windows for DFPT."""
+        K, L = partner[[k, l]]
+        q = self.transfer(k, l)
+        initial, final = source if source is not None else (holes, electrons)
+        b = self.vertex(k, l, holes, initial)
+        left = b.conj().T @ self.vq[q]
+        same = (k, l) == (K, L) and holes == electrons and initial == final
+        right = b if same else self.vertex(K, L, electrons, final)
+        no = self.coeff[k, :, holes].shape[1]
+        nv = self.coeff[K, :, electrons].shape[1]
+        ni = self.coeff[l, :, initial].shape[1]
+        na = self.coeff[L, :, final].shape[1]
+        # Bound the temporary ij,ab product even for a full DFT orbital frame.
+        width = max(1, (32 << 20)//(16*ni*nv*na))
+        for start in range(0, no, width):
+            stop = min(no, start+width)
+            x = left[start*ni:stop*ni] @ right
+            x = x.reshape(stop-start, ni, nv, na).transpose(0, 2, 1, 3)
+            yield slice(start*nv, stop*nv), x.reshape(-1, ni*na)

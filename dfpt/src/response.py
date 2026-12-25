@@ -7,6 +7,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from bloch import k_partners
 from linalg import solve_linear
+from symbasis.options import Integrals
 from xc.core import CoreCharge
 from .fields import FourierGrid
 
@@ -66,6 +67,17 @@ def sternheimer(ground, partner, h, s, *, check_residual=False):
     return p, w, residual
 
 
+@dataclass
+class _Source:
+    rhs: np.ndarray
+    overlap: np.ndarray
+    moving: np.ndarray
+    fixed: np.ndarray
+    basis_density: np.ndarray
+    ionic: np.ndarray
+    core: object
+
+
 class _RealSpace:
     """Isometry from time-reversal paired density matrices to real cell blocks."""
     def __init__(self, g):
@@ -83,12 +95,24 @@ class _RealSpace:
 
 
 class WaveVector:
-    def __init__(self, ground, q, *, real_gmres=True, little_group=()):
+    def __init__(self, ground, q, *, real_gmres=True, little_group=(), symmetry_basis=False,
+                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
         self.q = q - np.floor(q + 0.5)
         self.g = ground
+        self.integrals = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
+        self.symmetry_basis = symmetry_basis or self.integrals.enabled
+        self.symmetry_info = {}
+        if self.symmetry_basis:
+            if ground.nspin != 1:
+                raise ValueError("Symmetry-adapted DFPT requires scalar nspin=1")
+            if self.integrals.require_exchange and not ground.alpha:
+                raise ValueError("Projected DFPT exchange requires a hybrid functional")
+            if not little_group:
+                from .symmetry import _operations, _same, image_q
+                little_group = [op for op in _operations(ground) if _same(image_q(op, self.q), self.q)]
         self.little_group = little_group
         self.self_inverse = np.max(abs(2*self.q-np.rint(2*self.q))) < 1e-10
         # Closed-shell full-range exchange requires a full unshifted product mesh.
@@ -138,22 +162,47 @@ class WaveVector:
         return density, g.local_ket
 
     def response_potential(self, density, ionic, kb, core=0., *, real=False):
-        """Shared Hartree field and coupled spin XC, with the prescribed moving core only once."""
-        g = self.g
-        if g.nchannels == 1 and density.ndim == 1:
+        if self.g.nchannels == 1 and density.ndim == 1:
             field, b = self.response_potential(density[None], ionic, kb, core, real=real)
             return field[0], b[0]
+        field = self.response_field(density, ionic, core, real=real)
+        return field, kb + np.array([self.project_field(v) for v in field])
+
+    def response_field(self, density, ionic=0., core=0., *, real=False):
+        """Shared Hartree field and coupled spin XC before potential projection."""
+        g = self.g
         # Static displacements preserve time reversal in a nonmagnetic spinor
         # ground state. Only the charge responds, including for a complex q mode.
         dvxc = g.xc.apply((density+core/g.nchannels).reshape(g.xc.v.shape), self.fft)
         field = ionic + self.fft.hartree(density.sum(axis=0)) + dvxc.reshape(density.shape)
-        if real:
-            field = field.real
-        return field, kb + np.array([self.project_field(v) for v in field])
+        return field.real if real else field
 
-    def _screen(self, rhs, tol, atom, axis):
+    @cached_property
+    def response_space(self):
+        from .adapted import ResponseSpace
+        return ResponseSpace(self)
+
+    @cached_property
+    def _zero_overlap(self):
+        return np.zeros_like(self.g.ints.s)
+
+    def _induced(self, dp, exchange, *, real=False, fock=None):
+        dn = self.normalize_response(self.density(dp, real=real))
+        _, induced = self.response_potential(dn, 0., 0., real=real)
+        if exchange is not None:
+            if fock is None:
+                fock = exchange(dp[0])
+            induced[0] += fock
+        response, _, _ = self._solve_channels(induced, self._zero_overlap)
+        return response, fock
+
+    def induced_response(self, dp):
+        """Unfiltered complex AO action on one scalar density correction."""
+        exchange = self.exchange.induced if self.exchange is not None else None
+        return self._induced(dp[None], exchange)[0][0]
+
+    def _screen(self, rhs, tol, atom, axis, initial=None):
         """Solve for dP, returning the induced exchange at the accepted iterate."""
-        zero = np.zeros_like(self.g.ints.s)
         iterations = []
         last = result = fock = None
 
@@ -165,15 +214,8 @@ class WaveVector:
             if same and real == last[2]:
                 return result.copy()
             dp = x.reshape(rhs.shape)
-            dn = self.normalize_response(self.density(dp, real=real))
-            _, induced = self.response_potential(dn, 0., 0., real=real)
-            if exchange is not None:
-                # A complex residual check can reuse exchange, but must
-                # re-evaluate both grid maps without the real restriction.
-                if not same:
-                    fock = exchange(dp[0])
-                induced[0] += fock
-            response, _, _ = self._solve_channels(induced, zero)
+            # For a change of grid arithmetic only, reuse the exchange.
+            response, fock = self._induced(dp, exchange, real=real, fock=fock if same else None)
             last = exchange, x.copy(), real
             result = (dp - response).ravel()
             return result.copy()
@@ -200,6 +242,11 @@ class WaveVector:
         limit = tol*max(np.linalg.norm(b), 1e-3)*(1+1e-8)
         # Projected operators are used only inside GMRES. Accept a solution
         # only after testing all output sectors in the complex equation.
+        if initial is not None:
+            x = initial.ravel()
+            if np.linalg.norm(matvec(x, exchange)-b) > limit:
+                x = gmres(exchange, x)
+            return x.reshape(rhs.shape), fock, len(iterations)
         if self.little_group and self.exchange is not None:
             reduced = self.exchange.reduced_action(self, atom, axis)
             x = gmres(reduced, x, space)
@@ -213,8 +260,30 @@ class WaveVector:
         return x.reshape(rhs.shape), fock, len(iterations)
 
     def solve(self, atom, axis, tol=1e-9):
+        return next(self.solve_many([(atom, axis)], tol))
+
+    def solve_many(self, directions, tol=1e-9):
+        """Share one reduced operator across the supplied Cartesian sources."""
         if not np.isfinite(tol) or tol <= 0:
             raise ValueError("Response tolerance must be positive and finite")
+        if not self.symmetry_basis:
+            for atom, axis in directions:
+                yield self._finish(atom, axis, self._source(atom, axis), tol)
+            return
+        from .adapted import screen
+        directions = list(directions)
+        if not directions:
+            return
+        sources = [self._source(atom, axis) for atom, axis in directions]
+        rows = [3*atom+axis for atom, axis in directions]
+        initial, counts = screen(self, rows, [s.rhs for s in sources], tol)
+        for i, (atom, axis) in enumerate(directions):
+            response = self._finish(atom, axis, sources[i], tol, initial[i])
+            self.symmetry_info["response_refinements"][i] = response.iterations
+            response.iterations += int(counts[i])
+            yield response
+
+    def _source(self, atom, axis):
         g = self.g
         if not (0 <= atom < len(g.sites) and 0 <= axis < 3):
             raise IndexError("Atom or Cartesian direction out of range")
@@ -240,20 +309,24 @@ class WaveVector:
         n0 = self.normalize_response(basis_density)
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)
+        return _Source(rhs, s, moving, fixed, basis_density, ionic, dc)
+
+    def _finish(self, atom, axis, source, tol, initial=None):
+        g = self.g
         try:
-            dp, fock, iterations = self._screen(rhs, tol, atom, axis)
+            dp, fock, iterations = self._screen(source.rhs, tol, atom, axis, initial)
         except RuntimeError as error:
             raise RuntimeError(f"Screening failed for atom {atom}, direction {axis}: {error}") from error
-        n = self.normalize_response(basis_density + self.density(dp))
-        field, b = self.response_potential(n, ionic, fixed, dc)
+        n = self.normalize_response(source.basis_density + self.density(dp))
+        field, b = self.response_potential(n, source.ionic, source.fixed, source.core)
         if fock is not None:
             b[0] += fock
-        updated, dw, eq_error = self._solve_channels(moving + b, s, check=True)
+        updated, dw, eq_error = self._solve_channels(source.moving + b, source.overlap, check=True)
         dm_error = np.max(abs(updated-dp))
         n_error = np.max(abs(self.normalize_response(self.density(updated-dp))))
         if dm_error > 5*tol*(1+np.linalg.norm(dp)) or n_error > 5*tol*(1+np.linalg.norm(n)):
             raise RuntimeError(f"Inconsistent density response: max |ΔP|={dm_error}, max |Δn|={n_error}")
-        if eq_error > max(5*tol, 20*g.ks_error)*(1+np.linalg.norm(moving+b)):
+        if eq_error > max(5*tol, 20*g.ks_error)*(1+np.linalg.norm(source.moving+b)):
             raise RuntimeError(f"Projected Sternheimer residual {eq_error:.3g} Ry/Bohr exceeds the ground-state accuracy")
         vertex = [ch.c[self.partner].conj().transpose(0, 2, 1) @ block @ ch.c
                   for ch, block in zip(g.channels, b)]

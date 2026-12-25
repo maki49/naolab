@@ -4,6 +4,7 @@ from pathlib import Path
 
 from abacus_io import save_result
 from lr.parallel import get_comm
+from symbasis.options import add_integral_arguments
 from . import run_scf
 
 
@@ -15,6 +16,9 @@ def main():
     parser.add_argument("--libxc", type=Path)
     parser.add_argument("--exx-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--symmetry", type=int, choices=(-1, 0, 1), help="override symmetry in INPUT")
+    parser.add_argument("--symmetry-basis", action="store_true",
+                        help="Solve scalar KS blocks in a symmetry-adapted AO basis")
+    add_integral_arguments(parser)
     parser.add_argument("--exx-symmetry-realspace", action=argparse.BooleanOptionalAction,
                         help="select symmetry-inequivalent native exchange blocks")
     parser.add_argument("--forces", action=argparse.BooleanOptionalAction, help="override cal_force in INPUT")
@@ -22,7 +26,9 @@ def main():
     comm = get_comm()
     result = run_scf(args.case, comm=comm, device=args.device, libxc=args.libxc, verbose=True,
                      forces=args.forces, exx_backend=args.exx_backend, symmetry=args.symmetry,
-                     exx_symmetry_realspace=args.exx_symmetry_realspace)
+                     exx_symmetry_realspace=args.exx_symmetry_realspace, symmetry_basis=args.symmetry_basis,
+                     symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
+                     symmetry_memory_mib=args.symmetry_memory_mib)
     if not comm.rank:
         save_result(args.output, result)
         print("Converged" if result["converged"] else "Unconverged", args.output)

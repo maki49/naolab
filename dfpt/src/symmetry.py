@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from symbasis.group import orbital_map, scalar_operations
+
 
 def _same(q, p):
     delta = q-p
@@ -17,12 +19,6 @@ def displacement(op, q):
     """Map polar displacements from q to W^-T q, using cell phases only."""
     phases = np.exp(-2j*np.pi*(op.shift @ image_q(op, q)))
     return np.kron(np.diag(phases)[np.argsort(op.perm)], op.q)
-
-
-def orbital_map(op, k):
-    """AO map on the ordered source mesh, including the target-k cell phases."""
-    phase = np.exp(-2j*np.pi*(k[op.targets] @ op.row_shift.T))
-    return phase[:, :, None]*op.orbital_map.toarray()
 
 
 @dataclass
@@ -63,19 +59,16 @@ def cell_operations(wave, cell, atom, axis, period=None):
 
 
 def _operations(g):
-    from dft.src.symmetry import _compatible
-
     if g.nspin != 1:
         raise ValueError("Spatial DFPT reduction requires nspin=1")
     # Use the SCF intersection of the crystal, k and FFT groups. Include
     # fractional translations, but no antiunitary operations in a q star.
-    for op in _compatible(g, g.basis, 1, 1e-6):
-        if not op.anti:
-            u = orbital_map(op, g.k)
-            if not np.allclose(u @ g.p @ u.conj().swapaxes(-1, -2), g.p[op.targets],
-                               atol=1e-6, rtol=1e-6):
-                raise ValueError("Ground-state density breaks crystal symmetry; disable DFPT symmetry")
-            yield op
+    for op in scalar_operations(g):
+        u = orbital_map(op, g.k)
+        if not np.allclose(u @ g.p @ u.conj().swapaxes(-1, -2), g.p[op.targets],
+                           atol=1e-6, rtol=1e-6):
+            raise ValueError("Ground-state density breaks crystal symmetry; disable DFPT symmetry")
+        yield op
 
 
 def _seeds(little):

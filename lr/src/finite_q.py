@@ -1,6 +1,7 @@
 """Periodic singlet and collinear LR-TDDFT in the Tamm–Dancoff approximation at fixed q."""
 import argparse
 from dataclasses import dataclass
+from functools import cached_property
 import json
 from operator import index
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 from abacus_io import require_core_free_pseudo, save_result
 from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
+from symbasis.options import Integrals, add_integral_arguments
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
@@ -29,7 +31,13 @@ class TDARoots:
     sector: "FiniteQTDA"
     energies_ry: np.ndarray
     x: np.ndarray                 # (hole k, i, a) flattened in C order, then root
-    residuals_ry: np.ndarray
+    residuals_ry: np.ndarray       # residuals in the space used by the eigensolver
+    irrep_indices: np.ndarray | None = None
+
+    def full_residuals(self):
+        """Independently check every physical root with unfiltered exchange."""
+        return np.array([np.linalg.norm(self.sector._apply_full(v) - e*v)
+                         for v, e in zip(self.x.T, self.energies_ry)])
 
     @property
     def amplitudes(self):
@@ -61,7 +69,8 @@ class FiniteQTDA:
     def from_scf(cls, state, q, *, comm=None, **kwargs):
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
-    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None):
+    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, exx_symmetry=False,
+                 symmetry_exchange="ao", symmetry_grid="ao", symmetry_memory_mib=1024):
         self.g = g = ground
         if getattr(g, "nspin", 1) == 4:
             raise ValueError("LR-TDDFT does not yet support spinor response kernels")
@@ -80,6 +89,13 @@ class FiniteQTDA:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
         if self.kernel in HYBRIDS and getattr(g, "nspin", 1) == 2:
             raise ValueError("Hybrid LR currently requires a closed shell")
+        if exx_symmetry not in (False, True, "auto", "partners"):
+            raise ValueError("Choose a boolean, 'auto' or 'partners' for exx_symmetry")
+        self.integrals = Integrals(grid=symmetry_grid, exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
+        if self.integrals.require_exchange and self.kernel not in HYBRIDS:
+            raise ValueError("Projected exchange needs a hybrid kernel")
+        self.exx_symmetry = exx_symmetry
+        self.exchange_stars = None
         self.alpha = 0.
         if self.kernel == "pbe0":
             self.alpha = pbe0_fraction(inp)
@@ -181,7 +197,62 @@ class FiniteQTDA:
         local = c[self.partner, :, virt].conj().swapaxes(1, 2) @ v @ c[:, :, occ]
         return self.sqrtw[:, None, None]*local.swapaxes(1, 2)
 
+    @cached_property
+    def symmetry(self):
+        """Compute the scalar finite-Q sewings and small irreps once, in memory."""
+        from lr.symmetry import TransitionSymmetry
+        return TransitionSymmetry(self)
+
+    @cached_property
+    def grid_orbits(self):
+        from symbasis.grid import GridOrbits
+        return GridOrbits(self.g.domain, self.symmetry.operations, self.q)
+
+    def irrep(self, label):
+        """One matrix-free block in the ordering of symmetry.irreps."""
+        from lr.irrep import IrrepBlock
+        return IrrepBlock(self, label)
+
+    def _reduced_exchange(self, vectors, actions):
+        from lr.exchange_stars import ExchangeStars
+        if self.exchange_stars is None or self.exchange_stars.indices != tuple(actions):
+            ex = self.exchange
+            self.exchange_stars = ExchangeStars(self.symmetry, actions, ex.mesh,
+                                                ex.cell_repeat(self.partner), self.g.comm)
+        return self.exchange.reduced(vectors, self.partner, self.occ, self.virt,
+                                     self.exchange_stars, actions)
+
+    def _scalar_local(self, x):
+        dn = self._density(x, self.occ, self.virt)
+        field = self.potential(dn.reshape(self.fft.phase.shape))
+        return self._project(field, self.occ, self.virt)
+
+    def apply_block(self, vectors):
+        """Apply independent columns, sharing EXX images only for a closed span."""
+        vectors = np.asarray(vectors)
+        if vectors.ndim != 2 or vectors.shape[0] != self.gaps.size or not vectors.shape[1]:
+            raise ValueError("Expected a nonempty (transitions, columns) array")
+        if not self.exx_symmetry or self.exchange is None:
+            return np.column_stack([self.apply(v) for v in vectors.T])
+        sym = self.symmetry
+        actions = root_call(self.g.comm, lambda: sym.exchange_actions(vectors))
+        return self._apply_reduced(vectors, actions)
+
+    def _apply_reduced(self, vectors, actions):
+        """The first n columns are requested. Other partners feed only EXX."""
+        batch = vectors.T.reshape(-1, *self.gaps.shape)
+        n = next(iter(actions.values())).shape[1]
+        targets = batch[:n]
+        local = np.array([self._scalar_local(x) for x in targets])
+        local += self.alpha*self._reduced_exchange(batch, actions)
+        return (self.gaps*targets+self.g.domain.sum(local)).reshape(n, -1).T
+
     def apply(self, vector):
+        if self.exx_symmetry and self.exchange is not None:
+            return self.apply_block(np.asarray(vector).reshape(-1, 1))[:, 0]
+        return self._apply_full(vector)
+
+    def _apply_full(self, vector):
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
         if self.spin_blocks:
@@ -193,15 +264,16 @@ class FiniteQTDA:
             for s, sl, occ, virt, _ in self.spin_blocks:
                 local[sl] = self._project(fields[s], occ, virt, s).ravel()
         else:
-            dn = self._density(x, self.occ, self.virt)
-            field = self.potential(dn.reshape(self.fft.phase.shape))
-            local = self._project(field, self.occ, self.virt)
+            local = self._scalar_local(x)
             if self.exchange is not None:
                 local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
-    def solve(self, nroots=None, *, tol=1e-10, solver="iterative"):
-        """Return excitons only. Use solver="direct" to diagonalize the explicit TDA matrix."""
+    def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None):
+        """Solve the full space or selected little-group blocks, keeping complete partners."""
+        if symmetry or irreps is not None or self.integrals.enabled:
+            from lr.irrep import solve_irreps
+            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver))
         n = self.gaps.size
         count = min(n, 6) if nroots is None else index(nroots)
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
@@ -222,6 +294,11 @@ def main():
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
     cli.add_argument("--libxc")
+    cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
+    add_integral_arguments(cli)
+    cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
+    cli.add_argument("--exx-symmetry", nargs="?", const="auto", choices=("auto", "partners"), default=False,
+                     help="Reduce exchange outputs. With --symmetry, 'partners' forces the full little group")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
     cli.add_argument("--stateid", type=Path, help="Write the little-group and exciton character report")
     cli.add_argument("--groups", nargs="+", help="One-based root groups, e.g. 1,2 3")
@@ -239,17 +316,23 @@ def main():
         g = PeriodicOrbitals(args.case)
     if g.nspin != 1:
         cli.error("Use the Python interface for spin-resolved transitions")
-    sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt, libxc=args.libxc)
-    roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver)
+    sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
+                        libxc=args.libxc, exx_symmetry=args.exx_symmetry,
+                        symmetry_exchange=args.symmetry_exchange, symmetry_grid=args.symmetry_grid,
+                        symmetry_memory_mib=args.symmetry_memory_mib)
+    roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
+                         symmetry=args.symmetry, irreps=args.irreps)
     def output():
         print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")
+        extra = {} if roots.irrep_indices is None else dict(irrep_indices=roots.irrep_indices)
         for i, (e, r) in enumerate(zip(roots.energies_ry, roots.residuals_ry), 1):
-            print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry")
+            label = "" if not extra else f"   irrep {roots.irrep_indices[i-1]}"
+            print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry{label}")
         if args.output:
             save_result(args.output, dict(q=sector.q, k=g.k, k_weights=g.weights, electron_k_indices=sector.partner,
                         kernel=sector.kernel, exx_alpha=sector.alpha,
                         occupied=np.arange(sector.occ.start, sector.occ.stop), virtual=np.arange(sector.virt.start, sector.virt.stop),
-                        energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry))
+                        energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry, **extra))
         if args.stateid:
             groups = [[int(x) for x in value.split(",")] for value in args.groups] if args.groups else None
             report = roots.analyze(groups)
