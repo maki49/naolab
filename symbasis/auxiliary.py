@@ -1,5 +1,6 @@
 """Symmetry selection for three-centre RI vertices at fixed transfer Q."""
 from dataclasses import dataclass, replace
+from itertools import product
 
 import numpy as np
 from scipy import sparse
@@ -41,6 +42,27 @@ def _auxiliary_operations(operations, products):
         yield replace(op, rotations=tuple(by_type[it] for it in species))
 
 
+def _character(ref, rep, count):
+    chi = np.zeros(count, complex)
+    chi[ref.group.indices] = np.trace(rep, axis1=1, axis2=2)
+    return chi
+
+
+def _spectrum(operations, point):
+    """Count auxiliary columns by character, before building any intertwiners."""
+    ref, little = little_group(operations, point)
+    trace = np.array([np.exp(-2j*np.pi*(op.row_shift @ point)) @ op.orbital_map.diagonal()
+                      for op in little])
+    for rep in ref.matrices:
+        chi = _character(ref, rep, len(operations))
+        copies = np.vdot(chi[ref.group.indices], trace)/len(little)
+        m = round(copies.real)
+        if m < 0 or abs(copies-m) > 1.e-6:
+            raise ValueError("Nonintegral auxiliary multiplicity")
+        if m:
+            yield chi, m, rep.shape[-1]
+
+
 def _blocks(operations, point, frame=None):
     """Decompose a closed band window or the auxiliary coefficient space.
 
@@ -64,9 +86,7 @@ def _blocks(operations, point, frame=None):
         if not basis.shape[1]:
             continue
         z = sparse.hstack([basis[a::d] for a in range(d)], format="csr")
-        chi = np.zeros(len(operations), complex)
-        chi[ref.group.indices] = np.trace(rep, axis1=1, axis2=2)
-        yield z, chi, d
+        yield z, _character(ref, rep, len(operations)), d
 
 
 @dataclass
@@ -171,11 +191,13 @@ def _compact_metrics(grid, channels, plain):
             continue
         keys = (q,) if q == opposite else (q, opposite)
         raw = grid[q]
-        if q == opposite:
-            raw = raw.real
-        if all(t in channels and t not in plain for t in keys):
-            reduced = {t: _SchurMetric(channels[t]) for t in keys}
-            if (sum(m.nbytes for m in reduced.values()) < raw.nbytes
+        if q == opposite and np.iscomplexobj(raw):
+            raw = raw.real.copy()
+        if not plain.intersection(keys):
+            # If only one sign is a representative, the other sign can
+            # still be read by conjugation after switching Q.
+            reduced = {t: _SchurMetric(channels[t]) for t in keys if t in channels}
+            if (reduced and sum(m.nbytes for m in reduced.values()) < raw.nbytes
                     and all(np.allclose(m.toarray(), grid[t], atol=1.e-13, rtol=1.e-13)
                             for t, m in reduced.items())):
                 blocks.update(reduced)
@@ -244,74 +266,170 @@ def _adjoint(blocks):
     return [(j, i, v.conj().swapaxes(1, 2)) for i, j, v in blocks]
 
 
-class AuxiliaryExchange(FactorizedExchange):
-    """Select auxiliary channels for both vertices of each ordered pair."""
+def _areas(blocks):
+    return sum((i.stop-i.start)*(j.stop-j.start) for i, j in blocks)
 
-    def __init__(self, products, operations, partner, holes, electrons, scale, comm, *, max_bytes):
+
+def _panel_cost(i, j, a, b, left, right):
+    """Complex multiply-adds for one partner, in the order used by _apply_blocks."""
+    return left*b+right*i if i*b <= j*a else right*j+left*a
+
+
+def _strip_sizes(i, j, a, b):
+    entries = i*j+a*b
+    panel = min(i*b, j*a)
+    return max(1, (32 << 20)//(16*entries)), max(1, (32 << 20)//(16*(entries+panel)))
+
+
+def _prefer_blocks(products, frames, selections, spectrum, reverse, same):
+    """Compare work beyond the common raw vertices for a single partner.
+
+    Charge the ordinary path for V times the smaller vertex. The block path
+    rotates the local halves, folds V into the left projection, and applies
+    sparse Z on the right. Count both orientations of a distinct reverse.
+    """
+    if not selections:
+        return True
+    i, j, a, b = (len(f.z) for f in frames)
+    n = products.naux
+    plain = n*min(i*j, a*b) + _panel_cost(i, j, a, b, i*j, a*b)
+    if reverse:
+        plain += _panel_cost(j, i, b, a, i*j, a*b)
+    local = sum(h.shape[1]*h.shape[2] for h in products.half)
+    rows, width = _strip_sizes(i, j, a, b)
+    passes = 1
+    if rows < n:
+        # With no full vertex in the workspace each strip rereads the halves.
+        passes = 0
+        for number, _, _ in selections:
+            _, m, d = spectrum[number]
+            passes += d*((m+width-1)//width)
+    blocks = passes*local*(i*i+j*j+(0 if same else a*a+b*b))
+    blocks += (passes-1)*2*local*(i*j+a*b)
+    for number, hh, ee in selections:
+        left, right = _areas(hh), _areas(ee)
+        if same:
+            # The density and output are diagonal in their representation labels.
+            cost = sum((r.stop-r.start)*(s.stop-s.start)*(r.stop-r.start+s.stop-s.start)
+                       for r, s in hh)*(1+int(reverse))
+        else:
+            cost = _panel_cost(i, j, a, b, left, right)
+            if reverse:
+                cost += _panel_cost(j, i, b, a, left, right)
+        _, m, d = spectrum[number]
+        blocks += m*d*(n*left+right+n+cost)
+    # Small scattered GEMMs and additional gathers need headroom over a
+    # single dense strip. This heuristic affects scheduling only.
+    return blocks < .8*n*plain
+
+
+class AuxiliaryExchange(FactorizedExchange):
+    """Select the strip or symmetry-block algorithm per pair and orientation."""
+
+    def __init__(self, products, operations, partner, holes, electrons, scale, comm, *, max_bytes,
+                 coupled=False):
         super().__init__(products, operations, partner, holes, electrons, scale, comm)
         aux_ops = tuple(_auxiliary_operations(operations, products))
         targets = np.array([op.targets for op in operations])
         self.stabilizers = targets == np.arange(len(partner))
-        self.frames, self.channels = {}, {}
-        # Build in the same order on all ranks, independent of pair ownership.
-        frames_bytes = 0
+        self.frames, self.channels, self.plans = {}, {}, {}
+        points = {}
         for k, idx in enumerate(products.indices):
-            # k, l, k+Q, l+Q and l-k must all be fixed by a nontrivial
-            # common stabilizer for a selection rule to eliminate anything.
             if np.count_nonzero(self.stabilizers[:, k]) == 1:
                 continue
             point = idx/products.mesh
             point -= np.floor(point+.5)
             for window in (holes, electrons):
-                key = k, window.indices(products.coeff.shape[2])
+                key = self._key(k, window)
                 if key not in self.frames:
-                    frame = _Bands.build(operations, point, products.coeff[k, :, window])
-                    self.frames[key] = frame
-                    frames_bytes += frame.z.nbytes + frame.characters.nbytes
-            transfer = tuple(idx % products.mesh)
-            channels = _Channel.build(aux_ops, point, products.vq[transfer])
-            self.channels[transfer] = channels
-        plain = {products.transfer(k, l) for k, l, _, _ in pair_orbits(operations)
-                 if np.count_nonzero(self.stabilizers[:, k] & self.stabilizers[:, l]) == 1}
-        metrics = _compact_metrics(products.vq, self.channels, plain)
+                    self.frames[key] = _Bands.build(operations, point, products.coeff[k, :, window])
+            points[tuple(idx % products.mesh)] = point
+
+        windows = [(holes, electrons)]
+        if coupled:
+            windows.append((electrons, holes))
+        active, plain, spectra = self._plan_pairs(operations, aux_ops, points, windows)
+        for q in sorted(active):
+            channels = _Channel.build(aux_ops, points[q], products.vq[q])
+            if len(channels) != len(spectra[q]) or any(
+                    c.z.shape[1] != m*d or c.dimension != d or not np.allclose(c.character, chi)
+                    for c, (chi, m, d) in zip(channels, spectra[q])):
+                raise ValueError("Auxiliary basis disagrees with the planned representation")
+            self.channels[q] = channels
+        metrics = (_compact_metrics(products.vq, self.channels, plain) if self.channels
+                   else products.vq)
         transforms = sum(c.nbytes for cs in self.channels.values() for c in cs if c.metric is None)
+        frames_bytes = sum(f.z.nbytes+f.characters.nbytes for f in self.frames.values())
         self.nbytes += frames_bytes + transforms + metrics.nbytes - products.vq.nbytes
         if self.nbytes > max_bytes:
             raise MemoryError("RI symmetry blocks exceed symmetry_memory_mib")
         products.vq = metrics
 
-    def _frame(self, k, window):
-        return self.frames[k, window.indices(self.products.coeff.shape[2])]
+    def _plan_pairs(self, operations, aux_ops, points, windows):
+        """Plan the same orbits on all ranks before assigning any auxiliary cache."""
+        spectra = {}
+        plain, used, active = set(), set(), set()
+        for k, l, _, reverse in pair_orbits(operations):
+            order = np.count_nonzero(self.stabilizers[:, k] & self.stabilizers[:, l])
+            q = self.products.transfer(k, l)
+            if order == 1:
+                plain.add(q)
+                continue
+            if q not in spectra:
+                spectra[q] = list(_spectrum(aux_ops, points[q]))
+            for dest, src in product(windows, repeat=2):
+                keys = self._keys(k, l, dest, src)
+                frames = tuple(self.frames[key] for key in keys)
+                i, j, a, b = frames
+                same = i is a and j is b
+                selected = []
+                for number, (chi, _, _) in enumerate(spectra[q]):
+                    hh = i.allowed(j, chi, order)
+                    ee = hh if same else a.allowed(b, chi, order)
+                    if hh and ee:
+                        selected.append((number, hh, ee))
+                if _prefer_blocks(self.products, frames, selected, spectra[q], reverse, same):
+                    self.plans[keys] = selected
+                    if selected:
+                        active.add(q)
+                        used.update(keys)
+                else:
+                    plain.add(q)
+        self.frames = {k: f for k, f in self.frames.items() if k in used}
+        return active, plain, spectra
+
+    def _key(self, k, window):
+        return k, window.indices(self.products.coeff.shape[2])
+
+    def _keys(self, k, l, dest, src):
+        return (self._key(k, dest[0]), self._key(l, src[0]),
+                self._key(self.partner[k], dest[1]), self._key(self.partner[l], src[1]))
 
     def _add_pair(self, k, l, dest, src, x, y, weight, reverse):
-        order = np.count_nonzero(self.stabilizers[:, k] & self.stabilizers[:, l])
-        if order == 1:
+        keys = self._keys(k, l, dest, src)
+        selections = self.plans.get(keys)
+        if selections is None:
             return super()._add_pair(k, l, dest, src, x, y, weight, reverse)
+        if not selections:
+            return
         p = self.products
         K, L = self.partner[[k, l]]
-        i, a = self._frame(k, dest[0]), self._frame(K, dest[1])
-        j, b = self._frame(l, src[0]), self._frame(L, src[1])
+        i, j, a, b = (self.frames[key] for key in keys)
         # The pair coordinate is (initial,final), i.e. the transpose of P.
         x = j.z.T @ x @ b.z.conj()
         out = np.zeros_like(y)
         if reverse is not None:
             u = i.z.T @ reverse[0] @ a.z.conj()
             back = np.zeros_like(x)
-        entries = len(i.z)*len(j.z)+len(a.z)*len(b.z)
-        panel = min(len(i.z)*len(b.z), len(j.z)*len(a.z))
-        rows = max(1, (32 << 20)//(16*entries))
-        width = max(1, (32 << 20)//(16*(entries+panel)))
+        rows, width = _strip_sizes(len(i.z), len(j.z), len(a.z), len(b.z))
         left = _Vertex(p, k, l, dest[0], src[0], i, j, rows)
-        same = k == K and l == L and dest[0] == dest[1] and src[0] == src[1]
+        same = i is a and j is b
         right = left if same else _Vertex(p, K, L, dest[1], src[1], a, b, rows)
         transfer = p.transfer(k, l)
         channels = self.channels[transfer]
         dense = p.vq[transfer] if channels[0].metric is None else None
-        for channel in channels:
-            hh = i.allowed(j, channel.character, order)
-            ee = hh if same else a.allowed(b, channel.character, order)
-            if not hh or not ee:
-                continue
+        for number, hh, ee in selections:
+            channel = channels[number]
             for weighted, plain in channel.strips(width, dense):
                 ls = [(r, s, v.conj()) for r, s, v in left.project(weighted, hh)]
                 rs = right.project(plain, ee)

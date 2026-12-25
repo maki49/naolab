@@ -156,7 +156,9 @@ class HybridScreening(unittest.TestCase):
         from pyabacus.ModuleRI import RIIntegrator
         if not hasattr(RIIntegrator, "auxiliary_indices"):
             self.skipTest("requires RI auxiliary indices")
-        self.check_factorized("ri-aux")
+        # Keep explicit coverage of both orientations even on tiny band windows.
+        with patch("symbasis.auxiliary._prefer_blocks", return_value=True):
+            self.check_factorized("ri-aux")
 
     def test_factorized_exchange(self):
         self.check_factorized("ri")

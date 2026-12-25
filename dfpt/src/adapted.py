@@ -201,7 +201,8 @@ def prepared_blocks(wave, blocks):
     action = None
     if options.factorized:
         action = factorized_exchange(options, products, wave.response_space.operations, wave.partner,
-                                     slice(0, g.no), slice(g.no, g.c.shape[-1]), scale, None, max(grid))
+                                     slice(0, g.no), slice(g.no, g.c.shape[-1]), scale, None, max(grid),
+                                     coupled=True)
         shared = action.nbytes
     for block, cost, (samples, table) in zip(blocks, peak, storage):
         reserved = shared

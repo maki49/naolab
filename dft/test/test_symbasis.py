@@ -117,6 +117,7 @@ class AdaptedSCF(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_auxiliary_selection_and_exchange(self):
+        from unittest.mock import patch
         from pyabacus.ModuleRI import RIIntegrator
         if not hasattr(RIIntegrator, "auxiliary_indices"):
             self.skipTest("requires RI auxiliary indices")
@@ -135,7 +136,9 @@ class AdaptedSCF(unittest.TestCase):
             g.symmetry = 1
             domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
             orb = _Orbitals(g, domain, comm, "cpu", symmetry_basis=True)
-            aux = prepare_integrals(orb, Integrals(exchange="ri-aux"))
+            # Inspect every nontrivial pair even if small GEMMs favour plain RI.
+            with patch("symbasis.auxiliary._prefer_blocks", return_value=True):
+                aux = prepare_integrals(orb, Integrals(exchange="ri-aux"))
             ref = prepare_integrals(orb, Integrals(exchange="matrix"))
             op, mapping = aux.kernel, aux.mapping
             rng = np.random.default_rng(300)
@@ -146,8 +149,9 @@ class AdaptedSCF(unittest.TestCase):
             products = op.products
             full = slice(None)
             missing = 0
-            for k, l in ((0, 0), (0, 1), (1, 2)):
-                a, b = op._frame(k, full), op._frame(l, full)
+            for first, second, _, _ in op.plans:
+                k, l = first[0], second[0]
+                a, b = op.frames[first], op.frames[second]
                 order = np.count_nonzero(op.stabilizers[:, k] & op.stabilizers[:, l])
                 q = tuple((products.indices[l]-products.indices[k]) % products.mesh)
                 raw = products.vertex(k, l, full)

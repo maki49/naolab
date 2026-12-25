@@ -199,6 +199,22 @@ class PartnerExchange(unittest.TestCase):
             self.skipTest("requires RI auxiliary indices")
         self.check_factorized("ri-aux")
 
+    def test_mixed_auxiliary_orbits(self):
+        from itertools import cycle
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        s = FiniteQTDA(self.g, [.5, .5, 0.], symmetry_exchange="ri-aux")
+        b = s.irrep(0)
+        z = np.arange(b.size)+.5j
+        ref = b.project(s._apply_full(b.expand(z)))
+        with patch("symbasis.auxiliary._prefer_blocks", side_effect=cycle((True, False))) as decision:
+            np.testing.assert_allclose(b.apply(z), ref, rtol=0., atol=2.e-11)
+            self.assertGreater(len(b.ri_exchange.plans), 0)
+            self.assertLess(len(b.ri_exchange.plans), decision.call_count)
+        with patch("symbasis.auxiliary._Bands.allowed", side_effect=AssertionError("replanned")):
+            np.testing.assert_allclose(b.apply(1j*z), 1j*ref, rtol=0., atol=2.e-11)
+
     def test_factorized_exchange(self):
         self.check_factorized("ri")
 
@@ -225,7 +241,8 @@ class PartnerExchange(unittest.TestCase):
         s = FiniteQTDA(self.g, [.5, .5, 0.], symmetry_exchange="ri-aux")
         p = s.exchange.pair_products(s.occ, s.virt, s.integrals.limit)
         original = p.vq
-        with self.assertRaisesRegex(MemoryError, "symmetry blocks"):
+        with (patch("symbasis.auxiliary._prefer_blocks", return_value=True),
+              self.assertRaisesRegex(MemoryError, "symmetry blocks")):
             factorized_exchange(s.integrals, p, s.symmetry.operations, s.partner, s.occ, s.virt,
                                 -2*s.alpha/len(s.g.k), s.g.comm, s.integrals.limit-p.nbytes)
         self.assertIs(p.vq, original)
@@ -357,6 +374,24 @@ class PartnerExchange(unittest.TestCase):
 
 
 class Strips(unittest.TestCase):
+    def test_pair_cost_uses_band_areas_and_repeated_strips(self):
+        from types import SimpleNamespace
+        from symbasis.auxiliary import _prefer_blocks
+
+        products = SimpleNamespace(naux=100, half=[np.empty((1, 100, 2, 12))])
+        frames = [SimpleNamespace(z=np.eye(12)) for _ in range(4)]
+        small, full = (slice(0, n) for n in (4, 12))
+        spectrum = [(np.ones(1), 100, 1)]
+
+        def select(sl):
+            blocks = [(sl, sl)]
+            return _prefer_blocks(products, frames, [(0, blocks, blocks)], spectrum, True, False)
+
+        self.assertTrue(select(small))
+        self.assertFalse(select(full))
+        with patch("symbasis.auxiliary._strip_sizes", return_value=(2, 1)):
+            self.assertFalse(select(small))
+
     def test_real_coulomb_fft(self):
         from ao.products import CoulombGrid
 
@@ -387,6 +422,17 @@ class Strips(unittest.TestCase):
             np.testing.assert_array_equal(packed[q], grid[q])
             if q != keys[0]:
                 self.assertIsNone(channels[q][0].metric)
+
+        # A representative can have negative transfer only. Restore its
+        # conjugate from the reduced metric when a later Q requests it.
+        g = np.array([[2., .5j], [-.5j, 1.]])
+        raw[keys[1]] = np.kron(np.eye(16), g.conj())
+        z = sparse.eye(32, dtype=complex, format="csr")
+        ch = _Channel(z, np.ones(1), 16, g)
+        packed = _compact_metrics(grid, {keys[3]: [ch]}, set())
+        self.assertNotIn(keys[1], packed.blocks)
+        np.testing.assert_array_equal(packed[keys[1]], grid[keys[1]])
+        np.testing.assert_array_equal(packed[keys[3]], grid[keys[3]])
 
     def test_shared_block_panels(self):
         from symbasis.auxiliary import _adjoint, _apply_blocks
