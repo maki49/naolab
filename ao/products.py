@@ -9,6 +9,33 @@ def _slices(counts):
     return tuple(slice(a, b) for a, b in zip(starts, starts[1:]))
 
 
+class CoulombGrid:
+    """Store each pair V(q), V(-q) once, with a common dense read interface."""
+
+    def __init__(self, mesh, blocks):
+        self.mesh, self.blocks = mesh, blocks
+        self.nbytes = sum(v.nbytes for v in blocks.values())
+
+    @classmethod
+    def from_real(cls, values):
+        mesh = np.array(values.shape[:3])
+        # The first mesh axis decides lexicographic order. Transform it with
+        # the real FFT and conjugate to recover the positive Bloch phase.
+        half = np.fft.rfftn(values, axes=(2, 1, 0))
+        blocks = {}
+        for q in np.ndindex(*mesh):
+            opposite = tuple(-np.asarray(q) % mesh)
+            if q <= opposite:
+                blocks[q] = half[q].real.copy() if q == opposite else half[q].conj()
+        return cls(mesh, blocks)
+
+    def __getitem__(self, q):
+        conjugate = q not in self.blocks
+        v = self.blocks[tuple(-np.asarray(q) % self.mesh) if conjugate else q]
+        dense = v if isinstance(v, np.ndarray) else v.toarray()
+        return dense.conj() if conjugate else dense
+
+
 class PairProducts:
     """Store the translated half of each vertex, never all (k,l) products.
 
@@ -34,7 +61,7 @@ class PairProducts:
         if comm is not None and comm.size > 1:
             aux = {i: n for part in comm.allgather(aux) for i, n in part.items()}
         aux = [aux[i] for i in range(len(counts))]
-        size = 16*len(k)*(sum(aux)**2 + int(np.dot(aux, counts))*coeff.shape[-1])
+        size = 8*len(k)*(sum(aux)**2 + 2*int(np.dot(aux, counts))*coeff.shape[-1])
         if size > max_bytes:
             return None
         result = cls(mesh, k, counts, aux, coeff, cs, vs, thresholds, comm)
@@ -63,8 +90,16 @@ class PairProducts:
             from mpi4py import MPI
             for part in [vq, *self.half]:
                 comm.Allreduce(MPI.IN_PLACE, part)
-        self.vq = np.fft.ifftn(vq, axes=(0, 1, 2), norm="forward")
-        self.nbytes = self.vq.nbytes + sum(x.nbytes for x in self.half)
+        self.vq = CoulombGrid.from_real(vq)
+
+    @property
+    def nbytes(self):
+        # A symmetry cache can replace the dense FFT grid with a per-transfer
+        # representation supporting the same vq[q] access for all consumers.
+        return self.vq.nbytes + sum(x.nbytes for x in self.half)
+
+    def transfer(self, k, l):
+        return tuple((self.indices[l]-self.indices[k]) % self.mesh)
 
     def vertex(self, k, l, bands, other=None, *, rows=None, rotations=None):
         """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows.
@@ -99,7 +134,7 @@ class PairProducts:
         indices of V, including all off-diagonal tiles of the Coulomb metric.
         """
         ni, nj, na, nb = (self.coeff[0, :, s].shape[1] for s in (h, j, e, b))
-        metric = self.vq[tuple((self.indices[l]-self.indices[k]) % self.mesh)]
+        metric = self.vq[self.transfer(k, l)]
         swap = ni*nj > na*nb
         if swap:
             k, l, K, L, h, j, e, b = K, L, k, l, e, b, h, j
@@ -128,7 +163,7 @@ class PairProducts:
     def direct(self, k, l, partner, holes, electrons, *, source=None):
         """Yield (ia,jb) strips, with optional different (j,b) windows for DFPT."""
         K, L = partner[[k, l]]
-        q = tuple((self.indices[l]-self.indices[k]) % self.mesh)
+        q = self.transfer(k, l)
         initial, final = source if source is not None else (holes, electrons)
         b = self.vertex(k, l, holes, initial)
         left = b.conj().T @ self.vq[q]

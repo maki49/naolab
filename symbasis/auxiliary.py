@@ -6,9 +6,10 @@ from scipy import sparse
 from scipy.linalg import block_diag
 
 from ao.harmonics import rotation
+from ao.products import CoulombGrid
 from .basis import intertwiners
 from .factorized import FactorizedExchange, add_factors
-from .group import little_group
+from .group import little_group, pair_orbits
 
 
 def _auxiliary_operations(operations, products):
@@ -99,7 +100,7 @@ class _Channel:
     z: sparse.csr_matrix
     character: np.ndarray
     dimension: int
-    metric: np.ndarray
+    metric: np.ndarray | None
 
     @classmethod
     def build(cls, operations, point, v):
@@ -122,16 +123,68 @@ class _Channel:
     @property
     def nbytes(self):
         return (self.z.data.nbytes + self.z.indices.nbytes + self.z.indptr.nbytes
-                + self.character.nbytes + self.metric.nbytes)
+                + self.character.nbytes + (0 if self.metric is None else self.metric.nbytes))
 
-    def strips(self, width):
+    def strips(self, width, dense=None):
         """Return Z V_tau and Z for a common strip of auxiliary partners."""
-        m = len(self.metric)
+        m = self.z.shape[1]//self.dimension
         for a in range(self.dimension):
             z = self.z[:, a*m:(a+1)*m]
             for start in range(0, m, width):
                 sl = slice(start, start+width)
-                yield z @ self.metric[:, sl], z[:, sl]
+                plain = z[:, sl]
+                # V Z = Z V_tau. With a dense metric multiply only the strip
+                # being used, without storing a second copy in the irrep gauge.
+                weighted = ((plain.T @ dense.T).T if self.metric is None
+                            else z @ self.metric[:, sl])
+                yield weighted, plain
+
+
+@dataclass
+class _SchurMetric:
+    channels: list
+
+    @property
+    def nbytes(self):
+        return sum(c.nbytes for c in self.channels)
+
+    def toarray(self):
+        """Lift the blocks to the common gauge for another Q or a plain RI call."""
+        n = self.channels[0].z.shape[0]
+        v = np.zeros((n, n), complex)
+        for channel in self.channels:
+            for weighted, z in channel.strips(n):
+                v += (z.conj() @ weighted.T).T
+        return v
+
+
+def _compact_metrics(grid, channels, plain):
+    """Keep Schur blocks only when smaller and reversible across Q.
+
+    Use the native gauge for mixed transfers or if thresholded integrals
+    have small symmetry errors which would be lost by Schur projection.
+    """
+    blocks = {}
+    for q in np.ndindex(*grid.mesh):
+        opposite = tuple(-np.asarray(q) % grid.mesh)
+        if q > opposite:
+            continue
+        keys = (q,) if q == opposite else (q, opposite)
+        raw = grid[q]
+        if q == opposite:
+            raw = raw.real
+        if all(t in channels and t not in plain for t in keys):
+            reduced = {t: _SchurMetric(channels[t]) for t in keys}
+            if (sum(m.nbytes for m in reduced.values()) < raw.nbytes
+                    and all(np.allclose(m.toarray(), grid[t], atol=1.e-13, rtol=1.e-13)
+                            for t, m in reduced.items())):
+                blocks.update(reduced)
+                continue
+        blocks[q] = raw
+        for t in keys:
+            for channel in channels.get(t, ()):
+                channel.metric = None
+    return CoulombGrid(grid.mesh, blocks)
 
 
 class _Vertex:
@@ -201,6 +254,7 @@ class AuxiliaryExchange(FactorizedExchange):
         self.stabilizers = targets == np.arange(len(partner))
         self.frames, self.channels = {}, {}
         # Build in the same order on all ranks, independent of pair ownership.
+        frames_bytes = 0
         for k, idx in enumerate(products.indices):
             # k, l, k+Q, l+Q and l-k must all be fixed by a nontrivial
             # common stabilizer for a selection rule to eliminate anything.
@@ -213,13 +267,18 @@ class AuxiliaryExchange(FactorizedExchange):
                 if key not in self.frames:
                     frame = _Bands.build(operations, point, products.coeff[k, :, window])
                     self.frames[key] = frame
-                    self.nbytes += frame.z.nbytes + frame.characters.nbytes
+                    frames_bytes += frame.z.nbytes + frame.characters.nbytes
             transfer = tuple(idx % products.mesh)
             channels = _Channel.build(aux_ops, point, products.vq[transfer])
             self.channels[transfer] = channels
-            self.nbytes += sum(c.nbytes for c in channels)
-            if self.nbytes > max_bytes:
-                raise MemoryError("RI symmetry blocks exceed symmetry_memory_mib")
+        plain = {products.transfer(k, l) for k, l, _, _ in pair_orbits(operations)
+                 if np.count_nonzero(self.stabilizers[:, k] & self.stabilizers[:, l]) == 1}
+        metrics = _compact_metrics(products.vq, self.channels, plain)
+        transforms = sum(c.nbytes for cs in self.channels.values() for c in cs if c.metric is None)
+        self.nbytes += frames_bytes + transforms + metrics.nbytes - products.vq.nbytes
+        if self.nbytes > max_bytes:
+            raise MemoryError("RI symmetry blocks exceed symmetry_memory_mib")
+        products.vq = metrics
 
     def _frame(self, k, window):
         return self.frames[k, window.indices(self.products.coeff.shape[2])]
@@ -245,12 +304,15 @@ class AuxiliaryExchange(FactorizedExchange):
         left = _Vertex(p, k, l, dest[0], src[0], i, j, rows)
         same = k == K and l == L and dest[0] == dest[1] and src[0] == src[1]
         right = left if same else _Vertex(p, K, L, dest[1], src[1], a, b, rows)
-        for channel in self.channels[tuple((p.indices[l]-p.indices[k]) % p.mesh)]:
+        transfer = p.transfer(k, l)
+        channels = self.channels[transfer]
+        dense = p.vq[transfer] if channels[0].metric is None else None
+        for channel in channels:
             hh = i.allowed(j, channel.character, order)
             ee = hh if same else a.allowed(b, channel.character, order)
             if not hh or not ee:
                 continue
-            for weighted, plain in channel.strips(width):
+            for weighted, plain in channel.strips(width, dense):
                 ls = [(r, s, v.conj()) for r, s, v in left.project(weighted, hh)]
                 rs = right.project(plain, ee)
                 if same:

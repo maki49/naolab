@@ -224,9 +224,33 @@ class PartnerExchange(unittest.TestCase):
         from symbasis.factorized import factorized_exchange
         s = FiniteQTDA(self.g, [.5, .5, 0.], symmetry_exchange="ri-aux")
         p = s.exchange.pair_products(s.occ, s.virt, s.integrals.limit)
+        original = p.vq
         with self.assertRaisesRegex(MemoryError, "symmetry blocks"):
             factorized_exchange(s.integrals, p, s.symmetry.operations, s.partner, s.occ, s.virt,
                                 -2*s.alpha/len(s.g.k), s.g.comm, s.integrals.limit-p.nbytes)
+        self.assertIs(p.vq, original)
+
+    def test_shared_metrics_across_q(self):
+        from pyabacus.ModuleRI import RIIntegrator
+        if not hasattr(RIIntegrator, "auxiliary_indices"):
+            self.skipTest("requires RI auxiliary indices")
+        g = PeriodicOrbitals.from_scf(self.state)
+        first = FiniteQTDA(g, [0., 0., 0.], symmetry_exchange="ri-aux")
+        p = first.exchange.pair_products(first.occ, first.virt, first.integrals.limit)
+        original = {q: p.vq[q].copy() for q in np.ndindex(*p.mesh)}
+        b = first.irrep(8)
+        x = np.arange(b.size)+.3j
+        initial = b.apply(x)
+        with patch("ao.products.PairProducts.fit", side_effect=AssertionError("refit")):
+            for mode in ("ri-aux", "ri", "matrix"):
+                s = FiniteQTDA(g, [.5, .5, 0.], symmetry_exchange=mode)
+                other = s.irrep(0)
+                z = np.arange(other.size)+.5j
+                ref = other.project(s._apply_full(other.expand(z)))
+                np.testing.assert_allclose(other.apply(z), ref, rtol=0., atol=2.e-11)
+                for q, v in original.items():
+                    np.testing.assert_allclose(p.vq[q], v, atol=5.e-13, rtol=5.e-13)
+            np.testing.assert_allclose(b.apply(x), initial, rtol=0., atol=2.e-11)
 
     def test_projected_batch_and_grid_fallback(self):
         from symbasis.options import Integrals
@@ -333,6 +357,37 @@ class PartnerExchange(unittest.TestCase):
 
 
 class Strips(unittest.TestCase):
+    def test_real_coulomb_fft(self):
+        from ao.products import CoulombGrid
+
+        rng = np.random.default_rng(114)
+        for mesh in ((1, 1, 1), (2, 3, 4), (5, 4, 3)):
+            real = rng.normal(size=(*mesh, 4, 4))
+            grid = CoulombGrid.from_real(real)
+            self.assertEqual(grid.nbytes, real.nbytes)
+            ref = np.fft.ifftn(real, axes=(0, 1, 2), norm="forward")
+            for q in np.ndindex(*mesh):
+                np.testing.assert_allclose(grid[q], ref[q], rtol=0., atol=3.e-14)
+
+    def test_reversible_and_mixed_metrics(self):
+        from scipy import sparse
+        from ao.products import CoulombGrid
+        from symbasis.auxiliary import _Channel, _compact_metrics, _SchurMetric
+
+        keys = list(np.ndindex(4, 1, 1))
+        raw = {keys[i]: np.eye(32)*(i+1.) for i in range(3)}
+        raw[keys[2]][1, 1] += 1.e-9  # Above roundoff, below the covariance tolerance.
+        grid = CoulombGrid(np.array([4, 1, 1]), raw)
+        channels = {q: [_Channel(sparse.eye(32, format="csr"), np.ones(1), 32,
+                                 grid[q][:1, :1].copy())] for q in keys}
+        packed = _compact_metrics(grid, channels, {keys[3]})
+        self.assertLess(packed.nbytes, grid.nbytes)
+        self.assertIsInstance(packed.blocks[keys[0]], _SchurMetric)
+        for q in keys:
+            np.testing.assert_array_equal(packed[q], grid[q])
+            if q != keys[0]:
+                self.assertIsNone(channels[q][0].metric)
+
     def test_shared_block_panels(self):
         from symbasis.auxiliary import _adjoint, _apply_blocks
 
