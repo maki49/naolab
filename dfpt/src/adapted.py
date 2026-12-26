@@ -2,7 +2,6 @@
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from ao.periodic_grid import sample_orbitals
 from linalg import solve_linear
 from symbasis.basis import intertwiners
 from symbasis.exchange import project_exchange
@@ -211,7 +210,7 @@ def prepared_blocks(wave, blocks):
         mode = options.grid_mode(samples, table, reserved)
         if mode != "ao":
             if psi is None:
-                psi = sample_orbitals(g.grid.integrator, g.k, g.c, orbits.points)
+                psi = g.grid.integrator.sample_bloch(g.k, g.c, orbits.points)
             block.grid_map = DensityMap(orbits, g.dv, psi, g.weights, wave.partner, full, full, block, mode)
         try:
             yield block

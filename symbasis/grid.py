@@ -1,7 +1,6 @@
 """Density maps and their potential adjoints on symmetry-related FFT points."""
 import numpy as np
 
-from ao.periodic_grid import sample_orbitals
 from .pairs import pair_windows, window_slabs
 
 
@@ -104,7 +103,7 @@ class DensityMap:
         mode = options.grid_mode(samples, table, reserved)
         if mode == "ao":
             return None
-        psi = sample_orbitals(integrator, k, coeff, orbits.points)
+        psi = integrator.sample_bloch(k, coeff, orbits.points)
         return cls(orbits, integrator.grid_weight, psi, weights, partner, holes, electrons, mapping, mode)
 
     def __init__(self, orbits, dv, psi, weights, partner, holes, electrons, mapping, mode):
