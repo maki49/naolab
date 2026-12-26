@@ -399,28 +399,25 @@ def plane_wave_matrices(tables, lattice, sites, species, kpoints, q, lmax, *,
     q is the full (unfolded) transfer in reciprocal fractions. Each rank
     handles a disjoint set of ordered atom pairs. Sum contributions once.
     """
-    wave = 2*np.pi*np.asarray(q) @ np.linalg.inv(lattice).T
+    reciprocal = 2*np.pi*np.linalg.inv(lattice).T
+    wave = np.asarray(q) @ reciprocal
+    k_cart = np.asarray(kpoints) @ reciprocal
     table = tables.plane_wave_table(np.linalg.norm(wave), lmax)
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     slices = _atom_slices(offsets)
     result = np.zeros((len(kpoints), offsets[-1], offsets[-1]), complex)
-    current = polarization is not None
-    # At finite angular cutoff the expansions about the two centres differ.
-    # Average them using transpose parity (+ for density, - for momentum).
+    # Each ordered pair contributes half to both orientations, including diagonal pairs.
     sites = np.asarray(sites)
     for pair in range(rank, len(species)**2, size):
         i, j = divmod(pair, len(species))
         reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
-        images, dr = image_displacements(lattice, sites[j]-sites[i], reach)
-        if not len(dr):
+        images, _ = image_displacements(lattice, sites[j]-sites[i], reach)
+        if not len(images):
             continue
-        value, grad = table.plane_wave_batch(channels[i], channels[j], dr, wave, cal_grad=current)
-        if current:
-            value = 1j*(grad @ polarization) + .5*(wave @ polarization)*value
-        value *= .5*np.exp(1j*(sites[i] @ wave))
-        phase = np.exp(2j*np.pi*(kpoints @ images.T))
-        reverse = phase.conj()*np.exp(-2j*np.pi*(images @ q))
-        result[:, slices[i], slices[j]] += np.einsum('kr,rij->kij', phase, value)
-        result[:, slices[j], slices[i]] += (-1 if current else 1)*np.einsum('kr,rij->kji', reverse, value)
+        forward, reverse = table.plane_wave_bloch_batch(
+            channels[i], channels[j], images @ lattice, k_cart, wave,
+            bra_center=sites[i], ket_center=sites[j], polarization=polarization)
+        result[:, slices[i], slices[j]] += forward
+        result[:, slices[j], slices[i]] += reverse
     return result

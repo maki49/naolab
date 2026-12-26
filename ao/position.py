@@ -39,9 +39,8 @@ class PositionIntegrals:
                 shifts, dr = image_displacements(lattice, sites[j] - sites[i], reach)
                 if not len(shifts):
                     continue
-                s, local = moment.first_moment_batch(t.orbitals[it], ket, dr)
-                x = np.moveaxis(local, -1, 1) + sites[i, :, None, None]*s[:, None]
-                yield i, j, shifts, s, x
+                s, x = moment.first_moment_batch(t.orbitals[it], ket, dr, bra_center=sites[i])
+                yield i, j, shifts, s, np.moveaxis(x, -1, 1)
 
 
 def position_blocks(tables, lattice, sites, species, *, projectors=False, rank=0, size=1):

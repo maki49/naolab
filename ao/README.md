@@ -46,11 +46,11 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 
 ## 位置与速度矩阵
 
-LR 速度和 QED 平面波积分在 MPI 下向 `TwoCenter` 传入 `comm`。启用 `PYABACUS_RI` 或 `PYABACUS_MPI` 的构建按节点共享径向积分和样条导数，其余构建使用进程私有表。各进程按相同顺序首次访问、换表和释放，可用 `with TwoCenter(...) as tables` 管理生命周期。单进程调用和只在根进程建表的 SCF 不需要传入通信域。
+LR 速度和 QED 平面波积分在 MPI 下向 `TwoCenter` 传入 `comm`。启用 `PYABACUS_RI` 或 `PYABACUS_MPI` 的构建按节点共享径向积分、样条导数和实 Gaunt 系数，其余构建使用进程私有表。各进程按相同顺序首次访问、换表和释放，可用 `with TwoCenter(...) as tables` 管理生命周期。单进程调用和只在根进程建表的 SCF 不需要传入通信域。
 
 位置和动量按有向原子对分工。含非局域赝势的乘积按投影子中心分工，先在同一进程收齐该中心的所有 AO 行，再相乘。给 AO 接口传入 `rank` 和 `size` 时返回局部贡献，LR 在投影到 KS 轨道前求和一次。
 
-[位置积分](position.py)沿用 pyabacus 的双中心重叠表。把以 bra 为原点的 $r_\alpha\phi_{lm}$ 分到 $l\pm1$ 两组径向通道，方向余弦系数按角动量缓存，最后加上 $\tau_{i\alpha}S_{ij}(R)$。若 bra 也平移到 $L$ 胞，需在相对平移 $R-L$ 的结果上再加 $L_\alpha S_{ij}(R-L)$，其中 $L_\alpha$ 取笛卡尔分量。普通 `TwoCenter` 可直接使用。对照 `out_mat_r` 时，用独立的一份径向轨道建立 `TwoCenter.for_position(basis, upf, lcao_ecut=...)`，复现原生位置表的加密动量网格。[H₂O 与碳的逐块对照](test/verify_position.py)
+[位置积分](position.py)沿用 pyabacus 的双中心重叠表。把以 bra 为原点的 $r_\alpha\phi_{lm}$ 分到 $l\pm1$ 两组径向通道，用实 Gaunt 系数收缩。向 `first_moment_batch` 传入 `bra_center=sites[i]` 时，C++ 直接在结果中计入 $\tau_{i\alpha}S_{ij}(R)$。若 bra 也平移到 $L$ 胞，需在相对平移 $R-L$ 的结果上再加 $L_\alpha S_{ij}(R-L)$，其中 $L_\alpha$ 取笛卡尔分量。普通 `TwoCenter` 可直接使用。对照 `out_mat_r` 时，用独立的一份径向轨道建立 `TwoCenter.for_position(basis, upf, lcao_ecut=...)`，复现原生位置表的加密动量网格。[H₂O 与碳的逐块对照](test/verify_position.py)
 
 [速度矩阵](velocity.py)提供两条路径。`semilocal_velocity` 计算动量及非局域赝势对易子。`full_velocity` 在非正交基中组合 $H,S,\partial_k H,\partial_k S,r$，可包含精确交换。由基态选择方法、投影到 KS 轨道和写出 LibRPA 文件见 [LR 速度矩阵](../lr-mbpt/README.md#velocity-matrices)。
 
@@ -128,7 +128,17 @@ $$
 
 [`plane_wave_matrices`](two_center.py) 的 `q` 是未折叠的倒格分数坐标。令 $\boldsymbol\kappa$ 为对应的笛卡尔波矢。函数计算 $e^{i\boldsymbol\kappa\cdot\mathbf r}$ 的 AO 矩阵，传入 `polarization` 时计算沿该方向的对称化动量。QED 发射传入 $-q$ 和共轭偏振。MPI 按有向原子对分工，返回值需要在调用端归并一次。
 
-`TwoCenter.plane_wave_table` 按 $|\boldsymbol\kappa|$ 和 `lmax` 复用最近一次的径向表。以 bra 中心为原点，`plane_wave_batch` 用 $j_\lambda(|\boldsymbol\kappa|r)$ 加权径向轨道和实 Gaunt 系数计算积分 $I$ 及其 ket 中心导数。动量积分为 $i\nabla_{\tau_j} I+\boldsymbol\kappa I/2$。乘回 bra 位置处的相位后，将两端展开结果取平均，标量用转置，动量用负转置。这样在有限 `lmax` 下也满足正反向顶角的共轭关系。请对完整波矢做截断收敛测试，非零波矢要求 $l_{\rm bra}+l_{\rm ket}+\lambda_{\max}\leq19$。
+`TwoCenter.plane_wave_table` 按 $|\boldsymbol\kappa|$ 和 `lmax` 复用最近一次的径向表。`pyabacus-int` 在 C++ 内用 $j_\lambda(|\boldsymbol\kappa|r)$ 加权 bra 径向轨道，并按实 Gaunt 系数收缩。`plane_wave_batch` 返回积分 $I$ 和可选的 ket 中心导数，`bra_center` 指定乘回相位 $e^{i\boldsymbol\kappa\cdot\tau_i}$ 所用的中心。`plane_wave_momentum_batch` 返回 $i\nabla_{\tau_j} I+\boldsymbol\kappa I/2$。传入偏振时直接与它作点积，接口内部不取共轭。
+
+周期计算只调用 `plane_wave_bloch_batch`。AO 层分配原子对，筛选周期像并将 $k,q$ 和平移换成笛卡尔量。对每个有向原子对 $(i,j)$，令 $V_{ij}(\mathbf T)$ 为包含 bra 相位的密度或偏振动量块。C++ 按平移 $\mathbf T$ 分批计算并返回两项贡献
+
+$$
+F_{ij}(\mathbf k)=\frac12\sum_{\mathbf T} e^{i\mathbf k\cdot\mathbf T} V_{ij}(\mathbf T),
+\qquad
+B_{ji}(\mathbf k)=\frac{\eta}{2}\sum_{\mathbf T} e^{-i(\mathbf k+\boldsymbol\kappa)\cdot\mathbf T} V_{ij}(\mathbf T)^{\mathsf T}.
+$$
+
+密度取 $\eta=+1$，动量取 $\eta=-1$。AO 层分别将两项加到全局矩阵的 $(i,j)$ 和 $(j,i)$ 块，$i=j$ 时两项均保留。遍历全部有向对便得到两端展开的平均值，在有限 `lmax` 下也满足[正反向顶角的共轭关系](test/test_rayleigh.py)。请对完整波矢做截断收敛测试，非零波矢要求 $l_{\rm bra}+l_{\rm ket}+\lambda_{\max}\leq19$。
 
 ## 数值对照
 
