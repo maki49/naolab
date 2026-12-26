@@ -9,7 +9,7 @@ from pyabacus.ModuleGint import GridIntegrator
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru)
 from abacus_io.scf import SCFBands
-from ao import PeriodicGrid, overlap_matrices
+from ao import PeriodicGrid, TwoCenter, overlap_matrices
 from linalg.parallel import get_comm
 from periodic.domain import GridDomain
 
@@ -143,6 +143,14 @@ class PeriodicOrbitals(ScalarOrbitals):
         err = np.max(abs(overlap - np.eye(self.e.shape[-1])))
         if not np.isfinite(err) or err > 3e-6:
             raise ValueError(f"Ground-state C†SC error {err:.3g}. Check the AO basis and k mesh")
+
+    @cached_property
+    def plane_wave_tables(self):
+        """Use a separate, extended radial mesh without changing the grid orbitals."""
+        return TwoCenter.for_position(load_orbitals(self.orbital_files),
+                                      lcao_ecut=float(self.input["lcao_ecut"]),
+                                      lcao_dk=float(self.input["lcao_dk"]),
+                                      lcao_dr=float(self.input["lcao_dr"]))
 
     @cached_property
     def grid(self):

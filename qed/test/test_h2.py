@@ -1,4 +1,5 @@
 """End-to-end H2 checks from the repository SCF inputs, without saved wavefunctions."""
+from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,6 +7,7 @@ import unittest
 import numpy as np
 
 from ao.test.sampled import sample_bloch
+from periodic.domain import GridDomain
 from periodic.mesh import k_partners
 from dft import run_scf
 from dft.test.verify_scf import prepare
@@ -98,6 +100,28 @@ class HydrogenTest(unittest.TestCase):
         np.testing.assert_allclose(plane_wave_kinetic(g, q, pol), dv*g.domain.sum(current)/(2j),
                                    atol=2e-12, rtol=0)
 
+    def test_rayleigh_vertices(self):
+        g = self.primitive
+        q = np.array([2/3, 0., 0.])
+        pol = np.array([1j, 1., 0.])/np.sqrt(2)
+        minus = k_partners(g.k, g.weights, -q)
+        # Keep the SCF bands fixed, refining only the independent grid quadrature.
+        fine = copy(g)
+        fine.__dict__.pop("grid", None)
+        fine.mesh = tuple(2*n for n in g.mesh)
+        fine.domain = GridDomain(fine.mesh, g.comm if g.comm.size > 1 else None)
+        d = density_vertex(fine, q)
+        j = plane_wave_kinetic(fine, q, pol)
+        for lmax in (2, 8):
+            rho = density_vertex(g, q, rayleigh_lmax=lmax)
+            cur = plane_wave_kinetic(g, q, pol, rayleigh_lmax=lmax)
+            reverse = density_vertex(g, -q, rayleigh_lmax=lmax)[minus]
+            backward = plane_wave_kinetic(g, -q, pol.conj(), rayleigh_lmax=lmax)[minus]
+            np.testing.assert_allclose(rho, reverse.conj().swapaxes(-1, -2), atol=2e-13, rtol=0)
+            np.testing.assert_allclose(cur, backward.conj().swapaxes(-1, -2), atol=2e-13, rtol=0)
+        np.testing.assert_allclose(rho, d, atol=2e-6, rtol=0)
+        np.testing.assert_allclose(cur, j, atol=2e-6, rtol=0)
+
     def test_momentum_blocks(self):
         g = self.primitive
         roots = [FiniteQTDA(g, [x, 0, 0], kernel="lda").solve(3) for x in (0., 1/3, -1/3)]
@@ -140,10 +164,12 @@ class HydrogenTest(unittest.TestCase):
         roots = [FiniteQTDA(g, Q, kernel="lda").solve(3) for Q in (q, -q, 0*q)]
         e = np.array([1., 0., 0.])
         mode = PlaneWaveMode(.78, .04, q, e, plane_wave_kinetic(g, q, e))
-        H, _ = plane_wave_h(roots, [mode], ncells=3, nph=2)
-        rho = density_m(roots, 2*q, ncells=3)
-        self.assertGreater(np.max(abs(rho-density_m(roots, -q, ncells=3))), .01)
-        np.testing.assert_allclose(H[20:, :10], mode.a0**2/np.sqrt(2)*rho, atol=1e-14)
+        for lmax in (None, 6):
+            H, _ = plane_wave_h(roots, [mode], ncells=3, nph=2, rayleigh_lmax=lmax)
+            rho = density_m(roots, 2*q, ncells=3, rayleigh_lmax=lmax)
+            folded = density_m(roots, -q, ncells=3, rayleigh_lmax=lmax)
+            self.assertGreater(np.max(abs(rho-folded)), .01)
+            np.testing.assert_allclose(H[20:, :10], mode.a0**2/np.sqrt(2)*rho, atol=1e-14)
 
     def test_real_gamma_casida(self):
         w = np.array([.78, .68])

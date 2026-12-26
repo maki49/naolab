@@ -120,6 +120,12 @@ $$
 
 原生 CPU 核按空间块流式计算 AO 及梯度，临时数组随线程复用。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
 
+### 平面波的双中心积分
+
+[`plane_wave_matrices`](two_center.py) 的 `q` 是未折叠的倒格分数坐标。令 $\boldsymbol\kappa$ 为对应的笛卡尔波矢。函数计算 $e^{i\boldsymbol\kappa\cdot\mathbf r}$ 的 AO 矩阵，传入 `polarization` 时计算沿该方向的对称化动量。QED 发射传入 $-q$ 和共轭偏振。MPI 按有向原子对分工，返回值需要在调用端归并一次。
+
+`TwoCenter.plane_wave_table` 按 $|\boldsymbol\kappa|$ 和 `lmax` 复用最近一次的径向表。以 bra 中心为原点，`plane_wave_batch` 用 $j_\lambda(|\boldsymbol\kappa|r)$ 加权径向轨道和实 Gaunt 系数计算积分 $I$ 及其 ket 中心导数。动量积分为 $i\nabla_{\tau_j} I+\boldsymbol\kappa I/2$。乘回 bra 位置处的相位后，将两端展开结果取平均，标量用转置，动量用负转置。这样在有限 `lmax` 下也满足正反向顶角的共轭关系。请对完整波矢做截断收敛测试，非零波矢要求 $l_{\rm bra}+l_{\rm ket}+\lambda_{\max}\leq19$。
+
 ## 数值对照
 
 从仓库根目录运行。双中心和格点脚本分别核对 H₂ 导数矩阵和金刚石 Si 的 $S(R)$。位置积分测试逐块比较 H₂O 和碳的三个笛卡尔分量，并检查投影子随原点移动的变换。速度测试覆盖非正交基对易子和边界镜像。

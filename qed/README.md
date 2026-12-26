@@ -50,6 +50,8 @@ def momentum_block(g, roots, q, omega, a0, *, ncells, nph, total_q):
 
 [密度和动量矩阵元](src/vertices.py)先在 [AO 层](../ao/README.md#有限动量的原胞积分)投影完整光场，再用 $C([k-q])^\dagger V_{[k-q],k}C(k)$ 变换到能带表象，并对各 MPI 分片求和。发射对应的动量转移为 $-q$。胞内场 $e^{-2\pi i q\cdot r}$ 使用未折叠的 $q$，因而 $q$ 与 $q+G$ 可有不同的矩阵元。
 
+平面波默认在原胞格点上积分。给 `density_vertex`、`plane_wave_kinetic` 或 `density_m` 传入非负整数 `rayleigh_lmax` 可改用双中心 Rayleigh 展开。要同时用于一次和二次项，在构造 `mode.vertex` 时给 `plane_wave_kinetic` 传入该参数，并给 `plane_wave_h` 也传入该参数。后者只控制 $A^2$ 项的密度。请按包括 $q_\alpha+q_\beta$ 在内的最大完整波矢检查角动量截断收敛。
+
 **适用范围**　均匀模可省略 `vertex`。有限动量必须显式提供矩阵元。上例 `plane_wave_kinetic` 只算动能贡献，使用非局域赝势或交换时还需提供相应的电流修正。内置二次项采用局域最小耦合，投影 $q_\alpha-q_\beta$ 和 $q_\alpha+q_\beta$ 处的密度，包含基态背景。没有实现非局域势的二阶场导数。若输入光子频率已吸收抗磁项，需要先处理重复计数。
 
 ## 联合 Casida 响应

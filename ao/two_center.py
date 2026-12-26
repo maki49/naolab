@@ -3,7 +3,7 @@ from functools import cached_property
 
 import numpy as np
 
-from periodic.images import image_phases
+from periodic.images import image_displacements, image_phases
 from .spinor import build_spinor_projectors, spin_diagonal, spin_trace
 
 
@@ -64,6 +64,14 @@ class TwoCenter:
         nr = int(np.ceil(tables._mesh[1]/lcao_dr)) + 1
         tables._mesh = (nr, (nr-1)*lcao_dr)
         return tables
+
+    def plane_wave_table(self, magnitude, lmax):
+        """Retain only the last radial table, shared by all directions of a shell."""
+        key = (magnitude, lmax)
+        if getattr(self, "_wave_key", None) != key:
+            self._wave_table = _table(self.basis, self.basis, "S", self._mesh, plane_wave=key)
+            self._wave_key = key
+        return self._wave_table
 
     @cached_property
     def s(self):
@@ -354,3 +362,37 @@ def two_center_derivatives(basis, projectors, lattice, sites, species, layout, r
             dvnl[atom][:, u, :] -= left[:, u, :]
             dvnl[atom][:, :, v] -= right[:, :, v]
     return overlap, ds, dt, dvnl, offsets
+
+
+def plane_wave_matrices(tables, lattice, sites, species, kpoints, q, lmax, *,
+                        polarization=None, rank=0, size=1):
+    """Local AO blocks of exp(i q.r) or its symmetrized momentum along polarization.
+
+    q is the full (unfolded) transfer in reciprocal fractions. Each rank
+    handles a disjoint set of ordered atom pairs. Sum contributions once.
+    """
+    wave = 2*np.pi*np.asarray(q) @ np.linalg.inv(lattice).T
+    table = tables.plane_wave_table(np.linalg.norm(wave), lmax)
+    channels = [tables.orbitals[it] for it in species]
+    offsets = np.cumsum([0, *map(len, channels)])
+    slices = _atom_slices(offsets)
+    result = np.zeros((len(kpoints), offsets[-1], offsets[-1]), complex)
+    current = polarization is not None
+    # At finite angular cutoff the expansions about the two centres differ.
+    # Average them using transpose parity (+ for density, - for momentum).
+    sites = np.asarray(sites)
+    for pair in range(rank, len(species)**2, size):
+        i, j = divmod(pair, len(species))
+        reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
+        images, dr = image_displacements(lattice, sites[j]-sites[i], reach)
+        if not len(dr):
+            continue
+        value, grad = table.plane_wave_batch(channels[i], channels[j], dr, wave, cal_grad=current)
+        if current:
+            value = 1j*(grad @ polarization) + .5*(wave @ polarization)*value
+        value *= .5*np.exp(1j*(sites[i] @ wave))
+        phase = np.exp(2j*np.pi*(kpoints @ images.T))
+        reverse = phase.conj()*np.exp(-2j*np.pi*(images @ q))
+        result[:, slices[i], slices[j]] += np.einsum('kr,rij->kij', phase, value)
+        result[:, slices[j], slices[i]] += (-1 if current else 1)*np.einsum('kr,rij->kji', reverse, value)
+    return result
