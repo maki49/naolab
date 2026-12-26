@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.linalg import block_diag
 from scipy.sparse import csr_matrix
 
 from .group import stars
@@ -115,6 +116,31 @@ class InvariantDensityMap:
             if part.image is not None and part.image.anti:
                 out[:] = out.conj()
         return p
+
+    def density_factors(self, p):
+        """Factor the unweighted SA density into signed occupied columns per k.
+
+        Only the small copy blocks need eigensolves. Replicate their factors
+        over partners in exactly the order used by orbital_frame().
+        """
+        factors = [None]*len(self.sym.k)
+        for part in self.parts:
+            data = p[part.columns]
+            rotations, signs = [], []
+            start = 0
+            for z in self.blocks[part.owner]:
+                d, _, m = z.shape
+                block = data[start:start+m*m].reshape(m, m)/np.sqrt(part.weight*d)
+                f, u = np.linalg.eigh(.5*(block+block.conj().T))
+                # Remove roundoff in the null space, retaining negative smearing weights.
+                keep = abs(f) > np.finfo(float).eps*m*max(1., abs(f).max())
+                rotations.extend([u[:, keep]*np.sqrt(abs(f[keep]))]*d)
+                signs.extend([np.sign(f[keep])]*d)
+                start += m*m
+            pair = block_diag(*rotations), np.concatenate(signs)
+            for k in part.members:
+                factors[k] = pair
+        return factors
 
     def unpack_potential(self, vector):
         """Weighted adjoint of pack_density on Hermitian, time-even matrices."""

@@ -102,6 +102,63 @@ class AdaptedSCF(unittest.TestCase):
         self.assertAlmostEqual(result["energy_Ry"], -2.397117410993386, delta=1.e-9)
 
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_nonzero_force_with_one_fit(self):
+        from unittest.mock import patch
+        from ao.ri import ri_tables
+        from pyabacus.ModuleRI import RIIntegrator
+
+        case = ROOT/"dfpt/examples/h2-ddh"
+        ref = run_scf(case, symmetry=1, forces=True)
+        self.assertGreater(abs(ref["forces_Ry_per_bohr"][1, 0]), 1.e-2)
+        for kernel, grid in (("ri", "orbitals"), ("ri-aux", "table")):
+            if kernel == "ri-aux" and not hasattr(RIIntegrator, "auxiliary_indices"):
+                continue
+            with (patch("ao.ri.ri_tables", wraps=ri_tables) as fit,
+                  patch("dft.src.forces.fvl", side_effect=AssertionError("full grid")),
+                  patch("dft.src.scf.Fock", side_effect=AssertionError("AO refit"))):
+                state = run_scf(case, forces=True, symmetry_exchange=kernel, symmetry_grid=grid)
+            self.assertEqual(fit.call_count, 1)
+            self.assertTrue(state["converged"])
+            np.testing.assert_allclose(state["forces_Ry_per_bohr"], ref["forces_Ry_per_bohr"],
+                                       atol=1.e-9, rtol=0.)
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
+    def test_fixed_density_exchange_derivative(self):
+        from types import SimpleNamespace
+
+        from dft.src.exchange import Fock, expectation
+        from dft.src.inputs import System
+        from dft.src.scf import _Orbitals
+        from lr.domain import GridDomain
+        from lr.parallel import get_comm
+        from symbasis.options import Integrals
+
+        case = ROOT/"dfpt/examples/h2-ddh"
+        g, comm = System(case), get_comm()
+        g.symmetry, g.cal_force = 1, True
+        domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
+        orb = _Orbitals(g, domain, comm, "cpu", symmetry_basis=True, integrals=Integrals(exchange="ri"))
+        dm = np.broadcast_to([[.6, .35], [.35, .6]], orb.s.shape)
+        cache = orb.integrals
+        p = cache.mapping.pack_density(dm)
+        force = orb.sym.forces(domain.sum(cache.explicit_force(orb, p, None)))
+
+        # Displace just one atom. Keep the full AO density fixed, without
+        # differentiating a change of frame or a new SCF solution.
+        full = orb.sym.matrices([dm])
+        bare = System(case)
+        ao = SimpleNamespace(g=bare, domain=domain, offsets=orb.offsets, comm=comm, sym=None, gamma=False)
+
+        def energy(dx):
+            bare.sites[1, 0] = g.sites[1, 0]+dx
+            kx = Fock(ao, "libri", "cpu").matrix(full)
+            return .5*expectation(kx, full, bare.weights)
+
+        h = 1.e-4
+        self.assertGreater(abs(force[1, 0]), 1.e-2)
+        self.assertAlmostEqual(force[1, 0], (energy(-h)-energy(h))/(2*h), delta=5.e-7)
+
+    @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_factorized_exchange(self):
         from unittest.mock import patch
 
@@ -174,19 +231,22 @@ class AdaptedSCF(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_random_hermitian_and_time_reversal(self):
+        from ao import fvl, pack_density
         from dft.src.adapted import prepare_integrals
         from dft.src.exchange import Fock
         from dft.src.inputs import System
         from dft.src.scf import _Orbitals
         from lr.domain import GridDomain
         from lr.parallel import get_comm
+        from symbasis.derivatives import InvariantDerivatives
         from symbasis.options import Integrals
 
         with TemporaryDirectory() as tmp:
             case = Path(tmp)
             si_input(case, hybrid=True)
             g, comm = System(case), get_comm()
-            g.symmetry = 1
+            g.symmetry, g.cal_force = 1, True
+            g.grad_thresholds = dict(c_threshold=1.e-3, v_threshold=1.e-3)
             # A generic origin excludes nontrivial FFT rotations. The two
             # unitary stars at +/- 1/3 are only related by conjugation.
             g.sites += np.array([.037, .083, .021])
@@ -199,7 +259,8 @@ class AdaptedSCF(unittest.TestCase):
             x = rng.normal(size=orb.s.shape)+1j*rng.normal(size=orb.s.shape)
             dm = x+x.conj().swapaxes(-1, -2)
             v = rng.normal(size=g.mesh)[domain.real_slice].copy()
-            reference = Fock(orb, "libri", "cpu").matrix([dm])
+            fock = Fock(orb, "libri", "cpu")
+            reference = fock.matrix([dm])
             potential = orb.project(v)
             projected = prepare_integrals(orb, Integrals("orbitals", "matrix"))
             mapping = projected.mapping
@@ -207,6 +268,20 @@ class AdaptedSCF(unittest.TestCase):
             p = mapping.pack_density(dm)
             np.testing.assert_allclose(mapping.project(mapping.partners(p)), p, atol=1.e-12)
             np.testing.assert_allclose(projected.exchange(p), reference, atol=3.e-10, rtol=0.)
+            # A complex indefinite density exercises the signs of the copy
+            # eigenvalues. Neither the physical grid nor bond forces vanish.
+            streamed = prepare_integrals(orb, Integrals("table", "ri"))
+            products = streamed.kernel.products
+            self.assertGreater(products.gradient_bytes, 0)
+            derivative = InvariantDerivatives(streamed.mapping, p, products.coeff)
+            force = domain.sum(derivative.exchange_force(streamed.kernel, reduce_pairs=False,
+                                                          strip_bytes=4096))
+            np.testing.assert_allclose(force, fock.force([dm]), atol=3.e-10, rtol=0.)
+            np.testing.assert_allclose(force.sum(axis=0), 0., atol=1.e-12)
+            packed = pack_density(orb.grid, dm*g.weights[:, None, None], orb.offsets, kpoints=g.k)
+            expected = domain.sum(fvl(orb.grid, v, packed, packed=True))
+            actual = domain.sum(derivative.grid_force(streamed.grid, orb.grid, v))
+            np.testing.assert_allclose(actual, expected, atol=3.e-10, rtol=0.)
             from pyabacus.ModuleRI import RIIntegrator
             if hasattr(RIIntegrator, "auxiliary_indices"):
                 streamed = prepare_integrals(orb, Integrals(exchange="ri-aux"))

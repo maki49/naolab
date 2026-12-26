@@ -5,6 +5,7 @@ import numpy as np
 
 from ao.products import PairProducts
 from ao.ri import bvk_mesh
+from symbasis.derivatives import InvariantDerivatives
 from symbasis.exchange import project_exchange
 from symbasis.factorized import FactorizedExchange, factorized_exchange
 from symbasis.grid import DensityMap, GridOrbits
@@ -35,6 +36,23 @@ class SCFIntegrals:
             return self._potential(self.kernel.apply(self.mapping, p))[None]
         return self._potential(self.kernel @ p)[None]
 
+    @property
+    def exchange_gradients(self):
+        return isinstance(self.kernel, FactorizedExchange) and self.kernel.products.gradients is not None
+
+    def explicit_force(self, orbitals, p, field):
+        """Local forces for the cached grid and/or factorized RI exchange."""
+        g = orbitals.g
+        frame = self.kernel.products.coeff if self.exchange_gradients else self.mapping.orbital_frame()
+        derivative = InvariantDerivatives(self.mapping, p, frame)
+        out = np.zeros_like(g.sites)
+        if self.grid is not None:
+            out += derivative.grid_force(self.grid, orbitals.grid, field)
+        if self.exchange_gradients:
+            exact = not (any(g.thresholds.values()) or any(g.grad_thresholds.values()))
+            out += derivative.exchange_force(self.kernel, reduce_pairs=exact)
+        return out
+
 
 def _exchange(orbitals, options, mapping, frame, partner, required_grid):
     g, sym, comm = orbitals.g, orbitals.sym, orbitals.comm
@@ -53,10 +71,11 @@ def _exchange(orbitals, options, mapping, frame, partner, required_grid):
         return None
     products = PairProducts.fit(g.lattice, g.sites, g.species, g.orbitals, sym.k, sym.weights,
                                 np.diff(orbitals.offsets), frame, g.ri, g.thresholds, comm,
-                                options.limit-size-(required_grid if options.factorized else 0))
+                                options.limit-size-(required_grid if options.factorized else 0),
+                                grad_thresholds=g.grad_thresholds if g.cal_force and options.factorized else None)
     if products is None:
         if options.require_exchange:
-            raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+            raise MemoryError("RI half transforms and any cached gradients exceed symmetry_memory_mib")
         return None
     # P is spin summed. The shared direct kernel is unsigned, in Hartree.
     scale = -2*g.alpha/(g.degeneracy*len(sym.k))

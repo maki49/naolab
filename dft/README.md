@@ -149,10 +149,13 @@ F = \sum_{ks}\mathrm{Re}\,\mathrm{Tr}
 +\sum_s F_{\rm AO}[V_{{\rm eff},s},P_s]
 -\int \rho\,\partial V_{\rm ion,loc}
 -\int \bar V_{\rm xc}\,\partial\rho_c
--\partial E_{\rm ion}.
+-\partial E_{\rm ion}
+-\left.\partial E_{\rm x}^{\rm exact}\right|_{P}.
 $$
 
 [双中心收缩](../ao/two_center.py)同时移动 AO 和非局域投影子，逐原子对累加相反的力。[`ao.fvl`](../ao/grid.py) 只负责固定局域场时两端 AO 的导数，复用计算密度时打包的实空间矩阵。局域离子势的显式导数由 `LocalIonicPotential.force` 计算，NLCC 用自旋平均 XC 势，离子间力用 Ewald 求和。格点力在各 MPI 进程的局部网格计算后归约，双中心项与 Ewald 力在 rank 0 计算后广播。
+
+最后一项包含所选泛函的精确交换比例，纯半局域泛函取零。标量体系启用[对称适应基积分](SYMMETRY.md#收敛后的解析力)后，格点基组力可用代表点求和，`ri` 和 `ri-aux` 在初次拟合时保留导数用于交换力。
 
 [对照脚本](test/verify_scf.py)加 `--forces --work build/dft-forces` 会将 Si 移离对称位置，再按 ABACUS 的输出约定扣除平均力。含 `--spin` 和 `--nlcc-pp-orb` 的七个算例在单进程和 2 个 MPI 进程各 2 线程下最大分量差为 $3.33\times10^{-6}$ eV/Å。[展宽 Si 测试](test/test_scf.py)直接用重新自洽的自由能中心差分核对未减漂移的原子力。
 

@@ -70,6 +70,17 @@ class CoulombGrid:
         return dense.conj() if conjugate else dense
 
 
+def _relative_gradients(components, threshold):
+    """Group local Gamma derivatives by directed atom pair, then folded image."""
+    bonds, size = {}, 0
+    for axis, blocks in enumerate(components):
+        for (i, j, r), value in blocks.items():
+            if i != j and np.max(abs(value)) > threshold:
+                bonds.setdefault((i, j), {}).setdefault(r, []).append((axis, value))
+                size += value.nbytes
+    return bonds, size
+
+
 class PairProducts:
     """Store the translated half of each vertex, never all (k,l) products.
 
@@ -80,12 +91,24 @@ class PairProducts:
 
     @classmethod
     def fit(cls, lattice, sites, species, files, k, weights, counts, coeff, options,
-            thresholds, comm, max_bytes):
+            thresholds, comm, max_bytes, *, grad_thresholds=None):
         mesh = bvk_mesh(k, weights)
-        cs, vs, _, _, labels = fit_periodic(lattice, sites, species, files, mesh, options, comm,
-                                            return_auxiliary=True)
-        return cls.from_blocks(mesh, k, counts, coeff, cs, vs, max_bytes,
-                               thresholds=thresholds, comm=comm, auxiliary=labels)
+        cs, vs, dc, dv, labels = fit_periodic(lattice, sites, species, files, mesh, options, comm,
+                                              derivatives=grad_thresholds is not None,
+                                              return_auxiliary=True)
+        gradients, reserved = None, 0
+        if grad_thresholds is not None:
+            dc, c_bytes = _relative_gradients(dc, grad_thresholds["c_threshold"])
+            dv, v_bytes = _relative_gradients(dv, grad_thresholds["v_threshold"])
+            gradients, reserved = (dc, dv), c_bytes+v_bytes
+            # Every rank must make the same cache decision, including empty rows.
+            if comm is not None and comm.size > 1:
+                reserved = max(comm.allgather(reserved))
+        result = cls.from_blocks(mesh, k, counts, coeff, cs, vs, max_bytes-reserved,
+                                 thresholds=thresholds, comm=comm, auxiliary=labels)
+        if result is not None:
+            result.gradients, result.gradient_bytes = gradients, reserved
+        return result
 
     @classmethod
     def from_blocks(cls, mesh, k, counts, coeff, cs, vs, max_bytes, *, thresholds=None, comm=None,
@@ -104,6 +127,7 @@ class PairProducts:
 
     def __init__(self, mesh, k, counts, aux, coeff, cs, vs, thresholds, comm):
         self.mesh = mesh
+        self.gradients, self.gradient_bytes = None, 0
         self.indices = np.rint(k*mesh).astype(int)
         self.ao = _slices(counts)
         self.coeff = coeff
@@ -130,7 +154,7 @@ class PairProducts:
     def nbytes(self):
         # A symmetry cache can replace the dense FFT grid with a per-transfer
         # representation supporting the same vq[q] access for all consumers.
-        return self.vq.nbytes + sum(x.nbytes for x in self.half)
+        return self.gradient_bytes + self.vq.nbytes + sum(x.nbytes for x in self.half)
 
     def transfer(self, k, l):
         return tuple((self.indices[l]-self.indices[k]) % self.mesh)
@@ -138,14 +162,15 @@ class PairProducts:
     def vertex(self, k, l, bands, other=None, *, rows=None, rotations=None):
         """B[P,mn] for psi_m(k)^* psi_n(l), optionally on a strip of auxiliary rows.
 
-        Apply any band rotations on the atom-local halves once, before
-        combining the two centres or splitting the auxiliary channels.
+        Apply rotations (including rectangular occupied factors) on the
+        atom-local halves before combining centres or splitting channels.
         """
         if other is None:
             other = bands
         start, stop = (0, self.naux) if rows is None else (rows.start, rows.stop)
-        result = np.empty((stop-start, self.coeff[k, :, bands].shape[1],
-                           self.coeff[l, :, other].shape[1]), complex)
+        widths = ((self.coeff[k, :, bands].shape[1], self.coeff[l, :, other].shape[1])
+                  if rotations is None else tuple(a.shape[1] for a in rotations))
+        result = np.empty((stop-start, *widths), complex)
         for u, aux, half in zip(self.ao, self.aux, self.half):
             lo, hi = max(start, aux.start), min(stop, aux.stop)
             if lo >= hi:
@@ -156,8 +181,8 @@ class PairProducts:
             if rotations is not None:
                 a, b = rotations
                 left, right = left @ a, right @ b
-                x = (x.reshape(-1, len(a)) @ a).reshape(x.shape)
-                y = (y.reshape(-1, len(b)) @ b).reshape(y.shape)
+                x = (x.reshape(-1, len(a)) @ a).reshape(*x.shape[:2], widths[0])
+                y = (y.reshape(-1, len(b)) @ b).reshape(*y.shape[:2], widths[1])
             result[lo-start:hi-start] = left.conj().T @ y + x.conj().swapaxes(1, 2) @ right
         return result.reshape(stop-start, -1)
 

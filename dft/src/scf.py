@@ -190,6 +190,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     It selects symmetry=1 when no symmetry override is given.
     symmetry_grid ("table", "orbitals", "auto") and symmetry_exchange
     ("matrix", "ri", "ri-aux", "auto") imply symmetry_basis. Both default to "ao".
+    For forces, cached grids use representative points. The ri and ri-aux
+    modes retain local RI gradients to avoid a second fit at convergence.
     Auto modes use symmetry_memory_mib per rank for projected integrals.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
@@ -306,8 +308,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if converged and g.cal_force:
         force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
-        if g.alpha:
-            # Projected SCF still uses the fixed-AO derivatives, once at convergence.
+        if g.alpha and not (projected and cached.exchange_gradients):
+            # Matrix mode has released the fitted factors and uses the AO derivative.
             derivatives = exchange if exchange is not None else Fock(orbitals, exx_backend, device)
             force += derivatives.force(density.kdm)
         if sym:
