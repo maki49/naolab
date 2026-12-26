@@ -12,8 +12,8 @@ def _adjoint(a):
     return a.conj().swapaxes(-1, -2)
 
 
-def semilocal_velocity(tables, lattice, sites, species, kpoints, *, position_tables=None):
-    """Return p + i[Vnl,r] at each k, shape (nk,3,nao,nao).
+def semilocal_velocity(tables, lattice, sites, species, kpoints, *, position_tables=None, rank=0, size=1):
+    """Local part of p + i[Vnl,r] at each k, shape (nk,3,nao,nao).
 
     The SCF overlap derivative is taken with respect to the ket centre. Both
     B=<AO|beta> and X=<AO|r|beta> in the commutator use the position tables.
@@ -21,15 +21,16 @@ def semilocal_velocity(tables, lattice, sites, species, kpoints, *, position_tab
     channels = [tables.orbitals[it] for it in species]
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
-    v = np.empty((nk, 3, nao, nao), complex)
-    for u, w, args in _ao_blocks(tables.basis, lattice, sites, species, kpoints, channels, slices):
+    v = np.zeros((nk, 3, nao, nao), complex)
+    for u, w, args in _ao_blocks(tables.basis, lattice, sites, species, kpoints, channels, slices,
+                                 rank=rank, size=size):
         _, ds = bloch_block(tables.s, *args)
         v[:, :, u, w] = 1j*ds
 
     pos = position_tables or tables
     if tables.spinor or pos.spinor:
         raise ValueError("The velocity commutator requires scalar projectors")
-    pairs = pos.position.pairs(lattice, sites, species, projectors=True)
+    pairs = pos.position.pairs(lattice, sites, species, projectors=True, rank=rank, size=size)
     for j, group in groupby(pairs, key=lambda pair: pair[1]):
         coupling = np.asarray(pos.info[species[j]].coupling)
         b = np.zeros((nk, nao, len(coupling)), complex)
@@ -93,18 +94,19 @@ def fold_blocks(blocks, lattice, kpoints, offsets, *, derivatives=False):
     return (matrix, derivative) if derivatives else matrix
 
 
-def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True):
-    """T+Vnl, S and optionally their Cartesian k derivatives, spin-major for spinors."""
+def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True, rank=0, size=1):
+    """Local contributions to T+Vnl, S and optionally their Cartesian k derivatives, spin-major for spinors."""
     channels = [tables.orbitals[it] for it in species]
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
-    s = np.empty((nk, nao, nao), complex)
+    s = np.zeros((nk, nao, nao), complex)
     dim = 2*nao if tables.spinor else nao
     h = np.zeros((nk, dim, dim), complex)
     if derivatives:
-        ds = np.empty((nk, 3, nao, nao), complex)
+        ds = np.zeros((nk, 3, nao, nao), complex)
         dh = np.zeros((nk, 3, dim, dim), complex)
-    for j, jt in enumerate(species):
+    for j in range(rank, len(species), size):
+        jt = species[j]
         ket = tables.projector_channels[jt]
         b = np.zeros((nk, nao, len(ket)), complex)
         if derivatives:
@@ -151,11 +153,11 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True)
     return (h, s, dh, ds) if derivatives else (h, s)
 
 
-def position_matrices(tables, lattice, sites, species, kpoints):
-    """Bloch sum of <mu,0|r|nu,R>. Keep the cell-origin term even at finite k."""
+def position_matrices(tables, lattice, sites, species, kpoints, *, rank=0, size=1):
+    """Local Bloch sum of <mu,0|r|nu,R>. Keep the cell-origin term even at finite k."""
     slices = _atom_slices(np.cumsum([0]+[len(tables.orbitals[it]) for it in species]))
     r = np.zeros((len(kpoints), 3, slices[-1].stop, slices[-1].stop), complex)
-    for i, j, shifts, _, moment in tables.position.pairs(lattice, sites, species):
+    for i, j, shifts, _, moment in tables.position.pairs(lattice, sites, species, rank=rank, size=size):
         phase = np.exp(2j*np.pi*(kpoints @ shifts.T))
         r[:, :, slices[i], slices[j]] = np.einsum("kr,raij->kaij", phase, moment)
     return r

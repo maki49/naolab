@@ -123,5 +123,35 @@ class TestParallel(unittest.TestCase):
         comm.Barrier()
 
 
+@unittest.skipUnless(MPI.COMM_WORLD.size > 1, "requires MPI workers")
+class DistributedVelocity(unittest.TestCase):
+    def test_pair_and_projector_ownership(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pyabacus.ModuleNAO import TwoCenterIntegrator
+        from dft import run_scf
+        from dft.test.verify_scf import prepare
+        from lr.periodic_orbitals import PeriodicOrbitals
+        from lr.velocity import ao_velocity
+
+        comm = MPI.COMM_WORLD
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)/"h2"
+            prepare(case, "h2")
+            state = run_scf(case, comm=comm)
+        g = PeriodicOrbitals.from_scf(state, comm=comm)
+        serial = PeriodicOrbitals.from_scf(state, comm=MPI.COMM_SELF)
+        for method in ("semilocal", "full"):
+            reference = ao_velocity(serial, method)
+            original = TwoCenterIntegrator.first_moment_batch
+            with patch.object(TwoCenterIntegrator, "first_moment_batch", autospec=True, side_effect=original) as calls:
+                value = ao_velocity(g, method)
+            counts = comm.allgather(calls.call_count)
+            self.assertEqual(sum(counts), 4)
+            self.assertGreater(sum(n > 0 for n in counts), 1)
+            np.testing.assert_allclose(value, reference, atol=1.e-11, rtol=0.)
+
+
 if __name__ == '__main__':
     unittest.main()

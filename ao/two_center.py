@@ -107,10 +107,12 @@ def _atom_slices(offsets):
     return [slice(start, stop) for start, stop in zip(offsets[:-1], offsets[1:])]
 
 
-def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices):
+def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices, *, rank=0, size=1):
     sites = np.asarray(sites)
     for i, bra in enumerate(channels):
         for j, ket in enumerate(channels):
+            if (i*len(channels)+j) % size != rank:
+                continue
             reach = basis.rcut_max(species[i]) + basis.rcut_max(species[j])
             r, phase = image_phases(lattice, sites[j] - sites[i], reach, kpoints)
             yield slices[i], slices[j], (bra, ket, r, phase)

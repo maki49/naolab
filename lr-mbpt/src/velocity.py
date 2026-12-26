@@ -65,7 +65,8 @@ def _local_blocks(g, offsets, alpha, libxc):
 
 def hamiltonian(g, tables, *, libxc=None):
     """Rebuild H (Ry), S, dH/dk and dS/dk without reading real-space SCF matrices."""
-    h, s, dh, ds = core_matrices(tables, g.lattice, g.sites, g.species, g.k)
+    h, s, dh, ds = core_matrices(tables, g.lattice, g.sites, g.species, g.k,
+                                 rank=g.comm.rank, size=g.comm.size)
     kernel, alpha = _exchange(g)
     offsets = np.cumsum([0, *map(len, g.channels)])
     blocks = _local_blocks(g, offsets, alpha, libxc)
@@ -73,9 +74,9 @@ def hamiltonian(g, tables, *, libxc=None):
         for key, block in ground_exchange_blocks(g, kernel).items():
             blocks[key] = blocks.get(key, 0.) + alpha*block
     local, derivative = fold_with_derivatives(blocks, g.lattice, g.k, offsets)
-    h += g.domain.sum(local)
-    dh += g.domain.sum(derivative)
-    return h, s, dh, ds
+    h += local
+    dh += derivative
+    return tuple(g.domain.sum(matrix) for matrix in (h, s, dh, ds))
 
 
 def ao_velocity(g, method="auto", *, libxc=None):
@@ -90,9 +91,11 @@ def ao_velocity(g, method="auto", *, libxc=None):
                                  lcao_ecut=float(inp["lcao_ecut"]), lcao_dk=float(inp["lcao_dk"]),
                                  lcao_dr=float(inp["lcao_dr"]))
     args = g.lattice, g.sites, g.species, g.k
+    partition = dict(rank=g.comm.rank, size=g.comm.size)
     if method == "semilocal":
-        return semilocal_velocity(tables, *args, position_tables=pos)
-    return full_velocity(*hamiltonian(g, tables, libxc=libxc), position_matrices(pos, *args))
+        return g.domain.sum(semilocal_velocity(tables, *args, position_tables=pos, **partition))
+    position = g.domain.sum(position_matrices(pos, *args, **partition))
+    return full_velocity(*hamiltonian(g, tables, libxc=libxc), position)
 
 
 def ks_velocity(g, method="auto", *, libxc=None):
