@@ -116,6 +116,8 @@ $$
 
 对矢量场 $\mathbf F_q$，`project_momentum` 计算 $(\mathbf p\cdot\mathbf F_q+\mathbf F_q\cdot\mathbf p)/2$。`cal_gint_momentum_q` 先将左侧梯度与矢量场收缩，在每个像上乘势投影相位后得到 $L(R)$。最终矩阵块为 $[e^{2\pi i q\cdot R}L(-R)^T-L(R)]/(2i)$。两项含有同一个复场，只转置轨道指标。完整的 Bloch AO 和 KS 波函数采样仅用于[测试对照](test/sampled.py)。
 
+`basis_density(dm, weights, q, atoms=None)` 将厄米基态密度矩阵的实空间实部交给 `cal_gint_basis_density_q`。每个自旋通道的收缩结果由所有位移方向和动量共用。可传单个 $q$ 或一批 $q$，后者在输出前增加动量轴。`atoms` 选择所需原子及其顺序，便于限制输出内存。
+
 原生 CPU 核按空间块流式计算 AO 及梯度，临时数组随线程复用。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
 
 ## 数值对照

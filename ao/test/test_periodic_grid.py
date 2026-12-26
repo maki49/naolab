@@ -103,6 +103,9 @@ class PeriodicGridTest(unittest.TestCase):
         q = np.array([.25, 0., 0.])
         partner = [3, 2, 0, 1]
         dn = grid.basis_density([p], self.w, q)[0]
+        batch = grid.basis_density([p, 2*p], self.w, [q, -q], atoms=[1, 0])
+        np.testing.assert_allclose(batch[0, 0], dn[::-1], atol=2e-12)
+        np.testing.assert_allclose(batch[1, 1], 2*dn[::-1].conj(), atol=2e-12)
         ket = grid.ket_derivative(self.f.real)
         for k, a in enumerate(self.chi):
             for axis in range(3):
