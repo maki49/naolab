@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ao.low_rank import Factors, exchange_matrix
 from ao.products import PairProducts
 from ao.ri import bvk_mesh
 from symbasis.derivatives import InvariantDerivatives
@@ -31,7 +32,20 @@ class SCFIntegrals:
         mesh = self.grid.orbits.domain.mesh
         return self.grid.density(p).real.reshape(-1, *mesh[1:])
 
-    def exchange(self, p):
+    def exchange(self, p, *, low_rank=False):
+        if low_rank and isinstance(self.kernel, FactorizedExchange):
+            # The copy coordinates contain sqrt(star weight) and the partner
+            # normalization. Restore sqrt(w_k) before the adjoint projection.
+            nk = len(self.mapping.sym.k)
+            factors = [Factors(u, s) for u, s in self.mapping.density_factors(p)]
+            def directed():
+                for k, l, count, reverse in self.kernel.pairs:
+                    yield k, l, count
+                    if reverse:
+                        yield l, k, count
+            h = exchange_matrix(self.kernel.products, factors, pairs=directed())
+            y = self.mapping.project(h.swapaxes(1, 2))*(-self.kernel.scale*np.sqrt(nk)/2)
+            return self._potential(self.mapping.sym.domain.sum(y))[None]
         if isinstance(self.kernel, FactorizedExchange):
             return self._potential(self.kernel.apply(self.mapping, p))[None]
         return self._potential(self.kernel @ p)[None]

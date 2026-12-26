@@ -95,6 +95,10 @@ $$
 
 启用 `symmetry 1` 时，SCF 只求解不可约 $k$ 点，对格点密度和 AO 密度矩阵做群平均。另设 `exx_symmetry_realspace 1` 或传入 `--exx-symmetry-realspace` 可让原生收缩只计算实空间代表块。见[恢复公式和两种后端的计时](SYMMETRY.md#实空间交换约化)。
 
+`run_scf(..., forces=True, low_rank_exchange="force")` 或 `--forces --low-rank-exchange force` 让普通 AO 在收敛后用[密度因子求交换力](../ao/README.md#低秩-ri-交换)，SCF 仍用选定的原生后端。两步共用一次几何拟合。默认 `off` 保持原有算法，SA 的 `ri` 和 `ri-aux` 求力一直使用同一个低秩收缩。
+
+如需在每轮 SCF 也用密度因子，选 `--low-rank-exchange all`。配合 `--symmetry-exchange ao` 时，作用遍历全部源 $k$，启用对称性时只计算代表点的输出。实空间交换块筛选仅对原生后端生效。配合 `--symmetry-exchange ri` 时，先分解 SA 重数块，再按动量对轨道分工并回投。该组合要求标量 SA 和 Γ 中心网格。低秩矩阵作用使用 CPU，暂不能与 `matrix`、`auto` 或 `ri-aux` 同时选择。
+
 [RI 积分](../ao/ri.py)在首次对角化前拟合一次，按第一原子分给各 MPI 进程。HF 使用全交换，PBE0 的 `exx_fock_alpha` 和 HSE 的 `exx_erfc_alpha` 默认均为 0.25，`exx_erfc_omega` 默认 0.11 Bohr$^{-1}$。全程使用同一自洽循环，混合格点密度和交换矩阵。`scf_thr` 同时约束归一化电荷残差和最大交换矩阵元变化（Ry）。目前不采用外循环或增量交换。局域部分不包含已计入精确交换的部分，HF 的局域 XC 为零。
 
 [交换矩阵](src/exchange.py)需要完整的均匀 Gamma 或半步偏移直积网格。半步偏移轴的密度矩阵反周期，实空间周期取两倍。Spencer 截断半径仍由实际 $k$ 点数决定。输入单自旋密度，闭壳层先除以二。用 $K[P]$ 表示含负号及混合比例的交换算符，所有迹包含 $k$ 权重和自旋求和。在前述内能中另加

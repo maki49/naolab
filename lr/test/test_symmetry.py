@@ -521,6 +521,7 @@ class Strips(unittest.TestCase):
             return rng.normal(size=shape)+1j*rng.normal(size=shape)
 
         products = PairProducts.__new__(PairProducts)
+        products.identity = False
         products.mesh = np.array([2, 1, 1])
         products.indices = np.array([[0, 0, 0], [1, 0, 0]])
         products.ao = (slice(0, 2), slice(2, 5))

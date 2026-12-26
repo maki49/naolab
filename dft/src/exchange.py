@@ -2,6 +2,7 @@
 import numpy as np
 
 from ao import fold_blocks
+from ao.low_rank import RIBlocks, exchange_force, exchange_matrix, factor_density, matrix_pairs
 from ao.ri import atom_rows, density_blocks, fit_periodic, product_mesh
 from .density import pauli_components
 from .exchange_stars import ExchangeStars
@@ -14,11 +15,11 @@ def expectation(matrices, density, weights):
 
 class Fock:
     """Fit geometry once. Each iteration updates only P(0,R) and K(k)."""
-    def __init__(self, orbitals, backend, device):
-        from pylri import PeriodicRIExchange, cuda_compiled
-
-        self.g, self.domain = g, domain = orbitals.g, orbitals.domain
+    def __init__(self, orbitals, backend, device, low_rank_exchange="off"):
+        self.g = g = orbitals.g
+        self.domain = orbitals.domain
         self.offsets = orbitals.offsets
+        self.comm = orbitals.comm
         self.rows = atom_rows(len(g.sites), orbitals.comm)
         self.sym = orbitals.sym
         mesh = self.sym or g
@@ -27,17 +28,26 @@ class Fock:
         self.period = repeat*(1+shift)
         self.stars = None
         options = {}
-        if g.exx_symmetry_realspace:
+        if g.exx_symmetry_realspace and low_rank_exchange != "all":
             self.stars = ExchangeStars(self.sym, self.period, orbitals.comm, g.nspin)
             options["sectors"] = self.stars.sectors
         cs, vs, dc, dv = fit_periodic(g.lattice, g.sites, g.species, g.orbitals, repeat,
                                        g.ri, orbitals.comm, derivatives=g.cal_force, period=self.period)
+        self.gamma = orbitals.gamma
+        self.products = self.force_blocks = None
+        if low_rank_exchange == "all" or (low_rank_exchange == "force" and g.cal_force):
+            blocks = RIBlocks(self.period, self.k, np.diff(self.offsets), cs, vs,
+                              (dc, dv) if g.cal_force else None, g.thresholds, g.grad_thresholds, self.comm)
+            if low_rank_exchange == "all":
+                self.products = blocks.products()
+                return
+            self.force_blocks = blocks
+        from pylri import PeriodicRIExchange, cuda_compiled
         self.ri = PeriodicRIExchange(g.lattice, g.sites, np.diff(self.offsets), cs, vs, self.period,
                                      comm=orbitals.comm, partitioned=True, backend=backend,
                                      device=device if cuda_compiled else "cpu", **options, **g.thresholds)
-        if g.cal_force:
+        if g.cal_force and self.force_blocks is None:
             self.ri.set_derivatives(dc, dv, **g.grad_thresholds)
-        self.gamma = orbitals.gamma
 
     def _blocks(self, component):
         pairs = dict(density_blocks(component, self.k, self.period, self.offsets, self.rows))
@@ -74,11 +84,20 @@ class Fock:
             channels.append(values)
         return self.stars.restore(channels) if self.stars else channels
 
+    def _matrices(self, dm):
+        if self.products is None:
+            for blocks in self.blocks(dm):
+                yield fold_blocks(blocks, self.g.lattice, self.g.k, self.offsets)
+        else:
+            for component, _ in self._components(dm):
+                pairs = matrix_pairs(len(self.k), self.comm, None if self.sym is None else self.sym.reps)
+                h = exchange_matrix(self.products, factor_density(component), pairs=pairs)
+                yield h if self.sym is None else h[self.sym.reps]
+
     def matrix(self, dm):
         g = self.g
         fields = []
-        for blocks in self.blocks(dm):
-            local = fold_blocks(blocks, g.lattice, g.k, self.offsets)
+        for local in self._matrices(dm):
             k = self.domain.sum(local)
             fields.append(.5*g.alpha*(k+k.conj().swapaxes(-1, -2)))
         if g.spinor:
@@ -88,6 +107,13 @@ class Fock:
         return result.real if self.gamma else result
 
     def force(self, dm):
+        if self.products is not None or self.force_blocks is not None:
+            out = np.zeros_like(self.g.sites)
+            for component, mult in self._components(dm):
+                f = (self.force_blocks.force(component) if self.products is None else
+                     exchange_force(self.products, factor_density(component)))
+                out += (.5*self.g.alpha*mult)*f
+            return self.domain.sum(out)
         return self.g.alpha*sum(mult*self.ri.exchange_force(blocks)
                                 for component, mult in self._components(dm)
                                 for _, blocks in self._blocks(component))

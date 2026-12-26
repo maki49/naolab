@@ -46,6 +46,23 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 
 在 `DistributedGridIntegrator` 上，`vlocal` 返回本 rank 的二维 AO 块，`density` 和 `fvl` 接受同一分布的密度矩阵，`fvl` 在积分器内部归约原子力。显式 `dvlocal` 矩阵目前使用 `GridIntegrator` 的 CPU 接口，对给定网格切片只累加该切片。[积分测试](test/verify_integrals.py)用 H 和 Si 的真实轨道检查右导数、非局域离子势、有限位移、有向力收缩和多 $k$ 密度的 Fourier 相位。
 
+## 低秩 RI 交换
+
+[共用收缩](low_rank.py)接受[周期 RI 半变换](products.py)和各 $k$ 点未加权的密度因子 $P_k=L_k\Sigma_k R_k^\dagger$。厄米密度取 $R_k=L_k$，用特征值符号保留负权重。有向跃迁密度可直接传入两组列，或用薄 SVD 取得。默认仅去掉数值零空间，判据是最大绝对特征值或奇异值乘以矩阵较大维度和双精度机器精度。物理上的 RI 筛选阈值仍作用在折叠后的积分块上。
+
+| 入口 | 用途与约定 |
+|---|---|
+| `RIBlocks.force(P)` | 一次性求力。先分解密度，只为所需列生成半变换。 |
+| `RIBlocks.products()` | 固定几何下反复作用。用 AO 单位变换缓存半变换和 $V(q)$。传入轨道系数时使用指定框架。 |
+| `exchange_matrix(products, factors)` | 返回含负号的单位交换比例算符 $K[P]$，单位为 Ry。可指定 $k\mapsto k+Q$ 及两个带窗，或用 `tangent` 计算固定厄米密度下的方向导数。 |
+| `exchange_force(products, left, right)` | 返回 $-\partial_u\sum_k\operatorname{Re}\operatorname{Tr}(A_k^\dagger K[B]_k)/N_k$，单位为 Ry/Bohr。省略右侧时取 $B=A$。 |
+
+矩阵作用让密度因子先进入三中心顶点，只保留一个自由输出轨道指标和一条秩指标。计算力时两个轨道指标都先收缩到因子上，同一原子对的不同周期像复用这次乘法。两者均按列分条，无需四指标交换核或其导数。自旋、杂化比例和能量中的 $1/2$ 由调用方处理。矩阵按动量对分工，力按首原子持有的梯度分工，调用方负责最后一次归约。
+
+各工作流的 `low_rank_exchange` 默认值为 `"off"`，保持原有路径。`"force"` 选用低秩力，`"all"` 还选用低秩矩阵作用。只算矩阵的命令只提供 `off` 与 `all`。新收缩使用 CPU。每个进程保留完整的半变换和按动量转移存储的库仑矩阵，后者的规模为 $O(N_q N_{\rm aux}^2)$。普通 AO 路径没有总内存上限。占据秩小、反复使用同一几何时值得比较。密度接近满秩、原子对很稀疏或相容超胞很大时，应同时测试原生实空间收缩的时间和峰值内存。
+
+[DFT](../dft/README.md#hf-和杂化泛函) · [DFPT](../dfpt/README.md#闭壳层-pbe0-和固定比例-ddh) · [Γ 点激发态力](../lr/HSE_FORCE.md#运行) · [有限动量 TDA](../lr/FINITE_Q_TDA.md#固定比例的介电依赖杂化泛函) · [有向密度与差分检验](test/test_low_rank.py)
+
 ## 位置与速度矩阵
 
 [位置积分](position.py)沿用 pyabacus 的双中心重叠表。把以 bra 为原点的 $r_\alpha\phi_{lm}$ 分到 $l\pm1$ 两组径向通道，方向余弦系数按角动量缓存，最后加上 $\tau_{i\alpha}S_{ij}(R)$。若 bra 也平移到 $L$ 胞，需在相对平移 $R-L$ 的结果上再加 $L_\alpha S_{ij}(R-L)$，其中 $L_\alpha$ 取笛卡尔分量。普通 `TwoCenter` 可直接使用。对照 `out_mat_r` 时，用独立的一份径向轨道建立 `TwoCenter.for_position(basis, upf, lcao_ecut=...)`，复现原生位置表的加密动量网格。[H₂O 与碳的逐块对照](test/verify_position.py)

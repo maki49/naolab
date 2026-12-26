@@ -26,6 +26,14 @@ class AdaptedSCF(unittest.TestCase):
         np.testing.assert_allclose(occupied(result), occupied(ref), atol=3.e-9, rtol=0.)
         return result
 
+    @unittest.skipUnless(find_spec("pylri"), "requires pylri")
+    def test_low_rank_representatives_and_projected_matrix(self):
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            for kernel in ("ao", "ri"):
+                self.compare(case, symmetry_exchange=kernel, low_rank_exchange="all")
+
     def test_shifted_mesh_partial_spectrum(self):
         with TemporaryDirectory() as tmp:
             case = Path(tmp)

@@ -41,6 +41,30 @@ class ExchangeTest(unittest.TestCase):
                     np.testing.assert_allclose(result[key], ref[key], atol=1e-12)
         self.assertTrue(any(r[0] >= 2 for i, j, r in folded[1]))
 
+    @unittest.skipUnless(find_spec("pylri"), "requires pylri")
+    def test_low_rank_shifted_mesh(self):
+        from unittest.mock import patch
+        from ao.ri import ri_tables
+        from dft.test.verify_scf import ROOT
+
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            source = ROOT/"dfpt/examples/h2-ddh"
+            (case/"INPUT").write_text((source/"INPUT").read_text().replace(
+                "../../../tests/PP_ORB", str(ROOT/"tests/PP_ORB")))
+            (case/"STRU").write_bytes((source/"STRU").read_bytes())
+            (case/"KPT").write_text("K_POINTS\n0\nGamma\n2 1 1 1 0 0\n")
+            ref = run_scf(case, forces=True, return_potential=True)
+            for mode in ("force", "all"):
+                with patch("ao.ri.ri_tables", wraps=ri_tables) as fits:
+                    y = run_scf(case, forces=True, low_rank_exchange=mode, return_potential=True)
+                self.assertTrue(y["converged"])
+                self.assertEqual(fits.call_count, 1)
+                for key in ("energy_Ry", "exchange_potential_Ry", "forces_Ry_per_bohr"):
+                    np.testing.assert_allclose(y[key], ref[key], atol=3.e-11, rtol=0.)
+            with self.assertRaisesRegex(ValueError, "low_rank_exchange"):
+                run_scf(case, low_rank_exchange="unknown")
+
     def test_shifted_k(self):
         points = np.array([[.25, 0, 0], [-.25, 0, 0]])
         n, shift = product_mesh(points, [.5, .5])
