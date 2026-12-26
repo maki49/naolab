@@ -83,6 +83,20 @@ class DirectedExchange(unittest.TestCase):
             with self.assertRaises(ValueError):
                 FiniteQTDA(self.g, q, **kwargs)
 
+    def test_low_rank_primitive_action(self):
+        rng = np.random.default_rng(96)
+        x = rng.normal(size=3)+1j*rng.normal(size=3)
+        for q in ([0., 0., 0.], [1/3, 0., 0.], [-1/3, 0., 0.]):
+            ref = FiniteQTDA(self.g, q)
+            y = ref.apply(x)
+            s = FiniteQTDA(self.g, q, low_rank_exchange="all")
+            with patch.object(s.exchange, "_prepare", side_effect=AssertionError("expanded Q cell")):
+                np.testing.assert_allclose(s.apply(x), y, atol=1.e-11, rtol=0.)
+                roots = s.solve(2, solver="direct", symmetry=True)
+                np.testing.assert_array_less(roots.full_residuals(), 2.e-10)
+                with self.assertRaisesRegex(MemoryError, "half transforms"):
+                    s.exchange.low_rank(x.reshape(s.gaps.shape), s.partner, s.occ, s.virt, 0)
+
     def test_translation_phase_and_shared_geometry(self):
         rng = np.random.default_rng(310)
         for q in ([1/3, 0, 0], [-1/3, 0, 0]):

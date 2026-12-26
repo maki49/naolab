@@ -23,6 +23,10 @@ run_dir=$(mktemp -d)
 
 默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pybind11/LIBGDLA.md)
 
+`force_components(..., low_rank_exchange="force")` 或 `--low-rank-exchange force` 用[同一组 RI 收缩](../ao/README.md#低秩-ri-交换)计算基态、跃迁和弛豫交换力。跃迁密度保留方向，弛豫密度与基态密度分别分解后做双线性收缩。默认 `off` 使用原生后端。
+
+`all` 还在 Casida 与 Z-vector 迭代中直接利用 $C_{\rm occ} X C_{\rm virt}^{T}$ 的因子。分布式计算按因子列分摊矩阵作用，按原子行分摊梯度。半变换和库仑矩阵在各进程复制。只求激发能时可用 `python -m lr.hybrid_tda` 的 `--low-rank-exchange all`。
+
 ### MPI 与 OpenMP
 
 `force_components(..., comm=...)` 接受 `mpi4py` 通信器，默认使用 `COMM_WORLD`。同一通信器内所有 rank 都从相同的基态目录调用该函数，均得到完整的 `ForceResult`。使用与 pylri 一致的 MPI 启动器，每个 rank 分配与 `OMP_NUM_THREADS` 相同数量的 CPU 核。

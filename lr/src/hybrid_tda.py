@@ -7,9 +7,11 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from ao import density as ao_density, vlocal
+from ao.low_rank import add_low_rank_argument, check_mode
 from ao.ri import ri_options, ri_tables
 from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
+from lr.gamma_exchange import GammaExchange, transition_field
 from lr.solvers import SOLVERS, casida_roots
 from lr.parallel import configure_device, get_comm, root_call
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
@@ -21,7 +23,7 @@ class WaterTDA:
     """One fixed-geometry, closed-shell singlet HF/HSE Gamma response operator."""
 
     def __init__(self, repo, work, libxc=None, *, nvirt=None, device="cpu", comm=None, distributed=False,
-                 exchange_device=None, exchange_backend="libri"):
+                 exchange_device=None, exchange_backend="libri", low_rank_exchange="off"):
         self.comm = get_comm(comm)
         configure_device(self.comm, device)
         suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
@@ -30,6 +32,7 @@ class WaterTDA:
         self.input = inp
         self.device = device
         self.exchange_backend = exchange_backend
+        self.low_rank_exchange = check_mode(low_rank_exchange)
         self.exchange_device = device if exchange_device is None else exchange_device
         self.kernel = inp["dft_functional"].lower()
         ground_state_only = inp["esolver_type"].lower() == "ksdft"
@@ -92,12 +95,13 @@ class WaterTDA:
 
     def exchange(self, source, *, derivatives=False):
         """Build the exchange operator with the same AO ownership as Gint."""
-        from pylri import RIExchange, read_ri_blocks
-
+        if self.low_rank_exchange != "all":
+            from pylri import RIExchange
         if source not in ("files", "memory"):
             raise ValueError("integrals must be memory or files")
         if derivatives and source == "files":
             raise ValueError("Use in-memory RI integrals to compute exchange forces")
+        factors = self.low_rank_exchange == "all" or (derivatives and self.low_rank_exchange == "force")
         geometry = self.lattice, self.positions, self.nao_per_atom
         thresholds = dict(c_threshold=self.c_threshold, v_threshold=self.v_threshold,
                           device=self.exchange_device, backend=self.exchange_backend)
@@ -105,6 +109,7 @@ class WaterTDA:
 
         def load_geometry():
             if source == "files":
+                from pylri import read_ri_blocks
                 cs, vs = read_ri_blocks(self.out, len(self.positions))
                 return cs, vs, None, None
             options = ri_options(inp, self.kernel, self.auxiliary_files)
@@ -116,13 +121,20 @@ class WaterTDA:
         if self.distributed:
             thresholds.update(comm=self.comm, process_grid=self.domain.process_grid, block_size=self.block_size)
             if source == 'files':
-                return RIExchange.from_files(self.out, *geometry, **thresholds)
-            partition = (self.comm.rank, self.comm.size)
-            cs, vs, dcs, dvs = load_geometry()
+                if not factors:
+                    return RIExchange.from_files(self.out, *geometry, **thresholds)
+                cs, vs, dcs, dvs = root_call(self.comm, load_geometry, buffers=True)
+                cs = {k: v for k, v in cs.items() if k[0] % self.comm.size == self.comm.rank}
+                vs = {k: v for k, v in vs.items() if k[0] % self.comm.size == self.comm.rank}
+            else:
+                partition = (self.comm.rank, self.comm.size)
+                cs, vs, dcs, dvs = load_geometry()
             thresholds['partitioned'] = True
         else:
             cs, vs, dcs, dvs = root_call(self.comm, load_geometry, buffers=True)
-        exchange = RIExchange(*geometry, cs, vs, **thresholds)
+        exchange = None if self.low_rank_exchange == "all" else RIExchange(*geometry, cs, vs, **thresholds)
+        if factors:
+            return GammaExchange(self, cs, vs, dcs, dvs, exchange)
         if derivatives:
             exchange.set_derivatives(dcs, dvs, c_threshold=float(inp["exx_c_grad_threshold"]),
                                      v_threshold=float(inp["exx_v_grad_threshold"]))
@@ -157,7 +169,8 @@ class WaterTDA:
         virt = self.virt[self.grid.cols] if self.distributed else self.virt
         p = occ @ amplitude @ virt.T
         potential = self.local_potential(ao_density(self.grid, p))
-        h = vlocal(self.grid, potential) + self.alpha*exchange.apply_exchange(p)
+        k = transition_field(exchange, p, self.occ, amplitude, self.virt)
+        h = vlocal(self.grid, potential) + self.alpha*k
         return (self.gaps*amplitude + self.domain.sum(occ.T @ h @ virt)).ravel()
 
     def linear_operator(self, exchange):
@@ -206,13 +219,15 @@ if __name__ == "__main__":
     parser.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
     parser.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     parser.add_argument("--distributed", action="store_true")
+    add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
     if (args.nroots is not None or args.casida_solver != "iterative") and not args.solve_only:
         parser.error("--nroots and --casida-solver require --solve-only")
     if args.atol is not None and args.solve_only:
         parser.error("--atol controls comparison with a native reference")
     system = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt, device=args.device, distributed=args.distributed,
-                      exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
+                      exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
+                      low_rank_exchange=args.low_rank_exchange)
     source = args.integrals or ("memory" if args.solve_only else "files")
     if args.solve_only:
         roots, _, residual = system.solve(args.nroots, integrals=source, solver=args.casida_solver)

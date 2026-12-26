@@ -7,8 +7,10 @@ import numpy as np
 
 from abacus_io import load_orbitals, read_gamma_wavefunctions, read_stru, read_upf_header
 from ao import density as ao_density, fvl
+from ao.low_rank import add_low_rank_argument
 from electrostatics import ion_force
 from lr.domain import grid_derivatives
+from lr.gamma_exchange import transition_field
 from lr.hybrid_tda import WaterTDA
 from lr.lda_force import BOHR_ANG, RY_EV, ForceResult
 from lr.parallel import get_comm, map_tasks, root_call
@@ -50,14 +52,16 @@ class SemilocalForce:
 
 
 def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cpu', comm=None, distributed=False,
-                     exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative"):
+                     exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative",
+                     low_rank_exchange="off"):
     """Return ground, excitation-energy and total forces in eV/Å; ground-state force is unshifted."""
     from pyabacus.ModuleGint import LocalIonicPotential
 
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed,
-                      exchange_device=exchange_device, exchange_backend=exchange_backend)
+                      exchange_device=exchange_device, exchange_backend=exchange_backend,
+                      low_rank_exchange=low_rank_exchange)
     comm = system.comm
     if system.kernel != 'hse':
         raise ValueError('An HSE06 closed-shell Gamma ground state is required')
@@ -97,8 +101,10 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
                                 float(system.input['ecutrho']), pseudo_rcut=float(system.input['pseudo_rcut']), fft=domain)
     exx = system.exchange('memory', derivatives=True)
 
-    def mo_exchange(dm):
-        return domain.sum(cr.T @ exx.apply_exchange(dm) @ cc)
+    def mo_exchange(dm, x=None):
+        k = (exx.apply_exchange(dm) if x is None else
+             transition_field(exx, dm, c[:, :no], x, c[:, no:]))
+        return domain.sum(cr.T @ k @ cc)
 
     def mo(pot):
         return domain.project(grid, pot, c, c)
@@ -117,7 +123,7 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
     if z_solver == "iterative":
         def hessian(x):
             dm = cr[:, :no] @ x.reshape(no, nv) @ cc[:, no:].T
-            hx = mo_exchange(dm)
+            hx = mo_exchange(dm, x.reshape(no, nv))
             local_h = mo(local.gs_response(ao_density(grid, dm)))
             return gaps*x + (4*local_h + alpha*(hx+hx.T))[:no, no:].ravel()
     else:
@@ -159,7 +165,7 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
         t[no:, no:] = x.T@x
         b_trans = 2*system.local_potential(rx)
         b_third = local.third(rx)
-        q = mo_exchange(dm_x)
+        q = mo_exchange(dm_x, x)
         # delta(P:H[P]) / delta(U) includes variations of both orbital indices of directed P.
         g_trans = mo(b_trans) @ ((p+p.T)/2) + alpha*(q@p.T + q.T@p)
 
@@ -224,12 +230,14 @@ if __name__ == '__main__':
     cli.add_argument("--distributed", action="store_true")
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--z-solver", choices=SOLVERS, default="iterative")
+    add_low_rank_argument(cli)
     args = cli.parse_args()
     comm = get_comm()
     result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
                               device=args.device, comm=comm, distributed=args.distributed,
                               exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
-                              casida_solver=args.casida_solver, z_solver=args.z_solver)
+                              casida_solver=args.casida_solver, z_solver=args.z_solver,
+                              low_rank_exchange=args.low_rank_exchange)
     if comm.rank == 0:
         for i, (omega, zerr) in enumerate(zip(result.energies, result.z_residuals)):
             print(f'State {i+1}    {omega:.10f} Ry    Z residual {zerr:.2e} Ry')

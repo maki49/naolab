@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ao.low_rank import add_low_rank_argument
 from lr.parallel import get_comm
 from lr.solvers import SOLVERS
 
@@ -15,7 +16,8 @@ def calculate(args, comm):
         from lr.hybrid_tda import WaterTDA
         model = WaterTDA(args.repo, args.work, args.libxc, nvirt=args.nvirt,
                          device=args.device, comm=comm, distributed=args.distributed,
-                         exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
+                         exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
+                         low_rank_exchange=args.low_rank_exchange)
         roots, amplitudes, residuals = model.solve(args.nroots, solver=args.casida_solver)
         # For these isolated water roots the overall sign of each eigenvector is arbitrary.
         return dict(energies=roots, amplitudes=amplitudes, residual=residuals)
@@ -25,7 +27,8 @@ def calculate(args, comm):
         from lr.hse_force import force_components
         result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
                                   device=args.device, **options,
-                                  exchange_device=args.exchange_device, exchange_backend=args.exchange_backend)
+                                  exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
+                                  low_rank_exchange=args.low_rank_exchange)
     else:
         if args.device != 'cpu':
             raise ValueError('The LDA force workflow uses the CPU Gint context')
@@ -75,6 +78,7 @@ def main():
     parser.add_argument("--distributed", action="store_true")
     parser.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     parser.add_argument("--z-solver", choices=SOLVERS, default="iterative")
+    add_low_rank_argument(parser)
     args = parser.parse_args()
     if args.task == "tda" and args.z_solver != "iterative":
         parser.error("The TDA task does not solve the Z equation")

@@ -75,7 +75,7 @@ class IrrepBlock(TransitionMap):
         local = None if self.grid_map is not None else s._scalar_local(x)
         if native_exchange:
             ex = (s._reduced_exchange(batch, self.actions)[0] if s.exx_symmetry else
-                  s.exchange.apply(x, s.partner, s.occ, s.virt))
+                  s._exchange_action(x))
             local = s.alpha*ex if local is None else local + s.alpha*ex
         y = s.gaps*x
         if local is not None:
@@ -97,21 +97,23 @@ def _exchange_batches(blocks):
     options = s.integrals
     products = None
     shared = 0
-    if s.exchange is not None and options.enabled:
+    if s.exchange is not None and (options.enabled or s.low_rank):
         # Unlike SCF, LR retains the half transforms across Q. Every requested
         # table must fit with them, including blocks using the AO exchange.
         largest_grid = max(b.required_grid for b in blocks)
         shared = s.exchange.trim_products(options.limit-largest_grid)
-        if options.factorized:
+        if s.low_rank or options.factorized:
             nk, no, nv = s.gaps.shape
             products = s.exchange.pair_products(s.occ, s.virt, options.limit-largest_grid)
             if products is None:
                 raise MemoryError("RI half transforms exceed symmetry_memory_mib")
-            action = factorized_exchange(options, products, s.symmetry.operations, s.partner, slice(0, no),
-                                         slice(no, no+nv), -2*s.alpha/nk, s.g.comm, largest_grid)
+            action = None
+            if options.factorized:
+                action = factorized_exchange(options, products, s.symmetry.operations, s.partner, slice(0, no),
+                                             slice(no, no+nv), -2*s.alpha/nk, s.g.comm, largest_grid)
             for block in blocks:
                 block.ri_exchange = action
-                block._reserved = action.nbytes
+                block._reserved = products.nbytes if action is None else action.nbytes
             yield blocks
             return
         if options.exchange != "ao":
