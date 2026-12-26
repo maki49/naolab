@@ -46,27 +46,37 @@ class InvariantDerivatives:
             if lo == hi:
                 continue
             rows = points[lo:hi]-tile.points.start
-            images = []
+            images = {}
             for image in tile.images:
                 if not image.support[rows].any():
                     continue
                 r = tuple(image.translation)
                 if r not in phases:
                     phases[r] = np.exp(2j*np.pi*(sym.k @ r))
-                images.append((image, phases[r], image.gradients[:, rows]))
+                values = image.values[rows] if grid.mode == "table" else None
+                _, copies = images.setdefault(image.atom, (image.orbitals, []))
+                copies.append((phases[r], values, image.gradients[:, rows]))
             for k, c in enumerate(self.coeff):
                 if grid.mode == "orbitals":
                     psi = grid.psi[k, lo:hi] @ self.rotations[k]
                 else:
                     # Table mode has discarded the orbital samples.
                     psi = np.zeros((hi-lo, c.shape[1]), complex)
-                    for image, phase, _ in images:
-                        psi += phase[k]*(image.values[rows] @ c[image.orbitals])
+                    for orbitals, copies in images.values():
+                        if len(copies) == 1:
+                            phase, values, _ = copies[0]
+                            psi += phase[k]*(values @ c[orbitals])
+                        else:
+                            chi = sum(p[k]*v for p, v, _ in copies)
+                            psi += chi @ c[orbitals]
                 weights = 2*grid.dv*sym.weights[k]*back[lo:hi]
                 left = weights[:, None]*psi.conj()*self.signs[k]
-                for image, phase, grad in images:
-                    adjoint = (phase[k]*(left @ c[image.orbitals].T)).real
-                    out[image.atom] += np.einsum("dps,ps->d", grad, adjoint)
+                for atom, (orbitals, copies) in images.items():
+                    # Different images have different gradients but the
+                    # occupied-to-AO contraction is shared by the entire atom.
+                    adjoint = left @ c[orbitals].T
+                    for phase, _, grad in copies:
+                        out[atom] += np.einsum("dps,ps->d", grad, (phase[k]*adjoint).real)
         return out
 
     def exchange_force(self, action, *, reduce_pairs=True, strip_bytes=32 << 20):
