@@ -167,3 +167,19 @@ def pair_orbits(operations):
         reverse = not seen[l, k]
         seen[right, left] = True
         yield k, l, size, reverse
+
+
+def directed_pairs(orbits):
+    """Visit both orientations when their directed orbits are distinct."""
+    for k, l, count, reverse in orbits:
+        yield k, l, count
+        if reverse:
+            yield l, k, count
+
+
+def project_forces(operations, forces):
+    """Average polar vectors over a group preserving their scalar energy."""
+    result = np.zeros_like(forces)
+    for op in operations:
+        result[op.perm] += forces @ op.q.T
+    return result/len(operations)

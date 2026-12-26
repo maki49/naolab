@@ -72,17 +72,17 @@ def _vertex_gradient(products, dc, weighted, left, right, phases, out, scale):
     pk, pl = phases
     ao, aux = products.ao, products.aux
     weighted = weighted.reshape(products.naux, left.shape[1], right.shape[1])
-    for (i, j), images in dc.items():
+    for i, j, count, images in dc:
         g = weighted[aux[i]]
         # All translated copies of an atom pair share the two AO products.
         one = (left[ao[i]] @ g) @ right[ao[j]].conj().T
         two = ((left[ao[j]] @ g) @ right[ao[i]].conj().T).swapaxes(1, 2)
         for r, derivatives in images.items():
             adjoint = pl[r].conj()*one + pk[r]*two
-            _bond_force(out, i, j, scale*adjoint.real, derivatives)
+            _bond_force(out, i, j, (scale*count)*adjoint.real, derivatives)
 
 
-def _force_strip(products, k, l, a, b, sa, sb, metric, phases, out):
+def _force_strip(products, k, l, a, b, sa, sb, metric, phases, gradients, out):
     """Differentiate Re B_R^H V B_L with independent left and right factors."""
     def vertex(adjoint):
         ia, u = a.window(sa, adjoint)
@@ -93,7 +93,7 @@ def _force_strip(products, k, l, a, b, sa, sb, metric, phases, out):
             return x, u, v
         return x, left if u is None else left @ u, right if v is None else right @ v
 
-    dc, dv = products.gradients
+    dc, dv = gradients
     same = a.right is None and b.right is None
     x, left, right = vertex(False)
     y, bra, ket = (x, left, right) if same else vertex(True)
@@ -104,24 +104,30 @@ def _force_strip(products, k, l, a, b, sa, sb, metric, phases, out):
         if not same:
             _vertex_gradient(products, dc, metric.conj().T @ (y*signs), left, right, phases, out, 1)
     pk, pl = phases
-    for (i, j), images in dv.items():
+    for i, j, count, images in dv:
         product = y[products.aux[i]].conj() @ source[products.aux[j]].T
         for r, derivatives in images.items():
             adjoint = (pl[r]*pk[r].conj())*product
-            _bond_force(out, i, j, adjoint.real, derivatives)
+            _bond_force(out, i, j, count*adjoint.real, derivatives)
 
 
-def exchange_force(products, left, right=None, *, pairs=None, strip_bytes=32 << 20):
+def exchange_force(products, left, right=None, *, pairs=None, bonds=None, strip_bytes=32 << 20):
     """Local force for a real bilinear form. The gradients own the MPI partition.
 
-    A caller supplying representative pairs must project the final atomic
+    A caller supplying representative pairs or directed atom-pair
+    multiplicities bonds[i,j] must project the final atomic
     vectors. Reversal alone is valid for identical input densities.
     """
     if products.gradients is None:
         raise ValueError("Exchange forces require RI derivatives")
     out = np.zeros((len(products.ao), 3))
-    dc, dv = products.gradients
-    if not dc and not dv:
+    def selected(blocks):
+        if bonds is None:
+            return [(i, j, 1, images) for (i, j), images in blocks.items()]
+        return [(i, j, bonds[i, j], images) for (i, j), images in blocks.items() if (i, j) in bonds]
+
+    gradients = tuple(map(selected, products.gradients))
+    if not any(gradients):
         return out
     nk = len(products.k)
     if right is None:
@@ -134,12 +140,12 @@ def exchange_force(products, left, right=None, *, pairs=None, strip_bytes=32 << 
     for k, l, count, reverse in pairs:
         # Keep only the two rows needed by this pair, even on shifted meshes.
         phase = np.exp(2j*np.pi*(products.k[[k, l]] @ cells)).reshape(2, *products.mesh)
-        metric = products.vq[products.transfer(k, l)] if dc else None
+        metric = products.vq[products.transfer(k, l)] if gradients[0] else None
         pair = np.zeros_like(out)
         a, b = left[k], right[l]
         for sa in _strips(len(a.sign), width):
             for sb in _strips(len(b.sign), width):
-                _force_strip(products, k, l, a, b, sa, sb, metric, phase, pair)
+                _force_strip(products, k, l, a, b, sa, sb, metric, phase, gradients, pair)
         out += count*(2 if reverse else 1)*pair
     return (2./nk**2)*out
 
@@ -165,7 +171,7 @@ class RIBlocks:
                                         gradients=self.gradients, grad_thresholds=self.grad_thresholds,
                                         auxiliary=self.auxiliary)
 
-    def force(self, dm):
+    def force(self, dm, *, bonds=None):
         """Single Hermitian density. Build only occupied half transforms."""
         factors = factor_density(dm)
         width = max(len(f.sign) for f in factors)
@@ -174,7 +180,7 @@ class RIBlocks:
         frame = np.zeros((*dm.shape[:2], width), dtype=np.result_type(*(f.left for f in factors)))
         for p, f in zip(frame, factors):
             p[:, :len(f.sign)] = f.left
-        return exchange_force(self.products(frame), [Factors(None, f.sign) for f in factors])
+        return exchange_force(self.products(frame), [Factors(None, f.sign) for f in factors], bonds=bonds)
 
 
 def _contract(x, y, signs):
@@ -196,8 +202,9 @@ def exchange_matrix(products, factors, *, partner=None, holes=slice(None), elect
                     tangent=None, pairs=None, strip_bytes=32 << 20):
     """Signed K[D] in Ry. Return the local sum over source momenta.
 
-    D_l has its row at l+Q and column at l. For fixed Hermitian D and
-    Q=0, passing tangent=(dC,dV) half transforms returns dK[D] instead.
+    Normally partner maps both electron indices to k+Q and l+Q. With
+    a tangent, D_l is Hermitian at l and only the output row moves to
+    k+q. Pass real and imaginary displacement tables separately.
     """
     nk = len(products.k)
     nr = products.coeff[:, :, electrons].shape[-1]
@@ -211,15 +218,26 @@ def exchange_matrix(products, factors, *, partner=None, holes=slice(None), elect
         q = products.transfer(k, l)
         metric = products.vq[q]
         K, L = (k, l) if partner is None else partner[[k, l]]
+        if tangent is not None:
+            if f.right is not None or holes != electrons:
+                raise ValueError("A fixed-density RI derivative requires Hermitian input")
+            L = l
+            shifted = products.transfer(K, l)
         for s in _strips(len(f.sign), width):
             u = f.left[:, s]
             x = products.vertex(K, L, electrons, rotations=(None, u))
             if tangent is not None:
-                if f.right is not None or partner is not None or holes != electrons:
-                    raise ValueError("A fixed-density RI derivative requires Hermitian Q=0 input")
-                dx = tangent.vertex(k, l, electrons, rotations=(None, u))
-                term = _contract(metric @ x, dx, f.sign[s])
-                result[k] += count*(term + term.conj().T + _contract(tangent.vq[q] @ x, x, f.sign[s]))
+                dx = tangent.vertex(K, l, electrons, rotations=(None, u))
+                # The derivative connects auxiliary momenta l-K and l-k.
+                # Only at Gamma do the two vertex derivatives form an adjoint pair.
+                y = x if k == K else products.vertex(k, l, holes, rotations=(None, u))
+                term = _contract(metric @ dx, y, f.sign[s])
+                if k == K:
+                    term += term.conj().T
+                else:
+                    dy = tangent.vertex(k, l, holes, rotations=(None, u))
+                    term += _contract(products.vq[shifted] @ x, dy, f.sign[s])
+                result[k] += count*(term + _contract(tangent.vq[shifted] @ x, y, f.sign[s]))
                 continue
             if f.right is None and partner is None and holes == electrons:
                 y = x

@@ -10,6 +10,7 @@ from symbasis.derivatives import InvariantDerivatives
 from symbasis.exchange import project_exchange
 from symbasis.factorized import FactorizedExchange, factorized_exchange
 from symbasis.grid import DensityMap, GridOrbits
+from symbasis.group import directed_pairs
 from symbasis.invariant import InvariantDensityMap
 
 
@@ -38,12 +39,7 @@ class SCFIntegrals:
             # normalization. Restore sqrt(w_k) before the adjoint projection.
             nk = len(self.mapping.sym.k)
             factors = [Factors(u, s) for u, s in self.mapping.density_factors(p)]
-            def directed():
-                for k, l, count, reverse in self.kernel.pairs:
-                    yield k, l, count
-                    if reverse:
-                        yield l, k, count
-            h = exchange_matrix(self.kernel.products, factors, pairs=directed())
+            h = exchange_matrix(self.kernel.products, factors, pairs=directed_pairs(self.kernel.pairs))
             y = self.mapping.project(h.swapaxes(1, 2))*(-self.kernel.scale*np.sqrt(nk)/2)
             return self._potential(self.mapping.sym.domain.sum(y))[None]
         if isinstance(self.kernel, FactorizedExchange):

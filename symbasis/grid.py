@@ -8,12 +8,13 @@ from .pairs import pair_windows, window_slabs
 class GridOrbits:
     """Local grid -> minimum global point of each orbit, with the Seitz lift.
 
-    Point samples stay on their owning x slabs. Only the d complex values
-    per representative (not the orbital samples or table) cross ranks.
+    Orbital samples stay on their owning x slabs. Only scalar fields
+    and representation components cross ranks.
     """
 
     def __init__(self, domain, operations, q):
         self.domain = domain
+        self.nops = len(operations)
         mesh = np.asarray(domain.mesh)
         slab = domain.real_slice[0]
         points = np.arange(slab.start*mesh[1]*mesh[2], slab.stop*mesh[1]*mesh[2])
@@ -37,6 +38,7 @@ class GridOrbits:
         self.points = np.flatnonzero(best == points)
         local = points[self.points]
         reps = [local] if domain.size == 1 else domain.comm.allgather(local)
+        self.ends = np.cumsum(list(map(len, reps)))
         self.max_local = max(map(len, reps))
         first = sum(map(len, reps[:domain.comm.rank])) if domain.size > 1 else 0
         self.local = slice(first, first+len(local))
@@ -50,6 +52,31 @@ class GridOrbits:
         """Largest rank's complex orbital samples and projected table, in bytes."""
         return (16*self.max_local*nk*norbitals,
                 16*self.max_local*mapping.dimension*mapping.size)
+
+    def by_move(self, fields):
+        """Send scalar fields to representatives, keeping each return rotation.
+
+        (representative, move) identifies a unique point since each move
+        is a permutation. Unused moves at special positions contribute zero.
+        """
+        index = self.owner*self.nops + self.move
+        if self.domain.size > 1:
+            from mpi4py import MPI
+            comm = self.domain.comm
+            ranks = np.searchsorted(self.ends, self.owner, side="right")
+            order = np.argsort(ranks, kind="stable")
+            send = np.bincount(ranks, minlength=self.domain.size)
+            recv = np.empty_like(send)
+            comm.Alltoall(send, recv)
+            def exchange(a, dtype, width):
+                result = np.empty((sum(recv), width), a.dtype)
+                comm.Alltoallv([a[order], send*width, dtype], [result, recv*width, dtype])
+                return result
+            index = exchange(index, MPI.INT64_T, 1).ravel()-self.local.start*self.nops
+            fields = exchange(fields, MPI.DOUBLE, fields.shape[1])
+        out = np.zeros((len(self.points)*self.nops, fields.shape[1]))
+        out[index] = fields
+        return out.reshape(len(self.points), self.nops, fields.shape[1])
 
     def weights(self, irrep):
         return self.phase[:, None]*irrep[self.move, :, 0]
