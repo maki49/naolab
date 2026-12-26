@@ -8,16 +8,17 @@ import numpy as np
 
 from abacus_io import load_orbitals
 from abacus_io.scf import SCFBands
-from ao.harmonics import rotation
-from ao.ri import atom_rows, density_blocks, product_mesh
+from pyabacus.ModuleBase import real_rotation
+from linalg.parallel import get_comm
+from periodic.domain import GridDomain
+from periodic.mesh import product_mesh
+from ri.integrals import atom_rows, density_blocks
 from dft import run_scf
 from dft.src.density import pauli_components
 from dft.src.exchange_stars import ExchangeStars
 from dft.src.inputs import System
 from dft.src.symmetry import Symmetry
 from dft.test.verify_scf import ROOT, prepare
-from lr.domain import GridDomain
-from lr.parallel import get_comm
 
 
 def occupied(state):
@@ -43,9 +44,9 @@ class RotationTest(unittest.TestCase):
     def test_improper(self):
         q, _ = np.linalg.qr(np.random.default_rng(12).normal(size=(3, 3)))
         for l in range(5):
-            d = rotation(l, -q)
+            d = real_rotation(l, -q)
             np.testing.assert_allclose(d.T @ d, np.eye(2*l+1), atol=1.e-14)
-            np.testing.assert_allclose(d, (-1)**l*rotation(l, q), atol=1.e-14)
+            np.testing.assert_allclose(d, (-1)**l*real_rotation(l, q), atol=1.e-14)
 
 
 @unittest.skipUnless(find_spec("spglib"), "requires spglib")

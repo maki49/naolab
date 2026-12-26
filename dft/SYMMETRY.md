@@ -16,7 +16,7 @@ $$
 
 [SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代用全部操作投影[密度](src/density.py)，包括原子分数平移。MPI 用 `Alltoallv` 在各自的实空间分片间交换格点。最后以极矢量规则平均原子力。
 
-[实球谐旋转](../ao/harmonics.py) $O_i(Q)$ 包含所有径向通道。在胞相位约定下，跨胞相位取目标波矢
+[原子旋转矩阵](../symbasis/group.py) $O_i(Q)$ 是各径向通道的实球谐旋转矩阵按轨道顺序排列的直和。在胞相位约定下，跨胞相位取目标波矢
 
 $$
 U_{p_i,i}(g,k')=e^{-2\pi i k'\cdot n_i}O_i(Q),\quad
@@ -137,7 +137,7 @@ p_{r\sigma}=\sqrt{\frac{\omega_r}{d_\sigma}}
 \qquad M=\sum_{r\sigma}m_{r\sigma}^2 .
 $$
 
-[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
+[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr-mbpt/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
 
 $$
 \begin{aligned}

@@ -5,7 +5,7 @@ For displaced and excited states transport each contribution separately.
 """
 import numpy as np
 
-from ao.low_rank import Factors, exchange_force
+from ri.low_rank import Factors, exchange_force, factor_density
 from .force_orbits import bond_weights
 from .group import pair_orbits
 
@@ -18,26 +18,18 @@ def _tiles(integrator, points, k, *, values=True):
     real = np.array_equal(2*k, np.rint(2*k))
     # Amortize tile setup on small cells without widening large AO panels.
     width = min(2048, max(512, (1 << 16)//integrator.nao))
-    for tile in integrator.tiles(width, gradients=True):
-        if tile.points.start > points[-1]:
-            break
-        lo, hi = np.searchsorted(points, (tile.points.start, tile.points.stop))
-        if lo == hi:
-            continue
-        rows = points[lo:hi]-tile.points.start
+    for part, samples in integrator.tiles(width, gradients=True, points=points):
         images = {}
-        for image in tile.images:
-            if not image.support[rows].any():
-                continue
+        for image in samples:
             r = tuple(image.translation)
             if r not in phases:
                 angle = 2*np.pi*(k @ r)
                 phases[r] = np.cos(angle) if real else np.exp(1j*angle)
-            phi = image.values[rows] if values else None
+            phi = image.values if values else None
             _, copies = images.setdefault(image.atom, (image.orbitals, []))
-            copies.append((phases[r], phi, image.gradients[:, rows], r))
+            copies.append((phases[r], phi, image.gradients, r))
         if images:
-            yield slice(lo, hi), images
+            yield part, images
 
 
 def _bloch(copies, k):
@@ -189,8 +181,6 @@ def symmetric_grid_forces(orbits, operations, grid, kpoints, weights, terms):
     character(g) times the inverse polar/atom action. Keep the actual field
     at x even if numerical XC cutoffs break the symmetry of the potential.
     """
-    from ao.low_rank import factor_density
-
     fields = np.column_stack([np.asarray(v, float).ravel()*sign[orbits.move] for v, _, sign in terms])
     pulled = orbits.by_move(fields)
     del fields

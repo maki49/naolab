@@ -100,13 +100,11 @@ class BlochGridBlocks:
             pairs[key][-1].append(slice(start, self.size))
         self.groups = list(pairs.values())
 
-    def pack(self, dm, weights=None, *, real=False, pad=False):
-        """Apply exp(-ik.R). Optional zero padding is for disjoint tile images."""
+    def pack(self, dm, weights=None, *, real=False):
+        """Apply exp(-ik.R)."""
         if np.shape(dm) != self.dim or (weights is not None and np.shape(weights) != self.dim[:1]):
             raise ValueError("Expected density (nk,nao,nao) and weights (nk,)")
-        packed = np.empty(self.size+int(pad), float if real else complex)
-        if pad:
-            packed[-1] = 0.
+        packed = np.empty(self.size, float if real else complex)
         for u, v, phase, images in self.groups:
             w = phase.conj() if weights is None else weights*phase.conj()
             block = np.einsum("k,kij->ij", w, dm[:, u, v]).ravel()

@@ -3,7 +3,8 @@ from operator import index
 
 import numpy as np
 
-from lr.excitons import ExcitonBasis, ExcitonSector, same_q
+from periodic.mesh import same_q
+from lr.excitons import ExcitonBasis, ExcitonSector
 from .vertices import _singlet, _vector, _velocity, density_vertex
 
 
@@ -29,7 +30,7 @@ def exciton_m(roots, pol, *, ncells, velocity=None):
     return basis.one_body(np.zeros(3), p, ncells=ncells)
 
 
-def density_m(roots, q, *, ncells):
+def density_m(roots, q, *, ncells, rayleigh_lmax=None):
     """Fourier density for A², including the occupied sea of all physical cells."""
     q = _vector(q, "momentum", real=True)
     basis = _basis(roots)
@@ -38,7 +39,7 @@ def density_m(roots, q, *, ncells):
         raise ValueError("ncells must be positive")
     if np.max(abs(q)) < 1e-12:
         return 2*ncells*g.no*np.eye(1+basis.size)
-    p = density_vertex(g, q)
+    p = density_vertex(g, q, rayleigh_lmax=rayleigh_lmax)
     rho = basis.one_body(-q, p, ncells=ncells)
     if same_q(q, 0):
         trace = np.trace(p[:, :g.no, :g.no], axis1=1, axis2=2)

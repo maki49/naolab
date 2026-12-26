@@ -5,9 +5,9 @@ import unittest
 
 import numpy as np
 
-from bloch import FourierGrid
-from dft.src.occupations import occupations, smearing_settings
+from periodic.bloch import FourierGrid
 from xc.core import CoreCharge
+from dft.src.occupations import occupations, smearing_settings
 
 
 class OccupationTest(unittest.TestCase):

@@ -8,27 +8,14 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 from scipy.constants import physical_constants
 
 from ao import density as ao_density, fvl, pack_density, two_center_force
-from electrostatics import ion_force
 from linalg import hermitian_eigenpairs
-from xc.fields import LocalXC
+from periodic.bloch import FourierGrid
+from periodic.ewald import ion_force
+from periodic.mesh import folded_kpoints, same_q
+from symbasis.group import orbital_map
 from xc.core import CoreCharge
-from .fields import FourierGrid
-from .symmetry import cell_operations, displaced_operations, orbital_map
-
-
-def folded_kpoints(kpoints, repeat):
-    """Supercell k representatives and the primitive-to-supercell index map."""
-    reps, group = [], []
-    for point in kpoints * repeat:
-        for i, representative in enumerate(reps):
-            diff = point - representative
-            if np.max(abs(diff-np.rint(diff))) < 5e-8:
-                break
-        else:
-            i = len(reps)
-            reps.append(point-np.rint(point))
-        group.append(i)
-    return np.array(reps), np.asarray(group)
+from xc.fields import LocalXC
+from .symmetry import cell_operations, displaced_operations
 
 
 class Supercell:
@@ -88,7 +75,7 @@ class ForceResponse(Supercell):
             raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
         super().__init__(g, repeat)
         self.phase = np.exp(2j*np.pi*(self.cells @ wave.q))
-        self.self_inverse = np.max(abs(2*wave.q-np.rint(2*wave.q))) < 2e-8
+        self.self_inverse = same_q(wave.q, -wave.q, tol=2e-8)
         self.charges = np.tile(g.charges, len(self.cells))
         self.mesh = tuple(self.repeat*g.mesh)
         self.fft = FourierGrid(self.mesh, self.lattice, g.cutoff, np.zeros(3))
@@ -116,7 +103,7 @@ class ForceResponse(Supercell):
         common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
         force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
         if len(operations) > 1:
-            from lr.domain import GridDomain
+            from periodic.domain import GridDomain
             from symbasis.derivatives import symmetric_grid_forces
             from symbasis.grid import GridOrbits
             orbits = GridOrbits(GridDomain(self.mesh), operations, np.zeros(3))

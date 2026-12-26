@@ -1,7 +1,7 @@
 """One-electron optical vertices. Emission takes k to [k-q]."""
 import numpy as np
 
-from bloch import k_partners
+from periodic.mesh import k_partners
 
 
 def _vector(value, name, *, real=False):
@@ -56,11 +56,21 @@ def _ks_vertex(g, minus, matrix):
     return g.domain.sum(g.c[minus].conj().swapaxes(-1, -2) @ matrix @ g.c)
 
 
-def density_vertex(g, q):
+def _rayleigh(g, minus, q, lmax, polarization=None):
+    from ao import plane_wave_matrices
+
+    matrix = plane_wave_matrices(g.plane_wave_tables, g.lattice, g.sites, g.species, g.k, -q, lmax,
+                                 polarization=polarization, rank=g.comm.rank, size=g.comm.size)
+    return _ks_vertex(g, minus, matrix)
+
+
+def density_vertex(g, q, *, rayleigh_lmax=None):
     """Project exp(-iq.r) onto all KS pairs, with bra at [k-q]."""
     _singlet(g)
     q = _vector(q, "momentum", real=True)
     minus = k_partners(g.k, g.weights, -q)
+    if rayleigh_lmax is not None:
+        return _rayleigh(g, minus, q, rayleigh_lmax)
     return _ks_vertex(g, minus, g.grid.project(_phase(g, q), -q))
 
 
@@ -75,8 +85,11 @@ def kinetic_vertex(g, q, field):
     return _ks_vertex(g, minus, g.grid.project_momentum(field, -q))
 
 
-def plane_wave_kinetic(g, q, pol):
+def plane_wave_kinetic(g, q, pol, *, rayleigh_lmax=None):
     """Kinetic part only, for an annihilation mode pol exp(+iq.r) of unit amplitude."""
     q = _vector(q, "momentum", real=True)
     e = _vector(pol, "polarization")
+    if rayleigh_lmax is not None:
+        _singlet(g)
+        return _rayleigh(g, k_partners(g.k, g.weights, -q), q, rayleigh_lmax, e.conj())
     return kinetic_vertex(g, q, _phase(g, q)[:, None]*e.conj())

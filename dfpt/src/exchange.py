@@ -4,9 +4,10 @@ from functools import cached_property
 import numpy as np
 
 from ao import fold_blocks
-from ao.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
-from ao.products import PairProducts
-from ao.ri import bvk_mesh, density_blocks, fit_periodic
+from periodic.mesh import bvk_mesh
+from ri.integrals import density_blocks, fit_periodic
+from ri.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
+from ri.products import PairProducts
 from symbasis.force_orbits import BondOrbits, derivative_pairs, displacement_line, project_derivative, ri_operations
 from .phonons import Supercell
 from .symmetry import cell_operations

@@ -6,14 +6,14 @@ import unittest
 import numpy as np
 
 from abacus_io.scf import SCFBands
-from bloch import FourierGrid
+from periodic.bloch import FourierGrid
+from xc.fields import LocalXC
+from dft import run_scf
+from dft.test.verify_scf import ROOT, prepare
 from dfpt.ground import GroundState
 from dfpt.phonons import ForceResponse
 from dfpt.response import WaveVector
-from dft import run_scf
-from dft.test.verify_scf import ROOT, prepare
 from lr.finite_q import FiniteQTDA
-from xc.fields import LocalXC
 
 
 class SpinTest(unittest.TestCase):

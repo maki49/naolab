@@ -14,6 +14,8 @@
 
 ## 晶体对称性与多个波矢
 
+在 MPI 下，`calculate_many` 和 `calculate` 默认由 `MPI.COMM_WORLD` 集体调用。每批每个进程至多求解一个独立的 $q$ 星，负责恢复该星的全部成员。所有进程按相同顺序消费结果，命令行只由进程 0 写文件。若要在单个进程上独立调用，传入 `comm=MPI.COMM_SELF`。基态仍在各进程上重建，单个 $q$ 星内部的线性响应使用本地计算和 OpenMP。使用 MPI 时宜让进程数不超过独立 $q$ 星数。
+
 `calculate(ground, q, symmetry=True)` 在单个点使用小群约化。`calculate_many` 先把请求的点按 $q$ 星分组，再按输入顺序逐点返回完整结果。空间群约化需要 spglib 和 `nspin=1`，默认关闭。`--complex-gmres` 可独立关闭实数求解。以下命令将每个点写入 `out/q0.npz`、`out/q1.npz` 等文件。
 
 ```bash
@@ -65,9 +67,9 @@ for d in calculate_many(ground, points, symmetry=True):
 
 ## 闭壳层 PBE0 和固定比例 DDH
 
-全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
+全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr-mbpt/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
 
-`GroundState.from_scf(state, low_rank_exchange="force")`、`GroundState(case, low_rank_exchange="force")` 或命令行 `--low-rank-exchange force` 对相容超胞中的正负位移求力使用[带符号的密度因子](../ao/README.md#低秩-ri-交换)，保留 $P\pm h\delta P$ 的负特征值。默认 `off` 保持原有算法。
+`GroundState.from_scf(state, low_rank_exchange="force")`、`GroundState(case, low_rank_exchange="force")` 或命令行 `--low-rank-exchange force` 对相容超胞中的正负位移求力使用[带符号的密度因子](../ri/README.md#低秩-ri-交换)，保留 $P\pm h\delta P$ 的负特征值。默认 `off` 保持原有算法。
 
 `all` 还对基态回放、固定密度显式导数和诱导交换使用低秩矩阵作用。显式项分别求导两端三中心顶点和中间的库仑矩阵。GMRES 的试探密度允许非厄米，采用有向分解。诱导交换直接收缩原胞的 $(k+q,k)$ 密度块，复用相容超胞中第一个原胞的 RI 积分。显式导数和位移求力仍使用相容超胞。原生 LibRI 的实空间独立块筛选只在使用原生收缩时生效。若同时指定 SA 投影交换，表示内迭代沿用所选的投影算符，显式项和完整残差用低秩路径。大超胞建议先比较 `force`，因为 `all` 需要保存超胞的半变换和 $V(q)$。
 
@@ -184,11 +186,11 @@ $$
 
 [杂化泛函回归](test/test_hybrid.py)使用四个电子 $k$ 点和两个声子 $q$ 点，检查相位、剩余超胞 $k$ 权重、二阶共轭关系和一阶导数。H₂ 上的 $\Gamma$ 点完整二阶差分另用 73 次 SCF 验证，采用上面的半格平移、$5\times10^{-4}$ Bohr 步长及 $10^{-13}$ SCF 阈值。与最大位移 $3.5\times10^{-4}$ Bohr 的独立集体位移相比，方向二阶导数最大差为 $4.27\times10^{-6}$ Ry/Bohr²。该小基组构型有虚频，仅用于方法验证。
 
-下面用仓库的 [H₂ 全带输入](../lr/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
+下面用仓库的 [H₂ 全带输入](../lr-mbpt/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
 
 ```bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-.venv/bin/python -m dft lr/examples/bse_h2 --output h2.npz
+.venv/bin/python -m dft lr-mbpt/examples/bse_h2 --output h2.npz
 .venv/bin/python -m dfpt.run h2.npz --q 0 0 0 --output q0.npz
 .venv/bin/python -m dfpt.run h2.npz --q 1/3 0 0 --output q1.npz
 .venv/bin/python -m dfpt.run h2.npz --q 2/3 0 0 --output q2.npz
@@ -204,7 +206,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 标量局域势力 `Gint_fvl` 接受调用方的密度矩阵 $P$，依次计算 $V\phi\,\Delta v$、$(V\phi\,\Delta v)P$，再与 $\nabla\phi$ 点乘并累加到各原子的三个力分量。密度矩阵的数值可以更换，但这一步已经消去了两个 AO 指标。需要一阶 Hamiltonian 的 AO 移动项时，`Gint_dvlocal(full_triangle=true)` 保留两个 AO 指标，对三个方向分别给出 $\langle\phi_{i0}|V|\nabla_\alpha\phi_{j\mathbf R}\rangle$。轨道中心移动导数有 $\partial_{\tau_\alpha}\phi=-\nabla_\alpha\phi$。原子位移引起的势自身变化 $\langle\phi_{i0}|\delta V|\phi_{j\mathbf R}\rangle$ 是另一项。
 
-可以在同一个 `grid` 上调用 `J = grid.cal_gint_dvlocal(V)` 和 `F = grid.cal_gint_fvl(V, P)`。`J` 的三行各自沿用 `block_layout`，`F` 的行按输入原子排序。两个自旋通道时给 `V` 和 `P` 各增加长度为 2 的首轴，返回两通道之和。一般有向 $P$ 给出两倍 ket 侧收缩，对称 $P$ 给出完整的固定势 AO 力。[格点算例](../grid_integrals.py)在同一体系逐原子对照这两种收缩。CUDA 积分器的 `fvl` 在设备上执行，`dvlocal` 使用原生 CPU 内核。[力收缩](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_fvl.cpp#L65-L79) · [单侧 AO 梯度积分](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_dvlocal.cpp#L46-L54) · [按移动原子组装](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_lcao/module_operator_lcao/veff_dh.cpp#L70-L87)
+可以在同一个 `grid` 上调用 `J = grid.cal_gint_dvlocal(V)` 和 `F = grid.cal_gint_fvl(V, P)`。`J` 的三行各自沿用 `block_layout`，`F` 的行按输入原子排序。两个自旋通道时给 `V` 和 `P` 各增加长度为 2 的首轴，返回两通道之和。一般有向 $P$ 给出两倍 ket 侧收缩，对称 $P$ 给出完整的固定势 AO 力。[格点算例](../ao/test/verify_grid_integrals.py)在同一体系逐原子对照这两种收缩。CUDA 积分器的 `fvl` 在设备上执行，`dvlocal` 使用原生 CPU 内核。[力收缩](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_fvl.cpp#L65-L79) · [单侧 AO 梯度积分](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_dvlocal.cpp#L46-L54) · [按移动原子组装](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_lcao/module_operator_lcao/veff_dh.cpp#L70-L87)
 
 ## Si SOC 验收
 

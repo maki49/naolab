@@ -1,11 +1,11 @@
 # 激子极化激元
 
-`qed` 连接 [LR-TDA](../lr/FINITE_Q_TDA.md) 的标量闭壳层单重态与腔模。两条路线都用 Hartree 原子单位。`TDARoots.energies_ry`、`FiniteQTDA.gaps` 和 `apply` 保留仓库的 Ry 约定，在模块内部转成 Ha。
+`qed` 连接 [LR-TDA](../lr-mbpt/FINITE_Q_TDA.md) 的标量闭壳层单重态与腔模。两条路线都用 Hartree 原子单位。`TDARoots.energies_ry`、`FiniteQTDA.gaps` 和 `apply` 保留仓库的 Ry 约定，在模块内部转成 Ha。
 
 | 入口 | 计算内容 |
 |---|---|
 | [`optical_pairs`、`plane_wave_kinetic`](src/vertices.py) | 同 $k$ 吸收偶极和电流，跨 $k$ 发射算符的动能项 |
-| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 调用 [LR 的裸激子投影](../lr/src/excitons.py)，把发射动量 $q$ 转为传递动量 $-q$，处理偏振及 $A^2$ 的基态密度背景 |
+| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 调用 [LR 的裸激子投影](../lr-mbpt/src/excitons.py)，把发射动量 $q$ 转为传递动量 $-q$，处理偏振及 $A^2$ 的基态密度背景 |
 | [`polariton_h`、`plane_wave_h`](src/fock.py) | 含反旋转项和局域 $A^2$ 项的稠密直积基哈密顿量 |
 | [`casida_action`、`dense_casida`](src/casida.py) | 联合电子与光子响应的矩阵向量乘和稠密求解 |
 
@@ -30,7 +30,7 @@ def spectrum(g, omega, a0, *, ncells, nexc, nph):
 
 - `nexc` 为保留的裸激子根数。第 0 行是电子基态，每个激子只含一对电子和空穴。`nph` 为允许的最大光子数。矩阵按光子数分块，维数为 $(N_{\rm exc}+1)(N_{\rm ph}+1)$。`C[n, gamma, I]` 是联合态 $I$ 在 $|U_n;\gamma\rangle$ 上的系数。
 - `ncells` 为量子化面积中的物理原胞数，独立于积分网格密度。基态与激子之间的矩阵元含 $\sqrt{N_{\rm cells}}$，激子间的散射没有这个因子。`a0` 是同一量子化体积中的实单光子矢势幅度。`ne` 是该模型的总电子数，含跃迁窗口外的占据带。
-- $M$ 乘光子产生算符，$M^\dagger$ 乘湮灭算符，均未乘 `a0`。投影扣除基态电流，适用于无平衡电流的体系。`exciton_m` 默认调用 [`ks_velocity`](../lr/src/velocity.py)，可传入 `velocity=...` 复用同一轨道基的速度。内存 SCF 的位置积分默认取 `lcao_ecut=ecutrho/4`、`lcao_dk=lcao_dr=0.01`，特殊网格可在 `g.input` 中指定。
+- $M$ 乘光子产生算符，$M^\dagger$ 乘湮灭算符，均未乘 `a0`。投影扣除基态电流，适用于无平衡电流的体系。`exciton_m` 默认调用 [`ks_velocity`](../lr-mbpt/src/velocity.py)，可传入 `velocity=...` 复用同一轨道基的速度。内存 SCF 的位置积分默认取 `lcao_ecut=ecutrho/4`、`lcao_dk=lcao_dr=0.01`，特殊网格可在 `g.input` 中指定。
 
 ## 多模与有限动量
 
@@ -49,6 +49,8 @@ def momentum_block(g, roots, q, omega, a0, *, ncells, nph, total_q):
 `vertex[k,i,j]` 为从 $|j,k\rangle$ 到 $|i,[k-q]\rangle$ 的发射矩阵元，含偏振的复共轭和空间相位，场幅在组装时乘一次。此时初态激子动量 $Q$ 变成 $[Q-q]$。同一组块也包含基态和激子的相互转换。可参照 [Troisi 等的有限动量耦合](https://www.nature.com/articles/s41467-025-67570-2) 选择可达激子态，同时检查电子网格、裸根和光子数截断的收敛。
 
 [密度和动量矩阵元](src/vertices.py)先在 [AO 层](../ao/README.md#有限动量的原胞积分)投影完整光场，再用 $C([k-q])^\dagger V_{[k-q],k}C(k)$ 变换到能带表象，并对各 MPI 分片求和。发射对应的动量转移为 $-q$。胞内场 $e^{-2\pi i q\cdot r}$ 使用未折叠的 $q$，因而 $q$ 与 $q+G$ 可有不同的矩阵元。
+
+平面波默认在原胞格点上积分。给 `density_vertex`、`plane_wave_kinetic` 或 `density_m` 传入非负整数 `rayleigh_lmax` 可改用双中心 Rayleigh 展开。要同时用于一次和二次项，在构造 `mode.vertex` 时给 `plane_wave_kinetic` 传入该参数，并给 `plane_wave_h` 也传入该参数。后者只控制 $A^2$ 项的密度。请按包括 $q_\alpha+q_\beta$ 在内的最大完整波矢检查角动量截断收敛。
 
 **适用范围**　均匀模可省略 `vertex`。有限动量必须显式提供矩阵元。上例 `plane_wave_kinetic` 只算动能贡献，使用非局域赝势或交换时还需提供相应的电流修正。内置二次项采用局域最小耦合，投影 $q_\alpha-q_\beta$ 和 $q_\alpha+q_\beta$ 处的密度，包含基态背景。没有实现非局域势的二阶场导数。若输入光子频率已吸收抗磁项，需要先处理重复计数。
 

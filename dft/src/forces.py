@@ -2,8 +2,8 @@
 import numpy as np
 
 from ao import fvl, two_center_force
-from electrostatics import ion_force
-from lr.parallel import root_call
+from linalg.parallel import root_call
+from periodic.ewald import ion_force
 from .density import total_charge, weighted_matrix
 
 

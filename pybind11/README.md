@@ -1,6 +1,6 @@
 # Γ 点和周期 AO 交换矩阵
 
-[GW 和 BSE 绑定的编译、接口与小体系验收](../lr/BSE.md) 使用同一份构建入口和测试目录。启用 `PYLRI_BSE_ELPA=ON` 后，可以从本地 BLACS 矩阵块直接求解 TDA 和完整 BSE。用 `pylri.mbpt.distributed_bse` 查询构建结果。
+[GW 和 BSE 绑定的编译、接口与小体系验收](../lr-mbpt/BSE.md) 使用同一份构建入口和测试目录。启用 `PYLRI_BSE_ELPA=ON` 后，可以从本地 BLACS 矩阵块直接求解 TDA 和完整 BSE。用 `pylri.mbpt.distributed_bse` 查询构建结果。
 
 `RIExchange`、`RIExchange.from_files` 和 `PeriodicRIExchange` 均支持 `backend="libri"`（默认）和 `backend="gdla"`。设备另用 `device="cpu"` 或 `"cuda"` 选择。两个后端都可计算基态交换应力，Γ 点接口还可计算两个独立密度的交换力。[LibGDLA 编译、双密度力、应力约定和 CPU/GPU 实测](LIBGDLA.md)
 
@@ -19,7 +19,7 @@ ri = PeriodicRIExchange(lattice, sites, nao_per_atom, Cs, Vs, period=(3, 1, 1))
 exchange_blocks = ri.apply_exchange(density_blocks)
 ```
 
-传入 `comm` 和 `partitioned=True` 时，$C,V$、密度和返回结果都按第一个原子指标连续分区，分区规则与 pyabacus 的 `partition=(rank, size)` 相同。默认由 rank 0 提供输入，各 rank 收到完整结果。此接口只处理实数周期密度。有限 $q$ 的复跃迁密度沿用显式超胞的 `RIExchange` 路径。[调用示例](../lr/src/periodic_exchange.py) · [独立三胞收缩对照](test/test_exchange.py)
+传入 `comm` 和 `partitioned=True` 时，$C,V$、密度和返回结果都按第一个原子指标连续分区，分区规则与 pyabacus 的 `partition=(rank, size)` 相同。默认由 rank 0 提供输入，各 rank 收到完整结果。此接口只处理实数周期密度。有限 $q$ 的复跃迁密度沿用显式超胞的 `RIExchange` 路径。[调用示例](../lr-mbpt/src/periodic_exchange.py) · [独立三胞收缩对照](test/test_exchange.py)
 
 构造时可以通过 `sectors=[(i, j, (Rx, Ry, Rz)), ...]` 选择需要原生计算的输出块，原子编号从零开始。由 rank 0 提供非空的全局清单，平移按 BvK 周期取模后应唯一。密度仍需完整输入。返回值只含选中且有贡献的块，平移仍用最近镜像。交换力和应力沿用完整收缩。见 [SCF 代表块选择、恢复和后端计时](../dft/SYMMETRY.md#实空间交换约化)。
 
@@ -101,7 +101,7 @@ PYLRI_TEST_DEVICE=cuda OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 若 LibDDLA 安装在非标准目录，运行时需通过系统动态库搜索路径加载同一版本的 `libddla.so`。从 Python 调用时，`RIExchange(..., device="cuda")` 和 `RIExchange.from_files(..., device="cuda")` 将该上下文的 `cal_loop3` 设为 LibRI GPU 模式。交换矩阵与解析力共用这一选择。RI 拟合积分和导数生成、NumPy 数据复制、原子分块与最终 AO 点乘/力的归并在 CPU 完成。默认 `device="cpu"`，普通 CPU wheel 不需要 LibDDLA。`pylri.cuda_compiled` 表示安装的扩展是否编入这个后端，运行 CUDA 测试还需要可见的 NVIDIA 设备。
 
-独立 LR 流程每个 rank 建立自己的 GPU 交换上下文，Fisherd 的两进程可以共用一张卡。直接以多 rank 通信器构造单个 CUDA `RIExchange` 时，LibRI 会检查该通信器在节点上的进程数是否超过进程可见的 GPU 数。这两种调用使用不同的 GPU 资源配置。[LibRI 设备检查](https://github.com/abacusmodeling/LibRI/blob/da2758cdb61fff9a6eb462d089fdfb9776038567/include/RI/global/gpu/GPU_Backend.h#L90) · [HSE 混合并行验收](../lr/HSE_FORCE.md)
+独立 LR 流程每个 rank 建立自己的 GPU 交换上下文，Fisherd 的两进程可以共用一张卡。直接以多 rank 通信器构造单个 CUDA `RIExchange` 时，LibRI 会检查该通信器在节点上的进程数是否超过进程可见的 GPU 数。这两种调用使用不同的 GPU 资源配置。[LibRI 设备检查](https://github.com/abacusmodeling/LibRI/blob/da2758cdb61fff9a6eb462d089fdfb9776038567/include/RI/global/gpu/GPU_Backend.h#L90) · [HSE 混合并行验收](../lr-mbpt/HSE_FORCE.md)
 
 Fisherd 的 RTX 3090 上，使用 CUDA 12.4、LibDDLA 0.0.7 和 Intel MPI 构建了可切换的 wheel。Slurm 作业 `2381` 构建并通过 GPU 设备上的五项测试。作业 `2382` 以同一 HSE 水分子的 23 个 AO、相同的 $C,V,\partial C,\partial V$ 直接对照 CPU 和 GPU。矩阵元最大差为 $3.11\times10^{-15}$ Ry，独立双密度的交换力最大差为 $2.40\times10^{-14}$ Ry/Bohr，相同密度的结果差为 $4.62\times10^{-14}$ Ry/Bohr。几何位移差分在 GPU 上的绝对偏差分别为 $2.35\times10^{-6}$ 和 $1.40\times10^{-5}$ Ry/Bohr。可用 `python -m lr.test.check_ri_integrals /path/to/hse --digits 17 --device cuda` 重复。
 

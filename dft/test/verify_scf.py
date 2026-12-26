@@ -10,8 +10,8 @@ from abacus_io import (cell_geometry, load_orbitals, native_tables, read_cube, r
                        read_k_mesh, read_k_wavefunctions, read_stru)
 from ao import overlap_matrices
 from ao.spinor import spin_diagonal
+from linalg.parallel import get_comm, root_call
 from dft import run_scf
-from lr.parallel import get_comm, root_call
 
 
 ROOT = Path(__file__).resolve().parents[2]

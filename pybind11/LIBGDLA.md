@@ -52,7 +52,7 @@ exx.set_stress_derivatives(dCs, dVs)
 sigma_exx = 2 * alpha * exx.exchange_stress(gs_dm / 2)
 ```
 
-这里 `gs_dm` 是两自旋求和的闭壳层密度。`transition` 为有向跃迁密度，`relaxed` 为 $T+Z$ 松弛密度。`exchange_force(L,D)` 返回 $-\partial_R (L:K[D])$，单位 Ry/Bohr。`K` 已含负号和 Hartree 到 Ry 的换算。`set_Ds(D)` 决定内部收缩，`cal_force(L)` 用 $L$ 做最终点积。绑定再对调密度累加另一项。两个参数为同一对象时只做一次并乘二。详见[力的归一化](README.md)和 [HSE06 力各项](../lr/src/hse_force.py)。
+这里 `gs_dm` 是两自旋求和的闭壳层密度。`transition` 为有向跃迁密度，`relaxed` 为 $T+Z$ 松弛密度。`exchange_force(L,D)` 返回 $-\partial_R (L:K[D])$，单位 Ry/Bohr。`K` 已含负号和 Hartree 到 Ry 的换算。`set_Ds(D)` 决定内部收缩，`cal_force(L)` 用 $L$ 做最终点积。绑定再对调密度累加另一项。两个参数为同一对象时只做一次并乘二。详见[力的归一化](README.md)和 [HSE06 力各项](../lr-mbpt/src/hse_force.py)。
 
 应力入口接受与 `set_derivatives` 相同的相对位移导数。对 $M=C,V$ 和原始原子对向量 $\mathbf r=\mathbf r_j-\mathbf r_i+\mathbf R A$，先计算 $\partial M/\partial\epsilon_{ab}=(\partial M/\partial r_a)r_b$，再折叠晶格镜像。单独设置应力导数可以避免只算力时生成九组张量。使用对称的单自旋基态密度 $P$，周期情形满足 $P_{ij}(\mathbf R)=P_{ji}(-\mathbf R)^T$。所有 rank 收到同一个 $3\times3$ 张量，单位 Ry/Bohr³，定义为
 
@@ -67,7 +67,7 @@ $$
 
 以下计时及单卡记录来自重构前的 [LibGDLA 5b2187a](https://github.com/maki49/LibGDLA/commit/5b2187aae0be168c8bc49b50113e396d262252b0) 和 [LibRI 02b47ea](https://github.com/abacusmodeling/LibRI/commit/02b47ea46513b71bd9b2a748ef146bd8c942f017)。新版 CPU 绑定用相同的两态 HSE06 算例、2 个 MPI 进程和每进程 2 个 OpenMP 线程复核，总力相对 ABACUS 解析力和中心差分的最大绝对差分别为 $4.61\times10^{-7}$ 和 $1.44\times10^{-5}$ eV/Å。
 
-[基态输入与轨道](../lr/HSE_FORCE.md#运行)使用 28 Bohr 立方盒、HSE06、实 $\Gamma$ 点、23 个 AO、9 个 $C$ 块和 9 个 $V$ 块。CPU 为 Core Ultra 9 285H、Intel MPI 和 OpenBLAS。两个 BLAS 线程变量均为 1。GPU 数字来自 Fisherd 作业 3246，单卡、单进程、一个 OpenMP 线程。
+[基态输入与轨道](../lr-mbpt/HSE_FORCE.md#运行)使用 28 Bohr 立方盒、HSE06、实 $\Gamma$ 点、23 个 AO、9 个 $C$ 块和 9 个 $V$ 块。CPU 为 Core Ultra 9 285H、Intel MPI 和 OpenBLAS。两个 BLAS 线程变量均为 1。GPU 数字来自 Fisherd 作业 3246，单卡、单进程、一个 OpenMP 线程。
 
 [计时脚本](test/benchmark_exchange.py)使用同一组双精度 RI 积分，关闭块筛选。矩阵与同密度力使用 HOMO 到 LUMO 的有向密度，混合力的另一端为单自旋基态密度。每个操作先预热 2 次，再交替执行两后端各 31 次。每次取最慢 rank 从进入 Python 接口到返回主机数组的耗时，再取中位数。耗时包括密度传入、通信、收缩和结果归并。积分拟合、构造、导数设置及正确性检查单独执行。表内为 **LibRI → LibGDLA，单位 ms**，括号为耗时比 $t_{\rm RI}/t_{\rm GDLA}$。
 
@@ -88,11 +88,11 @@ $$
 - [pylri 回归](test/test_exchange.py)在 2×2、4×2 下各 rank 的 24 项均通过。单进程 CPU 和单卡各通过 20 项，4 项需多进程。关闭 LibGDLA 后，双进程 LibRI 的 12 项均通过。
 - 四种配置每次收缩都对照进程内 CPU LibRI。矩阵最大差 $3.331\times10^{-16}$ Ry，力最大差 $4.441\times10^{-16}$ Ry/Bohr，应力最大差 $2.033\times10^{-20}$ Ry/Bohr³。另将晶胞和原子同时施加 $\pm10^{-4}$ 应变，固定单自旋 AO 密度，在 18 组几何重新拟合 $C,V$，用 LibRI 交换能中心差分核对 LibGDLA 的 9 个应力分量。最大绝对差 $1.10\times10^{-11}$ Ry/Bohr³。
 - 完整 LR 使用相同的 23 条 KS 轨道，TDA 窗口为 4 个占据和 2 个空轨道，求前两根。CPU 2×2 分布式 LibGDLA 对单线程 LibRI 的激发能最大差 $3.18\times10^{-13}$ Ry，总力最大差 $3.52\times10^{-8}$ eV/Å。固定并行布局、只换后端时，CPU 2×2 和单卡总力最大差分别为 $3.28\times10^{-13}$ 和 $2.31\times10^{-13}$ eV/Å，松弛密度交换力最大差分别为 $9.88\times10^{-15}$ 和 $1.44\times10^{-14}$ eV/Å。
-- 复用 [ABACUS 原生力与 18 个位移](../lr/HSE_FORCE.md) 核对两根全部分量。CPU 2×2 和单卡 LibGDLA 总力相对原生解析力的最大差分别为 $4.61\times10^{-7}$ 和 $4.74\times10^{-7}$ eV/Å，相对总能中心差分的最大差分别为 $1.44\times10^{-5}$ 和 $1.45\times10^{-5}$ eV/Å。位移半步为 $10^{-5}$ Bohr。
+- 复用 [ABACUS 原生力与 18 个位移](../lr-mbpt/HSE_FORCE.md) 核对两根全部分量。CPU 2×2 和单卡 LibGDLA 总力相对原生解析力的最大差分别为 $4.61\times10^{-7}$ 和 $4.74\times10^{-7}$ eV/Å，相对总能中心差分的最大差分别为 $1.44\times10^{-5}$ 和 $1.45\times10^{-5}$ eV/Å。位移半步为 $10^{-5}$ Bohr。
 
 ## 复验
 
-从仓库根目录运行。`ks` 指向含 `INPUT`、`STRU`、`OUT.*/INPUT.info` 和 `OUT.*/wf_nao.txt` 的 HSE06 水分子基态目录，`ref` 指向已有中心与 18 个位移的 ABACUS 参考。可按 [HSE06 验收步骤](../lr/HSE_FORCE.md) 生成。仅计时可省去 `--fd-step`。
+从仓库根目录运行。`ks` 指向含 `INPUT`、`STRU`、`OUT.*/INPUT.info` 和 `OUT.*/wf_nao.txt` 的 HSE06 水分子基态目录，`ref` 指向已有中心与 18 个位移的 ABACUS 参考。可按 [HSE06 验收步骤](../lr-mbpt/HSE_FORCE.md) 生成。仅计时可省去 `--fd-step`。
 
 ```bash
 export PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1

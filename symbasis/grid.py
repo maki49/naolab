@@ -1,12 +1,25 @@
 """Density maps and their potential adjoints on symmetry-related FFT points."""
 import numpy as np
 
-from ao.periodic_grid import sample_orbitals
 from .pairs import pair_windows, window_slabs
 
 
+def _priority(indices):
+    """Permute global indices with the bijective SplitMix64 finalizer.
+
+    Every slab independently chooses the same member of an orbit. A
+    coordinate-ordered minimum would favour the first x slabs.
+    """
+    keys = indices.astype(np.uint64)
+    keys ^= keys >> 30
+    keys *= np.uint64(0xbf58476d1ce4e5b9)
+    keys ^= keys >> 27
+    keys *= np.uint64(0x94d049bb133111eb)
+    return keys ^ (keys >> 31)
+
+
 class GridOrbits:
-    """Local grid -> minimum global point of each orbit, with the Seitz lift.
+    """Local grid -> one global point of each orbit, with the Seitz lift.
 
     Orbital samples stay on their owning x slabs. Only scalar fields
     and representation components cross ranks.
@@ -19,7 +32,10 @@ class GridOrbits:
         slab = domain.real_slice[0]
         points = np.arange(slab.start*mesh[1]*mesh[2], slab.stop*mesh[1]*mesh[2])
         xyz = np.array(np.unravel_index(points, mesh))
-        best = np.full_like(points, np.prod(mesh))
+        if not self.nops:
+            raise ValueError("Expected at least one grid operation")
+        best = np.empty_like(points)
+        priority = np.empty(len(points), np.uint64) if domain.size > 1 else best
         self.move = np.empty_like(points)
         self.phase = np.empty(len(points), complex)
         for i, op in enumerate(operations):
@@ -29,7 +45,10 @@ class GridOrbits:
                 raise ValueError("Expected unitary operations preserving the FFT grid")
             raw = ((mesh[:, None]*op.w)//mesh) @ xyz + np.rint(shift).astype(int)[:, None]
             dest = np.ravel_multi_index(tuple(raw % mesh[:, None]), mesh)
-            choose = dest < best
+            key = _priority(dest) if domain.size > 1 else dest
+            choose = key < priority if i else np.ones(len(points), bool)
+            if domain.size > 1:
+                priority[choose] = key[choose]
             best[choose] = dest[choose]
             self.move[choose] = i
             # g x = x_rep + R. Return from x_rep to x with exp(+iQR) D[:,alpha].
@@ -104,7 +123,7 @@ class DensityMap:
         mode = options.grid_mode(samples, table, reserved)
         if mode == "ao":
             return None
-        psi = sample_orbitals(integrator, k, coeff, orbits.points)
+        psi = integrator.sample_bloch(k, coeff, orbits.points)
         return cls(orbits, integrator.grid_weight, psi, weights, partner, holes, electrons, mapping, mode)
 
     def __init__(self, orbits, dv, psi, weights, partner, holes, electrons, mapping, mode):

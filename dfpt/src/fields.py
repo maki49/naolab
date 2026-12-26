@@ -2,10 +2,10 @@
 import numpy as np
 from pyabacus.ModuleGint._local_ionic import _species_shells
 
-from bloch import FourierGrid as BlochGrid
+from periodic.bloch import FourierGrid
 
 
-class FourierGrid(BlochGrid):
+class IonicGrid(FourierGrid):
     """Bloch fields for local pseudopotentials and their displacement derivatives."""
     def ionic_shells(self, files, volume, rcut):
         shells, index = np.unique(self.g2[self.keep], return_inverse=True)

@@ -2,7 +2,7 @@
 from .grid import density, dvlocal, fvl, gamma_local_derivatives, pack_density, vlocal
 from .periodic_grid import PeriodicGrid
 from .position import position_blocks
-from .two_center import (BlochIntegrals, TwoCenter, nonlocal_matrices, overlap_matrices,
+from .two_center import (BlochIntegrals, TwoCenter, nonlocal_matrices, overlap_matrices, plane_wave_matrices,
                          two_center_derivatives, two_center_force)
 from .velocity import (core_matrices, fold_blocks, fold_with_derivatives, full_velocity,
                        position_matrices, semilocal_velocity)

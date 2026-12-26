@@ -6,7 +6,8 @@ import unittest
 
 import numpy as np
 
-from ao.ri import density_blocks, fit_periodic, product_mesh
+from periodic.mesh import product_mesh
+from ri.integrals import density_blocks, fit_periodic
 from dft import run_scf
 from dft.test.verify_scf import prepare
 
@@ -44,7 +45,7 @@ class ExchangeTest(unittest.TestCase):
     @unittest.skipUnless(find_spec("pylri"), "requires pylri")
     def test_low_rank_shifted_mesh(self):
         from unittest.mock import patch
-        from ao.ri import ri_tables
+        from ri.integrals import ri_tables
         from dft.test.verify_scf import ROOT
 
         with TemporaryDirectory() as tmp:
@@ -56,7 +57,7 @@ class ExchangeTest(unittest.TestCase):
             (case/"KPT").write_text("K_POINTS\n0\nGamma\n2 1 1 1 0 0\n")
             ref = run_scf(case, forces=True, return_potential=True)
             for mode in ("force", "all"):
-                with patch("ao.ri.ri_tables", wraps=ri_tables) as fits:
+                with patch("ri.integrals.ri_tables", wraps=ri_tables) as fits:
                     y = run_scf(case, forces=True, low_rank_exchange=mode, return_potential=True)
                 self.assertTrue(y["converged"])
                 self.assertEqual(fits.call_count, 1)

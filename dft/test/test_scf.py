@@ -5,11 +5,11 @@ import unittest
 
 import numpy as np
 
+from periodic.ewald import ion_energy, ion_force
+from xc import ground_state_xc
 from dft import run_scf
 from dft.src.inputs import System, read_kpoints
 from dft.test.verify_scf import ROOT, prepare
-from electrostatics import ion_energy, ion_force
-from xc import ground_state_xc
 
 
 class EnergyTest(unittest.TestCase):

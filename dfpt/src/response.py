@@ -5,12 +5,12 @@ from functools import cached_property
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from bloch import k_partners
 from linalg import solve_linear
-from ao.low_rank import check_mode
+from periodic.mesh import fft_indices, k_partners, same_q
+from ri.options import check_mode
 from symbasis.options import Integrals
 from xc.core import CoreCharge
-from .fields import FourierGrid
+from .fields import IonicGrid
 
 
 @dataclass
@@ -82,7 +82,7 @@ class _Source:
 class _RealSpace:
     """Isometry from time-reversal paired density matrices to real cell blocks."""
     def __init__(self, g):
-        self.indices = tuple(np.rint(g.k*g.period).astype(int).T % g.period[:, None])
+        self.indices = fft_indices(g.k, g.period)
         self.shape = (*g.period, *g.p.shape[-2:])
 
     def encode(self, vector):
@@ -117,14 +117,15 @@ class WaveVector:
             if self.integrals.require_exchange and not ground.alpha:
                 raise ValueError("Projected DFPT exchange requires a hybrid functional")
             if not little_group:
-                from .symmetry import _operations, _same, image_q
-                little_group = [op for op in _operations(ground) if _same(image_q(op, self.q), self.q)]
+                from .symmetry import _operations, image_q
+                little_group = [op for op in _operations(ground)
+                                if same_q(image_q(op, self.q), self.q, tol=1e-8)]
         self.little_group = little_group
-        self.self_inverse = np.max(abs(2*self.q-np.rint(2*self.q))) < 1e-10
+        self.self_inverse = same_q(self.q, -self.q, tol=1e-10)
         # Closed-shell full-range exchange requires a full unshifted product mesh.
         self.real_gmres = real_gmres and ground.alpha and self.self_inverse
         self.partner = k_partners(ground.k, ground.weights, self.q)
-        self.fft = FourierGrid(ground.mesh, ground.lattice, ground.cutoff, self.q)
+        self.fft = IonicGrid(ground.mesh, ground.lattice, ground.cutoff, self.q)
         self.shells = self.fft.ionic_shells(ground.upf, ground.volume, ground.rcut)
 
         self.core = CoreCharge(self.fft, ground.volume, ground.upf, ground.rcut) if ground.nlcc else None
@@ -176,7 +177,7 @@ class WaveVector:
         if self.symmetry_derivatives:
             self.symmetry_info.update(symmetry_derivatives=True, derivative_grid_points=np.prod(g.mesh))
         if len(self.derivative_operations) > 1:
-            from lr.domain import GridDomain
+            from periodic.domain import GridDomain
             from symbasis.derivatives import basis_motion
             from symbasis.grid import GridOrbits
             orbits = GridOrbits(GridDomain(g.mesh), self.derivative_operations, self.q)

@@ -1,35 +1,10 @@
 """Native two-center integrals in the ABACUS cell-phase convention, with positions in Bohr."""
-from functools import cached_property
+from weakref import finalize
 
 import numpy as np
 
+from periodic.images import image_displacements, image_phases
 from .spinor import build_spinor_projectors, spin_diagonal, spin_trace
-
-
-def _images(lattice, delta, reach):
-    inverse = np.linalg.inv(lattice)
-    frac = delta @ inverse
-    ext = reach * np.linalg.norm(inverse, axis=0)
-    lo = np.ceil(-frac - ext - 1e-12).astype(int)
-    hi = np.floor(-frac + ext + 1e-12).astype(int)
-    axes = [np.arange(a, b+1) for a, b in zip(lo, hi)]
-    shifts = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
-    r = delta + shifts @ lattice
-    inside = np.linalg.norm(r, axis=1) <= reach
-    return shifts[inside], r[inside]
-
-
-def translations(lattice, delta, reach):
-    shifts, displacements = _images(lattice, delta, reach)
-    for shift, r in zip(shifts, displacements):
-        yield tuple(shift.tolist()), r
-
-
-def image_phases(lattice, delta, reach, kpoints):
-    shifts, displacements = _images(lattice, delta, reach)
-    if kpoints is None:  # Real Gamma fold
-        return displacements, None
-    return displacements, np.exp(2j*np.pi*(kpoints @ shifts.T))
 
 
 def _radial_mesh(*collections):
@@ -45,18 +20,30 @@ def _radial_mesh(*collections):
     return nr, cutoff
 
 
-def _table(bra, ket, operator, mesh):
+def _table(bra, ket, operator, mesh, **options):
     from pyabacus.ModuleNAO import TwoCenterIntegrator
 
     table = TwoCenterIntegrator()
-    table.tabulate(bra, ket, operator, *mesh)
+    table.tabulate(bra, ket, operator, *mesh, **options)
     return table
 
 
+def _close_tables(cache):
+    for table in cache.values():
+        table.close()
+    cache.clear()
+
+
 class TwoCenter:
-    """Resample the supplied basis once, then tabulate S, T and AO–beta on first use."""
-    def __init__(self, basis, upf=None, *, spinor=False):
-        from pyabacus.ModuleNAO import RadialCollection
+    """With comm, first access to each shared table and close() are collective."""
+    def __init__(self, basis, upf=None, *, spinor=False, comm=None):
+        from pyabacus.ModuleNAO import RadialCollection, shared_tables_available
+
+        self._comm = comm if shared_tables_available and comm is not None and comm.size > 1 else None
+        self._cache = {}
+        if self._comm is not None:
+            # Release long-lived QED tables before mpi4py finalizes MPI.
+            finalize(self, _close_tables, self._cache)
 
         self.basis = basis
         self.spinor = spinor
@@ -72,7 +59,7 @@ class TwoCenter:
         self.projector_channels = [self.beta.orbital_indices(it) for it in range(len(self.info))]
 
     @classmethod
-    def for_position(cls, basis, upf=None, *, lcao_ecut, lcao_dk=.01, lcao_dr=.01):
+    def for_position(cls, basis, upf=None, *, lcao_ecut, lcao_dk=.01, lcao_dr=.01, comm=None):
         """Use a fresh basis with the extended k mesh of ABACUS PosOpBasis.
 
         Both the first moment and its origin correction use this quadrature.
@@ -80,31 +67,53 @@ class TwoCenter:
         """
         if min(lcao_ecut, lcao_dk, lcao_dr) <= 0:
             raise ValueError("Position integral mesh parameters must be positive")
-        tables = cls(basis, upf)
+        tables = cls(basis, upf, comm=comm)
         kmax = (2 if lcao_ecut < 20 else 1)*np.sqrt(lcao_ecut)
         nk = 4*((int(kmax/lcao_dk)+4) | 1) + 1
-        for radial in (tables.basis, tables.beta, tables.position.weighted):
+        for radial in (tables.basis, tables.beta):
             if radial is not None:
                 radial.set_uniform_grid(False, nk, (nk-1)*lcao_dk, "t", False)
         nr = int(np.ceil(tables._mesh[1]/lcao_dr)) + 1
         tables._mesh = (nr, (nr-1)*lcao_dr)
         return tables
 
-    @cached_property
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        _close_tables(self._cache)
+
+    def _integral(self, name, ket, op="S", **options):
+        if name not in self._cache:
+            self._cache[name] = _table(self.basis, ket, op, self._mesh, comm=self._comm, **options)
+        return self._cache[name]
+
+    def plane_wave_table(self, magnitude, lmax):
+        """Retain only the last radial table, shared by all directions of a shell."""
+        key = (magnitude, lmax)
+        if "wave" in self._cache and self._wave_key != key:
+            self._cache.pop("wave").close()
+        self._wave_key = key
+        return self._integral("wave", self.basis, plane_wave=key)
+
+    @property
     def s(self):
-        return _table(self.basis, self.basis, "S", self._mesh)
+        return self._integral("s", self.basis)
 
-    @cached_property
+    @property
     def t(self):
-        return _table(self.basis, self.basis, "T", self._mesh)
+        return self._integral("t", self.basis, "T")
 
-    @cached_property
+    @property
     def b(self):
         if self.beta is None:
             raise ValueError("AO–projector integrals require UPFs")
-        return _table(self.basis, self.beta, "S", self._mesh)
+        return self._integral("b", self.beta)
 
-    @cached_property
+    @property
     def position(self):
         from .position import PositionIntegrals
         return PositionIntegrals(self)
@@ -124,10 +133,12 @@ def _atom_slices(offsets):
     return [slice(start, stop) for start, stop in zip(offsets[:-1], offsets[1:])]
 
 
-def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices):
+def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices, *, rank=0, size=1):
     sites = np.asarray(sites)
     for i, bra in enumerate(channels):
         for j, ket in enumerate(channels):
+            if (i*len(channels)+j) % size != rank:
+                continue
             reach = basis.rcut_max(species[i]) + basis.rcut_max(species[j])
             r, phase = image_phases(lattice, sites[j] - sites[i], reach, kpoints)
             yield slices[i], slices[j], (bra, ket, r, phase)
@@ -379,3 +390,37 @@ def two_center_derivatives(basis, projectors, lattice, sites, species, layout, r
             dvnl[atom][:, u, :] -= left[:, u, :]
             dvnl[atom][:, :, v] -= right[:, :, v]
     return overlap, ds, dt, dvnl, offsets
+
+
+def plane_wave_matrices(tables, lattice, sites, species, kpoints, q, lmax, *,
+                        polarization=None, rank=0, size=1):
+    """Local AO blocks of exp(i q.r) or its symmetrized momentum along polarization.
+
+    q is the full (unfolded) transfer in reciprocal fractions. Each rank
+    handles a disjoint set of ordered atom pairs. Sum contributions once.
+    """
+    wave = 2*np.pi*np.asarray(q) @ np.linalg.inv(lattice).T
+    table = tables.plane_wave_table(np.linalg.norm(wave), lmax)
+    channels = [tables.orbitals[it] for it in species]
+    offsets = np.cumsum([0, *map(len, channels)])
+    slices = _atom_slices(offsets)
+    result = np.zeros((len(kpoints), offsets[-1], offsets[-1]), complex)
+    current = polarization is not None
+    # At finite angular cutoff the expansions about the two centres differ.
+    # Average them using transpose parity (+ for density, - for momentum).
+    sites = np.asarray(sites)
+    for pair in range(rank, len(species)**2, size):
+        i, j = divmod(pair, len(species))
+        reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
+        images, dr = image_displacements(lattice, sites[j]-sites[i], reach)
+        if not len(dr):
+            continue
+        value, grad = table.plane_wave_batch(channels[i], channels[j], dr, wave, cal_grad=current)
+        if current:
+            value = 1j*(grad @ polarization) + .5*(wave @ polarization)*value
+        value *= .5*np.exp(1j*(sites[i] @ wave))
+        phase = np.exp(2j*np.pi*(kpoints @ images.T))
+        reverse = phase.conj()*np.exp(-2j*np.pi*(images @ q))
+        result[:, slices[i], slices[j]] += np.einsum('kr,rij->kij', phase, value)
+        result[:, slices[j], slices[i]] += (-1 if current else 1)*np.einsum('kr,rij->kji', reverse, value)
+    return result

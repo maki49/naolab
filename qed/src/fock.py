@@ -5,7 +5,7 @@ from operator import index
 
 import numpy as np
 
-from lr.excitons import same_q
+from periodic.mesh import same_q
 from .excitons import _basis, density_m
 from .vertices import _vector, _velocity
 
@@ -120,7 +120,7 @@ def _emission(excitons, modes, q, pol, ncells):
     return emission
 
 
-def _diamagnetic(roots, q, field, ncells):
+def _diamagnetic(roots, q, field, ncells, rayleigh_lmax):
     """Project the local A² term against the density at q_a-q_b and q_a+q_b."""
     cache = {}
 
@@ -128,7 +128,7 @@ def _diamagnetic(roots, q, field, ncells):
         # Different reciprocal harmonics have different intra-cell form factors.
         key = tuple(momentum)
         if key not in cache:
-            cache[key] = density_m(roots, momentum, ncells=ncells)
+            cache[key] = density_m(roots, momentum, ncells=ncells, rayleigh_lmax=rayleigh_lmax)
         return cache[key]
 
     number, pair = {}, {}
@@ -142,7 +142,7 @@ def _diamagnetic(roots, q, field, ncells):
     return number, pair
 
 
-def plane_wave_h(roots, modes, *, ncells, nph, total_q=None):
+def plane_wave_h(roots, modes, *, ncells, nph, total_q=None, rayleigh_lmax=None):
     """Return H in Ha and (matter index, photon occupations) in matrix order.
 
     Keep all supplied TDA roots and at most nph photons in total. For finite q
@@ -166,6 +166,6 @@ def plane_wave_h(roots, modes, *, ncells, nph, total_q=None):
         momentum[1:][rows] = Q
     blocks, basis = _blocks(momentum, q, nph, total_q)
     emission = _emission(excitons, modes, q, pol, ncells)
-    number, pair = _diamagnetic(roots, q, a0[:, None]*pol, ncells)
+    number, pair = _diamagnetic(roots, q, a0[:, None]*pol, ncells, rayleigh_lmax)
     H = _assemble(energy, omega, blocks, len(basis), emission, number, pair)
     return H, basis

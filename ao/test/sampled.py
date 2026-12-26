@@ -1,7 +1,7 @@
 """Explicit Bloch sums and dense grid contractions for independent test references."""
 import numpy as np
 
-from bloch import k_partners
+from periodic.mesh import k_partners
 
 
 def sample_bloch(grid, kpoints, npoints, *, gradients=False):

@@ -112,7 +112,7 @@ class AdaptedSCF(unittest.TestCase):
     @unittest.skipUnless(find_spec("pylri"), "requires periodic RI")
     def test_nonzero_force_with_one_fit(self):
         from unittest.mock import patch
-        from ao.ri import ri_tables
+        from ri.integrals import ri_tables
         from pyabacus.ModuleRI import RIIntegrator
 
         case = ROOT/"dfpt/examples/h2-ddh"
@@ -121,7 +121,7 @@ class AdaptedSCF(unittest.TestCase):
         for kernel, grid in (("ri", "orbitals"), ("ri-aux", "table")):
             if kernel == "ri-aux" and not hasattr(RIIntegrator, "auxiliary_indices"):
                 continue
-            with (patch("ao.ri.ri_tables", wraps=ri_tables) as fit,
+            with (patch("ri.integrals.ri_tables", wraps=ri_tables) as fit,
                   patch("dft.src.forces.fvl", side_effect=AssertionError("full grid")),
                   patch("dft.src.scf.Fock", side_effect=AssertionError("AO refit"))):
                 state = run_scf(case, forces=True, symmetry_exchange=kernel, symmetry_grid=grid)
@@ -137,8 +137,8 @@ class AdaptedSCF(unittest.TestCase):
         from dft.src.exchange import Fock, expectation
         from dft.src.inputs import System
         from dft.src.scf import _Orbitals
-        from lr.domain import GridDomain
-        from lr.parallel import get_comm
+        from periodic.domain import GridDomain
+        from linalg.parallel import get_comm
         from symbasis.options import Integrals
 
         case = ROOT/"dfpt/examples/h2-ddh"
@@ -173,10 +173,10 @@ class AdaptedSCF(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             case = Path(tmp)
             si_input(case, hybrid=True)
-            with patch("ao.products.PairProducts.direct", side_effect=AssertionError("dense RI")):
+            with patch("ri.products.PairProducts.direct", side_effect=AssertionError("dense RI")):
                 result = self.compare(case, symmetry_exchange="ri", symmetry_grid="orbitals")
             self.assertEqual(result["symmetry_exchange"], "ri")
-            with patch("ao.products.PairProducts.fit", return_value=None):
+            with patch("ri.products.PairProducts.fit", return_value=None):
                 with self.assertRaisesRegex(MemoryError, "RI half transforms"):
                     run_scf(case, symmetry_exchange="ri")
 
@@ -189,8 +189,8 @@ class AdaptedSCF(unittest.TestCase):
         from dft.src.adapted import prepare_integrals
         from dft.src.inputs import System
         from dft.src.scf import _Orbitals
-        from lr.domain import GridDomain
-        from lr.parallel import get_comm
+        from periodic.domain import GridDomain
+        from linalg.parallel import get_comm
         from symbasis.options import Integrals
         from symbasis.auxiliary import _Vertex, _auxiliary_operations
 
@@ -244,8 +244,8 @@ class AdaptedSCF(unittest.TestCase):
         from dft.src.exchange import Fock
         from dft.src.inputs import System
         from dft.src.scf import _Orbitals
-        from lr.domain import GridDomain
-        from lr.parallel import get_comm
+        from periodic.domain import GridDomain
+        from linalg.parallel import get_comm
         from symbasis.derivatives import InvariantDerivatives
         from symbasis.options import Integrals
 

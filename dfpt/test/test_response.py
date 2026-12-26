@@ -7,7 +7,7 @@ from scipy.constants import physical_constants
 from scipy.linalg import block_diag, eigh
 
 from dfpt.phonons import phonon_modes
-from dfpt.response import k_partners, sternheimer
+from dfpt.response import sternheimer
 
 
 class ResponseTest(unittest.TestCase):
@@ -59,14 +59,6 @@ class ResponseTest(unittest.TestCase):
         self.assertTrue(np.isnan(coupling[~valid]).all())
         self.assertAlmostEqual(omega[valid].item(), expected)
         self.assertAlmostEqual(abs(coupling[valid].item()), abs(1+2j)/np.sqrt(2*reduced*expected))
-
-    def test_closed_k_mesh(self):
-        k = np.array([[0., 0., 0.], [.5, 0., 0.]])
-        np.testing.assert_array_equal(k_partners(k, [0.5, 0.5], np.array([.5, 0., 0.])), [1, 0])
-        with self.assertRaises(ValueError):
-            k_partners(k, np.array([.4, .6]), np.array([.5, 0., 0.]))
-        with self.assertRaises(ValueError):
-            k_partners(k, np.array([.5, .5]), np.array([.25, 0., 0.]))
 
 
 if __name__ == "__main__":
