@@ -83,19 +83,17 @@ class PeriodicGridTest(unittest.TestCase):
                 ref[k] += project_field(left[k], field[:, d], self.grad[k, d], self.dv)
                 ref[k] -= project_field(grad[k, d], field[:, d], self.chi[k], self.dv)
             np.testing.assert_allclose(grid.project_momentum(field, q), ref/(2j), atol=2e-12, rtol=0)
-        self.assertIsNone(grid._tiles)
 
-    def test_grid_slices_and_no_cache(self):
+    def test_grid_slices(self):
         full = PeriodicGrid(GridIntegrator(*self.args), self.mesh, self.k, self.offsets)
         for q in ([0., 0., 0.], [.25, 0., 0.]):
             rho, v = [], np.zeros_like(self.p)
             for start, stop in [(0, 3), (3, 11)]:
                 box = (slice(start, stop), slice(None), slice(None))
                 grid = GridIntegrator(*self.args, grid_slice=box)
-                part = PeriodicGrid(grid, (stop-start, *self.mesh[1:]), self.k, self.offsets, cache_bytes=0)
+                part = PeriodicGrid(grid, (stop-start, *self.mesh[1:]), self.k, self.offsets)
                 rho.append(part.density(self.p, self.w, q))
                 v += part.project(self.f.reshape(self.mesh)[box], q)
-                self.assertIsNone(part._tiles)
             np.testing.assert_allclose(np.concatenate(rho), full.density(self.p, self.w, q), atol=1e-12)
             np.testing.assert_allclose(v, full.project(self.f, q), atol=1e-12)
 

@@ -112,11 +112,11 @@ V_{ij}(k+q,k)&=\sum_R e^{2\pi i k\cdot R}v_{ij}(R).
 \end{aligned}
 $$
 
-这里 $\phi_{iT}$ 按行排列。$\Gamma$ 点直接调用 `cal_gint_rho` 和 `cal_gint_vl`。有限动量下，`GridIntegrator.tiles()` 给出原子像的绝对平移 $T$，在每个空间小块内乘上相应相位，再合并到有向块。积分只遍历原胞一次，$N_k$ 因子留在积分外的矩阵变换里。格点映射本身不要求 $q$ 与超胞相容，实际响应求解仍需完整的 $k+q$ 伙伴。
+这里 $\phi_{iT}$ 按行排列。$\Gamma$ 点直接调用 `cal_gint_rho` 和 `cal_gint_vl`。有限动量下，`cal_gint_rho_q` 和 `cal_gint_vl_q` 保留原子像的绝对平移 $T$，在每个空间小块内乘上相应相位，再合并到有向块。积分只遍历原胞一次，$N_k$ 因子留在积分外的矩阵变换里。格点映射本身不要求 $q$ 与超胞相容，实际响应求解仍需完整的 $k+q$ 伙伴。
 
-对矢量场 $\mathbf F_q$，`project_momentum` 计算 $(\mathbf p\cdot\mathbf F_q+\mathbf F_q\cdot\mathbf p)/2$。在每个格点块上，用实原子像轨道构造 $B_{ij}=\sum_r\phi_i(r)\mathbf F_q(r)\cdot\nabla\phi_j(r)$。先取 $(B-B^T)/(2i)$，再乘上与标量投影相同的相位和格点体积。两项都含同一个复场，转置时无需取共轭。完整的 Bloch AO 和 KS 波函数采样仅用于[测试对照](test/sampled.py)。
+对矢量场 $\mathbf F_q$，`project_momentum` 计算 $(\mathbf p\cdot\mathbf F_q+\mathbf F_q\cdot\mathbf p)/2$。`cal_gint_momentum_q` 先将左侧梯度与矢量场收缩，在每个像上乘势投影相位后得到 $L(R)$。最终矩阵块为 $[e^{2\pi i q\cdot R}L(-R)^T-L(R)]/(2i)$。两项含有同一个复场，只转置轨道指标。完整的 Bloch AO 和 KS 波函数采样仅用于[测试对照](test/sampled.py)。
 
-不同 $q$ 共用实轨道小块，单个 `PeriodicGrid` 默认最多缓存 1 GiB 的数组，超限后逐块采样。设置 `cache_bytes=0` 关闭缓存。移动基组项的梯度始终随块释放。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
+原生 CPU 核按空间块流式计算 AO 及梯度，临时数组随线程复用。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
 
 ## 数值对照
 
