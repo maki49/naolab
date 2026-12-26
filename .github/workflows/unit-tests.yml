@@ -91,4 +91,4 @@ jobs:
             ri.test.test_ri periodic.test.test_domain test_exchange.TestGammaExchange \
             dft.test.test_symbasis.AdaptedSCF.test_low_rank_representatives_and_projected_matrix \
             dft.test.test_symbasis.AdaptedSCF.test_nonzero_force_with_one_fit \
-            lr.test.test_force_symmetry lr.test.test_parallel
+            dfpt.test.test_parallel lr.test.test_force_symmetry lr.test.test_parallel

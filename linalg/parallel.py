@@ -27,23 +27,23 @@ def get_comm(comm=None):
     return MPI.COMM_WORLD
 
 
-def root_call(comm, function, *, buffers=False):
+def root_call(comm, function, *, root=0, buffers=False):
     """Execute once and return the result everywhere. Use buffers for large RI arrays."""
     if comm.size == 1:
         return function()
     error, value = None, None
-    if comm.rank == 0:
+    if comm.rank == root:
         try:
             value = function()
         except Exception as exc:
             error = f'{type(exc).__name__}: {exc}'
-    error = comm.bcast(error, root=0)
+    error = comm.bcast(error, root=root)
     if error is not None:
-        raise RuntimeError(f'rank 0 failed: {error}')
+        raise RuntimeError(f'rank {root} failed: {error}')
     if buffers:
         from mpi4py.util import pkl5
-        return pkl5.Intracomm(comm).bcast(value, root=0)
-    return comm.bcast(value, root=0)
+        return pkl5.Intracomm(comm).bcast(value, root=root)
+    return comm.bcast(value, root=root)
 
 
 def map_tasks(comm, count, function):

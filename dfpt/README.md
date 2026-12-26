@@ -14,6 +14,8 @@
 
 ## 晶体对称性与多个波矢
 
+在 MPI 下，`calculate_many` 和 `calculate` 默认由 `MPI.COMM_WORLD` 集体调用。每批每个进程至多求解一个独立的 $q$ 星，负责恢复该星的全部成员。所有进程按相同顺序消费结果，命令行只由进程 0 写文件。若要在单个进程上独立调用，传入 `comm=MPI.COMM_SELF`。基态仍在各进程上重建，单个 $q$ 星内部的线性响应使用本地计算和 OpenMP。使用 MPI 时宜让进程数不超过独立 $q$ 星数。
+
 `calculate(ground, q, symmetry=True)` 在单个点使用小群约化。`calculate_many` 先把请求的点按 $q$ 星分组，再按输入顺序逐点返回完整结果。空间群约化需要 spglib 和 `nspin=1`，默认关闭。`--complex-gmres` 可独立关闭实数求解。以下命令将每个点写入 `out/q0.npz`、`out/q1.npz` 等文件。
 
 ```bash

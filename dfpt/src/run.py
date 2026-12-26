@@ -7,6 +7,7 @@ import numpy as np
 from scipy.constants import physical_constants
 
 from abacus_io import save_result
+from linalg.parallel import get_comm, root_call
 from periodic.bloch import FourierGrid
 from periodic.mesh import k_partners, reduced_coordinate
 from ri.options import add_low_rank_argument
@@ -40,8 +41,13 @@ def calculate(ground, q, **options):
 def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
                    gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False,
                    symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None,
-                   symmetry_derivatives=False):
-    """Yield one complete result per requested q, in order. Solve each star just once."""
+                   symmetry_derivatives=False, comm=None):
+    """Collectively yield complete results in input order on every rank.
+
+    The default communicator is MPI.COMM_WORLD when mpi4py is available.
+    Use MPI.COMM_SELF for independent, rank-local calls.
+    """
+    comm = get_comm(comm)
     symmetry = symmetry or symmetry_basis or symmetry_derivatives or symmetry_grid != "ao" or symmetry_exchange != "ao"
     options = dict(real_gmres=real_gmres, symmetry_basis=symmetry_basis, symmetry_grid=symmetry_grid,
                    symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib,
@@ -53,16 +59,14 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
     partners = [k_partners(ground.k, ground.weights, q) for q in points]
     repeats = [force_repeat(q, max_cells) for q in points]
     plan = stars(ground, points, repeats, symmetry)
-    by_index = {i: star for star in plan for i in star.images}
+    # stars() orders representatives by their first requested image, which
+    # need not be the representative itself. Keep seeds only on their owner.
+    by_index = {i: (n % comm.size, star) for n, star in enumerate(plan) for i in star.images}
     saved = {}
-    for i, q in enumerate(points):
-        star = by_index[i]
-        j = star.source
-        if j not in saved:
-            saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, options)
+
+    def assemble(i, star):
+        j, q = star.source, points[i]
         columns, vertices, diagnostics, info = saved[j]
-        if i == max(star.images):
-            del saved[j]
         iterations = np.zeros(3*len(ground.sites), int)
         if i == j:
             iterations[star.seeds] = diagnostics[:, 0]
@@ -76,8 +80,34 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
         result = _assemble(ground, q, partners[i], phi, vertices, iterations, errors, points[j], star.seeds,
                            repeats[j], tol, force_step, frequency_floor, gamma_asr)
         result.update(info)
-        yield result
-        del columns, vertices
+        return result
+
+    for start in range(0, len(plan), comm.size):
+        batch = plan[start:start+comm.size]
+        error = None
+        if comm.rank < len(batch):
+            star = batch[comm.rank]
+            j = star.source
+            try:
+                saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, options)
+            except Exception as exc:
+                if comm.size == 1:
+                    raise
+                error = f"q[{j}] on rank {comm.rank}: {type(exc).__name__}: {exc}"
+        if comm.size > 1:
+            for message in comm.allgather(error):
+                if message:
+                    raise RuntimeError(message)
+
+        stop = start + len(batch)
+        end = min(plan[stop].images) if stop < len(plan) else len(points)
+        for i in range(min(batch[0].images), end):
+            owner, star = by_index[i]
+            result = root_call(comm, lambda: assemble(i, star), root=owner, buffers=True)
+            if owner == comm.rank and i == max(star.images):
+                del saved[star.source]
+            yield result
+            del result
 
 
 def _assemble(ground, q, partner, phi, vertices, iterations, errors, source, seeds, repeat,
@@ -138,19 +168,22 @@ def main():
             ground = GroundState.from_scf(state, args.libxc, low_rank_exchange=args.low_rank_exchange)
     else:
         ground = GroundState(args.case, args.libxc, low_rank_exchange=args.low_rank_exchange)
+    comm = get_comm()
     points = [args.q]
     if args.q_file:
         points = json.loads(args.q_file.read_text())
-        args.output.mkdir(parents=True, exist_ok=True)
+        root_call(comm, lambda: args.output.mkdir(parents=True, exist_ok=True))
     results = calculate_many(ground, points, tol=args.tol, force_step=args.force_step, max_cells=args.max_cells,
                              frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr,
                              symmetry=args.symmetry, symmetry_basis=args.symmetry_basis,
                              symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
                              symmetry_memory_mib=args.symmetry_memory_mib, symmetry_derivatives=args.symmetry_derivatives,
-                             real_gmres=not args.complex_gmres)
+                             real_gmres=not args.complex_gmres, comm=comm)
     for i, result in enumerate(results):
         path = args.output/f"q{i}.npz" if args.q_file else args.output
-        save_result(path, result)
+        root_call(comm, lambda: save_result(path, result))
+        if comm.rank:
+            continue
         print(f"q = {result['q']}; signed frequencies (THz) = {result['signed_frequency_THz']}")
         print(f"max density residual = {max(result['density_residual']):.3e}, "
               f"raw force-constant Hermiticity error = {result['hermiticity_error']:.3e} Ry/Bohr²")
