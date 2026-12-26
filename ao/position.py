@@ -1,77 +1,28 @@
 """Position integrals with the reference bra in cell zero, in Bohr."""
-from functools import cached_property, lru_cache
+from functools import cached_property
 
 import numpy as np
 
 from periodic.images import image_displacements
-from pyabacus.ModuleNAO import real_gaunt
 from .two_center import _table
-
-
-@lru_cache(maxsize=None)
-def _direction_cosines(l, target):
-    """Cartesian x,y,z correspond to -Z(1,+1), -Z(1,-1), Z(1,0)."""
-    g = real_gaunt(l, 1, target).transpose(1, 0, 2)
-    return np.sqrt(4*np.pi/3)*np.stack((-g[1], -g[2], g[0]))
-
-
-def _weighted_bra(basis, channels, mesh):
-    """Make ordinary two-center overlap channels for (r-tau)_axis times each AO."""
-    from pyabacus.ModuleBase import SphericalBesselTransformer
-    from pyabacus.ModuleNAO import RadialCollection
-
-    radial_data, transforms = [], []
-    for it, orbitals in enumerate(channels):
-        # Each l shell couples only to l-1 and l+1. Keep the native (l,zeta,m) order.
-        shells = []
-        for start, (_, l, zeta, m) in enumerate(orbitals):
-            if m == 0:
-                for target in (l-1, l+1):
-                    if target >= 0:
-                        shells.append((target, start, l, zeta))
-        width = sum(2*target+1 for target, *_ in shells)
-        transform = np.zeros((3, len(orbitals), width))
-        radials = []
-        r = basis(it, *orbitals[0, 1:3]).rgrid
-        # UPF-style radial input requires an odd number of samples.
-        pad = 1 - len(r)%2
-        col = 0
-        for target, start, l, zeta in sorted(shells):
-            radial = basis(it, l, zeta)
-            # The in-memory radial builder expects r times the supplied function (pr=1).
-            radials.append((target, np.pad(r**2 * radial.rvalue, (0, pad))))
-            transform[:, start:start+2*l+1, col:col+2*target+1] = _direction_cosines(l, target)
-            col += 2*target+1
-        if pad:
-            r = np.append(r, 2*r[-1] - r[-2])
-        radial_data.append((basis.symbol(it), r, np.gradient(r), radials))
-        transforms.append(transform)
-    weighted = RadialCollection()
-    weighted._build_projector_radials(radial_data)
-    weighted.set_transformer(SphericalBesselTransformer())
-    weighted.set_uniform_grid(True, *mesh, "i", True)
-    return weighted, transforms
 
 
 class PositionIntegrals:
     """Tabulate the two bra-centred first moments once per TwoCenter radial mesh."""
     def __init__(self, tables):
         self.tables = tables
-        self.weighted, self.transform = _weighted_bra(tables.basis, tables.orbitals, tables._mesh)
-        self.channels = [self.weighted.orbital_indices(it) for it in range(self.weighted.ntype)]
 
     @cached_property
     def orbital(self):
-        return _table(self.weighted, self.tables.basis, "S", self.tables._mesh)
+        return _table(self.tables.basis, self.tables.basis, "S", self.tables._mesh, with_first_moment=True)
 
     @cached_property
     def projector(self):
-        return _table(self.weighted, self.tables.beta, "S", self.tables._mesh)
+        return _table(self.tables.basis, self.tables.beta, "S", self.tables._mesh, with_first_moment=True)
 
     def pairs(self, lattice, sites, species, *, projectors=False):
         """Yield i, j, image shifts, overlaps and Cartesian moments, batched over ket images."""
         t = self.tables
-        overlap = t.b if projectors else t.s
         moment = self.projector if projectors else self.orbital
         ket_basis = t.beta if projectors else t.basis
         kets = t.projector_channels if projectors else t.orbitals
@@ -85,10 +36,8 @@ class PositionIntegrals:
                 shifts, dr = image_displacements(lattice, sites[j] - sites[i], reach)
                 if not len(shifts):
                     continue
-                s, _ = overlap.calculate_batch(t.orbitals[it], ket, dr)
-                local, _ = moment.calculate_batch(self.channels[it], ket, dr)
-                # Translate the origin from the bra centre back to the cell origin.
-                x = self.transform[it] @ local[:, None] + sites[i, :, None, None]*s[:, None]
+                s, local = moment.first_moment_batch(t.orbitals[it], ket, dr)
+                x = np.moveaxis(local, -1, 1) + sites[i, :, None, None]*s[:, None]
                 yield i, j, shifts, s, x
 
 

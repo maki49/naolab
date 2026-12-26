@@ -20,11 +20,11 @@ def _radial_mesh(*collections):
     return nr, cutoff
 
 
-def _table(bra, ket, operator, mesh):
+def _table(bra, ket, operator, mesh, **options):
     from pyabacus.ModuleNAO import TwoCenterIntegrator
 
     table = TwoCenterIntegrator()
-    table.tabulate(bra, ket, operator, *mesh)
+    table.tabulate(bra, ket, operator, *mesh, **options)
     return table
 
 
@@ -58,7 +58,7 @@ class TwoCenter:
         tables = cls(basis, upf)
         kmax = (2 if lcao_ecut < 20 else 1)*np.sqrt(lcao_ecut)
         nk = 4*((int(kmax/lcao_dk)+4) | 1) + 1
-        for radial in (tables.basis, tables.beta, tables.position.weighted):
+        for radial in (tables.basis, tables.beta):
             if radial is not None:
                 radial.set_uniform_grid(False, nk, (nk-1)*lcao_dk, "t", False)
         nr = int(np.ceil(tables._mesh[1]/lcao_dr)) + 1
