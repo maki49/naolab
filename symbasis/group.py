@@ -4,10 +4,21 @@ from functools import cached_property
 
 import numpy as np
 from scipy import sparse
+from scipy.linalg import block_diag
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from ao.harmonics import atom_rotations
+from pyabacus.ModuleBase import real_rotation
+
+
+def atom_rotations(shells, species, q):
+    """Lift a Cartesian rotation to ordered AO or RI shells, once per species.
+
+    shells[it] lists one angular momentum per radial channel, including repeats.
+    """
+    rotations = {l: real_rotation(l, q) for l in set().union(*shells.values())}
+    by_type = {it: block_diag(*(rotations[l] for l in ls)) for it, ls in shells.items()}
+    return tuple(by_type[it] for it in species)
 
 
 def _permutation(tree, points, tol):
@@ -86,6 +97,7 @@ def mesh_operations(g, basis, candidates, tol):
     frac = g.sites @ np.linalg.inv(g.lattice)
     sites, points = _tree(frac), _tree(g.k)
     species = np.asarray(g.species)
+    shells = {it: [l for _, l, _, m in basis.orbital_indices(it) if m == 0] for it in set(species)}
     mesh = np.array(g.mesh)
     rotations = {}
     spinor = getattr(g, "spinor", False)
@@ -106,7 +118,7 @@ def mesh_operations(g, basis, candidates, tol):
             continue
         key = w.tobytes()
         if key not in rotations:
-            rotations[key] = atom_rotations(basis, g.species, q)
+            rotations[key] = atom_rotations(shells, species, q)
         yield Operation(w, t, q, perm, shift, rotations[key], anti, flip, spinor, indices)
 
 

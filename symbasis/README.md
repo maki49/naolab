@@ -1,6 +1,8 @@
 # 对称适应基与积分接口
 
-[基态 SCF](../dft/SYMMETRY.md)、[有限 Q TDA](../lr-mbpt/FINITE_Q_TDA.md) 和 [静态 DFPT](../dfpt/README.md) 共用群操作、投影和两类积分。工作流决定允许的操作、轨道窗口、物理系数和求解方式。`ao/` 仍负责局域轨道采样与 RI 拟合。
+[基态 SCF](../dft/SYMMETRY.md)、[有限 Q TDA](../lr-mbpt/FINITE_Q_TDA.md) 和 [静态 DFPT](../dfpt/README.md) 共用群操作、投影和两类积分。工作流决定允许的操作、轨道窗口、物理系数和求解方式，并在 `ao` 和 `symbasis` 两条路径间选择。
+
+`symbasis` 直接使用 [pyabacus-int](../pyabacus-int) 的实球谐旋转和格点采样，以及 [RI 模块](../ri/README.md) 提供的带对积分与低秩收缩。[壳层旋转](group.py)按原子种类组装，AO 基从 `orbital_indices` 读取径向通道，RI 辅助基从 PCA 后的 `auxiliary_indices` 读取。两者都保留同一角动量的所有径向通道。
 
 | 接口 | SCF | 有限 Q TDA |
 |---|---|---|
