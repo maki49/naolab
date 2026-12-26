@@ -6,7 +6,7 @@ import numpy as np
 from scipy import sparse
 from scipy.linalg import block_diag
 
-from ao.harmonics import rotation
+from pyabacus.ModuleBase import real_rotation
 from ri.products import CoulombGrid
 from .basis import intertwiners
 from .factorized import FactorizedExchange, add_factors
@@ -37,7 +37,7 @@ def _auxiliary_operations(operations, products):
     for op in operations:
         if any(species[i] != species[j] for i, j in enumerate(op.perm)):
             raise ValueError("Operation mixes auxiliary species")
-        rotations = {l: rotation(l, op.q) for l in set().union(*shells.values())}
+        rotations = {l: real_rotation(l, op.q) for l in set().union(*shells.values())}
         by_type = {it: block_diag(*(rotations[l] for l in ls)) for it, ls in shells.items()}
         yield replace(op, rotations=tuple(by_type[it] for it in species))
 

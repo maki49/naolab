@@ -8,7 +8,7 @@ import numpy as np
 
 from abacus_io import load_orbitals
 from abacus_io.scf import SCFBands
-from ao.harmonics import rotation
+from pyabacus.ModuleBase import real_rotation
 from linalg.parallel import get_comm
 from periodic.domain import GridDomain
 from periodic.mesh import product_mesh
@@ -44,9 +44,9 @@ class RotationTest(unittest.TestCase):
     def test_improper(self):
         q, _ = np.linalg.qr(np.random.default_rng(12).normal(size=(3, 3)))
         for l in range(5):
-            d = rotation(l, -q)
+            d = real_rotation(l, -q)
             np.testing.assert_allclose(d.T @ d, np.eye(2*l+1), atol=1.e-14)
-            np.testing.assert_allclose(d, (-1)**l*rotation(l, q), atol=1.e-14)
+            np.testing.assert_allclose(d, (-1)**l*real_rotation(l, q), atol=1.e-14)
 
 
 @unittest.skipUnless(find_spec("spglib"), "requires spglib")

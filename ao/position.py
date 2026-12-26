@@ -4,25 +4,15 @@ from functools import cached_property, lru_cache
 import numpy as np
 
 from periodic.images import image_displacements
-from .harmonics import real_harmonics
+from pyabacus.ModuleNAO import real_gaunt
 from .two_center import _table
 
 
 @lru_cache(maxsize=None)
 def _direction_cosines(l, target):
-    """Real Gaunt coefficients <lm|r_axis/r|target,m'> in ABACUS magnetic order.
-
-    The azimuthal sum and Gauss–Legendre rule integrate these finite angular
-    products exactly. This small transform is independent of the radial functions.
-    """
-    degree = l + target + 1
-    z, weights = np.polynomial.legendre.leggauss(degree//2 + 1)
-    phi = np.arange(degree+1) * (2*np.pi/(degree+1))
-    theta, phi = np.meshgrid(np.arccos(z), phi, indexing="ij")
-    unit = np.array([np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)])
-
-    return (2*np.pi/(degree+1))*np.einsum("aij,mij,nij,i->amn", unit, real_harmonics(l, theta, phi),
-                                         real_harmonics(target, theta, phi), weights)
+    """Cartesian x,y,z correspond to -Z(1,+1), -Z(1,-1), Z(1,0)."""
+    g = real_gaunt(l, 1, target).transpose(1, 0, 2)
+    return np.sqrt(4*np.pi/3)*np.stack((-g[1], -g[2], g[0]))
 
 
 def _weighted_bra(basis, channels, mesh):
