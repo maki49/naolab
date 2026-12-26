@@ -7,6 +7,7 @@ from pyabacus.ModuleGint import GridIntegrator
 
 from abacus_io import load_orbitals
 from ao import PeriodicGrid
+from ao.grid import BlochGridBlocks, pack_density
 from ao.test.sampled import density_pair, project_field, sample_bloch
 
 
@@ -48,6 +49,29 @@ class PeriodicGridTest(unittest.TestCase):
                                        np.einsum("k,kij,kij->", weights, self.p.conj(), h), atol=2e-12, rtol=0)
         with self.assertRaises(ValueError):
             grid.density(self.p, self.w, q, real=True)
+
+    def test_shared_density_phases(self):
+        grid = GridIntegrator(*self.args)
+        # Same phase for many translations. A nearby incommensurate mesh
+        # must still retain distinguishable translations, with both directions.
+        k = np.array([[.25, 0., 0.], [-.25, 0., 0.]])
+        dm = self.p[:2]
+        for shift in (0., 1.e-9):
+            points = k + [0., shift, 0.]
+            blocks = BlochGridBlocks(grid, points, self.offsets)
+            self.assertLess(len(blocks.groups), len(grid.block_layout))
+            packed = pack_density(grid, dm, self.offsets, kpoints=points)
+            raw = np.arange(blocks.size, dtype=float)/blocks.size
+            expected = np.zeros_like(dm)
+            for i, j, r, start, n, m in grid.block_layout:
+                u = slice(self.offsets[i], self.offsets[i+1])
+                v = slice(self.offsets[j], self.offsets[j+1])
+                phase = np.exp(2j*np.pi*(points @ r))
+                s = slice(start, start+n*m)
+                p = np.einsum("k,kij->ij", phase.conj(), dm[:, u, v])
+                np.testing.assert_allclose(packed[s], p.real.ravel(), atol=2.e-14, rtol=0.)
+                expected[:, u, v] += phase[:, None, None]*raw[s].reshape(n, m)
+            np.testing.assert_allclose(blocks.fold(raw), expected, atol=2.e-13, rtol=0.)
 
     def test_momentum_projection(self):
         grid = PeriodicGrid(GridIntegrator(*self.args), self.mesh, self.k, self.offsets)

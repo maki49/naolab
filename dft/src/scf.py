@@ -1,12 +1,14 @@
 """LCAO self-consistency for scalar, collinear and spinor states in Ry and Bohr."""
 from collections import deque
+from functools import cached_property
 import warnings
 
 import numpy as np
 from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential, cuda_available
 
 from abacus_io import load_orbitals
-from ao import TwoCenter, core_matrices, fold_blocks, vlocal
+from ao import TwoCenter, core_matrices, vlocal
+from ao.grid import BlochGridBlocks
 from bloch import FourierGrid
 from electrostatics import ion_energy
 from linalg import hermitian_eigenpairs
@@ -103,12 +105,16 @@ class _Orbitals:
         self.cached_grid = self.integrals is not None and self.integrals.grid is not None
         self.transform = {}
 
+    @cached_property
+    def grid_blocks(self):
+        return BlochGridBlocks(self.grid, self.g.k, self.offsets)
+
     def project(self, field):
         if self.cached_grid:
             return self.integrals.project(field)
         if self.gamma:
             return self.domain.sum(vlocal(self.grid, field))[None]
-        matrix = fold_blocks(self.grid.local_blocks(field), self.g.lattice, self.g.k, self.offsets)
+        matrix = self.grid_blocks.fold(self.grid.cal_gint_vl(field))
         return self.domain.sum(matrix)
 
     def matrices(self, fields):

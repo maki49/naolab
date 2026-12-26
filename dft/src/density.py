@@ -52,7 +52,7 @@ class Density:
         def pack(component):
             if orbitals.gamma:
                 return pack_density(grid, component[0].real, orbitals.offsets)
-            return pack_density(grid, component, orbitals.offsets, kpoints=g.k)
+            return orbitals.grid_blocks.pack(component, real=True)
 
         def contract(component):
             if orbitals.gamma and not g.cal_force:
