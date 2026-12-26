@@ -97,7 +97,8 @@ class _RealSpace:
 
 class WaveVector:
     def __init__(self, ground, q, *, real_gmres=True, little_group=(), symmetry_basis=False,
-                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None):
+                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None,
+                 symmetry_derivatives=False):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
@@ -108,8 +109,9 @@ class WaveVector:
         self.low_rank_exchange = check_mode(low_rank_exchange)
         self.integrals = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
         self.symmetry_basis = symmetry_basis or self.integrals.enabled
+        self.symmetry_derivatives = symmetry_derivatives
         self.symmetry_info = {}
-        if self.symmetry_basis:
+        if self.symmetry_basis or symmetry_derivatives:
             if ground.nspin != 1:
                 raise ValueError("Symmetry-adapted DFPT requires scalar nspin=1")
             if self.integrals.require_exchange and not ground.alpha:
@@ -126,6 +128,15 @@ class WaveVector:
         self.shells = self.fft.ionic_shells(ground.upf, ground.volume, ground.rcut)
 
         self.core = CoreCharge(self.fft, ground.volume, ground.upf, ground.rcut) if ground.nlcc else None
+
+    @cached_property
+    def derivative_operations(self):
+        """Require tighter density covariance than for the final q-star average."""
+        if not self.symmetry_derivatives:
+            return ()
+        from symbasis.force_orbits import closed_line, density_character
+        ops = tuple(op for op in self.little_group if density_character(op, self.g.k, self.g.p))
+        return ops if closed_line(ops) else ()
 
     @cached_property
     def exchange(self):
@@ -162,6 +173,17 @@ class WaveVector:
     def _basis_motion(self):
         """Accumulate all moving-AO sources in one gradient pass per q."""
         g = self.g
+        if self.symmetry_derivatives:
+            self.symmetry_info.update(symmetry_derivatives=True, derivative_grid_points=np.prod(g.mesh))
+        if len(self.derivative_operations) > 1:
+            from lr.domain import GridDomain
+            from symbasis.derivatives import basis_motion
+            from symbasis.grid import GridOrbits
+            orbits = GridOrbits(GridDomain(g.mesh), self.derivative_operations, self.q)
+            self.symmetry_info["derivative_grid_points"] = orbits.count
+            rho, ket = basis_motion(orbits, self.derivative_operations, self.q, g.grid.integrator,
+                                    g.k, g.weights, g.p, g.v)
+            return rho[None], g.local_ket if ket is None else ket[None]
         density = g.grid.basis_density([ch.p_charge for ch in g.channels], g.weights, self.q)
         return density, g.local_ket
 

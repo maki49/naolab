@@ -238,7 +238,7 @@ def screen(wave, directions, rhs, tol):
         steps.append(n)
         active = np.linalg.norm(block.mix.reshape(len(directions), -1), axis=1) > 1.e-10
         counts[active] += n
-    wave.symmetry_info = dict(symmetry_basis=True, response_irreps=np.asarray(labels, int),
+    wave.symmetry_info.update(symmetry_basis=True, response_irreps=np.asarray(labels, int),
                               symmetry_grid=np.asarray(grids, str), symmetry_exchange=np.asarray(exchanges, str),
                               response_block_sizes=np.asarray(sizes, int),
                               response_block_rhs=np.asarray(nrhs, int),

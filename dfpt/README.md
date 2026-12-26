@@ -29,9 +29,19 @@ for d in calculate_many(ground, points, symmetry=True):
 ```
 
 - [原胞约化](src/symmetry.py)沿用 SCF 中同时保持结构、电子网格和 FFT 网格的幺正操作，并检查占据投影。每个星优先选择对角相容超胞小、独立方向少的代表。其小群旋转原子和笛卡尔方向，允许一个方向映到多个分量的线性组合。重建顶角时用实际全带系数分别变换 $k+q$ 和 $k$ 两端。简并空间和单带相位均保留原始规范。
-- [诱导交换](src/exchange.py)只使用将单个扰动映回自身乘相位、且保持所用超胞和剩余 Born–von Kármán 周期的操作。先把 Krylov 输入投影到对应子空间，再让 LibRI 收缩独立输出块。实数路径还可用转置。收敛后用全部输出块检查原方程，超差时从当前解继续修正。显式交换积分导数沿用完整收缩。
+- [诱导交换](src/exchange.py)只使用将单个扰动映回自身乘相位、且保持所用超胞和剩余 Born–von Kármán 周期的操作。先把 Krylov 输入投影到对应子空间，再让 LibRI 收缩独立输出块。实数路径还可用转置。收敛后用全部输出块检查原方程，超差时从当前解继续修正。仅使用 `--symmetry` 时，显式交换积分导数沿用完整收缩。
 - [力常数](src/phonons.py)在存在相位为 $-1$ 的原胞平移，或有操作同时反转位移和响应矩阵时，从正向力恢复负向力。其余方向显式求两次力。`max_cells` 限制直接求力时构造的超胞体积。
 - `representative_q`、`representative_directions` 和 `force_supercell` 记录实际求解的波矢、从零编号的 $3\kappa+\alpha$ 和求力周期。`iterations` 对未直接求解的方向填零。重建方向的三组残差记录参与重建的代表响应中各项的最大值。每个点重新检查力常数厄米性，在 $\Gamma$ 施加所选的声学求和规则，然后进行声子对角化及按模投影。
+
+### 显式导数约化
+
+`calculate(ground, q, symmetry_derivatives=True)` 或 `--symmetry-derivatives` 启用标量波矢星、方向和显式导数约化。默认关闭。只需要 spglib 提供空间群，可与下面的 SA 屏蔽选项独立使用。
+
+- [原胞格点](../symbasis/derivatives.py)在 $q$ 小群的代表点上同时收缩移动基组密度导数和局域势 ket 梯度。还原前者要带位移的跨胞相位，后者在拼装 $k+q,k$ 两条腿时才按原子取列。若势在网格上不满足对称性，ket 梯度单独回到完整网格。
+- [显式交换](src/exchange.py)复用相容超胞的 RI 拟合。先给原胞梯度乘 $e^{2\pi i q\cdot R}u_J-u_I$，再用只让位移向量乘以一个相位的操作约化有序 $(k,\ell)$ 对。输出两端分别按 $k+q$ 和 $k$ 旋转，外腿扣除方式保持不变。这个收缩使用占据轨道因子，`--low-rank-exchange` 仍可单独指定诱导交换的算法。
+- [位移后的力](src/phonons.py)只使用保持实余弦位移、折叠网格和实际密度切向量的子群。按代表格点和有向原子对计算移动基组力及交换力。位移变号的操作只用于恢复另一侧力。力常数仍沿 DFPT 切向量差分，保留相容超胞。
+
+结果中 `derivative_grid_points` 是代表 $q$ 的移动基组密度导数实际收缩的格点数。使用原胞交换导数时，`derivative_k_pairs` 依照 `representative_directions` 的顺序给出各方向有序动量对的轨道数，完整计数为 $N_k^2$。相关[回归测试](test/test_symbasis.py)覆盖区边界、复数 $q$ 和与 SA 屏蔽联用的情形。
 
 ### 在位移小表示内求解屏蔽
 
@@ -51,7 +61,7 @@ for d in calculate_many(ground, points, symmetry=True):
 | `symmetry_exchange` | `ao` | 杂化泛函用 `matrix` 缓存当前小表示的交换矩阵，或用 [`ri` 或 `ri-aux`](../symbasis/README.md) 逐次收缩两支带对。`auto` 在内存不足时用 AO |
 | `symmetry_memory_mib` | `1024` | 每进程积分缓存预算，含 RI 半变换、投影所用带对列、格点采样和缓存表，不限制进程总内存 |
 
-每个表示只保留当前块的积分，输出 `symmetry_grid` 和 `symmetry_exchange` 按 `response_irreps` 的顺序记录实际模式。强制模式放不下时抛出 `MemoryError`。构造投影交换时直接读取已筛选的 $C,V$ 的首个原胞行，重排胞索引，计入 $ov$、$vo$ 之间的两项交叉作用。格点模式仍在完整 FFT 网格上应用 Hartree 和 XC 核。两种缓存只用于迭代，源项和最终完整残差检查仍走 AO。
+每个表示只保留当前块的积分，输出 `symmetry_grid` 和 `symmetry_exchange` 按 `response_irreps` 的顺序记录实际模式。强制模式放不下时抛出 `MemoryError`。构造投影交换时直接读取已筛选的 $C,V$ 的首个原胞行，重排胞索引，计入 $ov$、$vo$ 之间的两项交叉作用。格点模式仍在完整 FFT 网格上应用 Hartree 和 XC 核。两种缓存只用于迭代。源项由 `symmetry_derivatives` 独立控制，最终完整残差检查仍走 AO。
 
 ## 闭壳层 PBE0 和固定比例 DDH
 

@@ -4,9 +4,10 @@ from functools import cached_property
 import numpy as np
 
 from ao import fold_blocks
-from ao.low_rank import RIBlocks, exchange_matrix, factor_density
+from ao.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
 from ao.products import PairProducts
 from ao.ri import bvk_mesh, density_blocks, fit_periodic
+from symbasis.force_orbits import BondOrbits, derivative_pairs, displacement_line, project_derivative, ri_operations
 from .phonons import Supercell
 from .symmetry import cell_operations
 
@@ -32,6 +33,8 @@ class Fock:
         self.v = _screen(vs, vt)
         self.low_rank = low_rank_exchange
         if derivatives:
+            self.screened = any((ct, vt, float(inp.get("exx_c_grad_threshold", ct)),
+                                 float(inp.get("exx_v_grad_threshold", vt))))
             self.dc = [_screen(d, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
             self.dv = [_screen(d, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
 
@@ -76,11 +79,13 @@ class Fock:
             raise ValueError("Static PBE0 DFPT needs a time-reversal invariant real-space density")
         return {key: x.real for key, x in d.items()}
 
-    def force(self, p):
-        if self.low_rank != "off":
+    def force(self, p, *, operations=()):
+        bonds = BondOrbits(operations, self.screened)
+        if self.low_rank != "off" or bonds.weights is not None:
             # The displaced geometry and density are used once. Keep only
             # the signed range of P+h*dP, without projecting onto the GS group.
-            return .25*self.alpha*self._blocks((self.dc, self.dv)).force(p)
+            force = self._blocks((self.dc, self.dv)).force(p, bonds=bonds.weights)
+            return .25*self.alpha*bonds.restore(force)
         self.ri.set_derivatives(self.dc, self.dv)
         return 2*self.alpha*self.ri.exchange_force(self._real_density(p))
 
@@ -190,7 +195,11 @@ class ExchangeResponse(Supercell):
         self.exx = Fock(g, self.lattice, self.sites, self.species, self.super_k, derivatives=True,
                          low_rank_exchange=wave.low_rank_exchange)
         # Supercell.fold includes the supercell k weight. LibRI takes unweighted P.
-        self.p = len(self.super_k)*self.fold(g.p, np.arange(len(g.k)))
+        self.operations = ri_operations(wave.derivative_operations, self.exx.screened)
+        self.pair_counts = {}
+        self.q = wave.q
+        if not self.operations:
+            self.p = len(self.super_k)*self.fold(g.p, np.arange(len(g.k)))
         self.cosine = np.cos(2*np.pi*(self.cells @ wave.q))
         self.scale = 1 if np.all(self.repeat <= 2) else 2
         self.dual = np.linalg.solve(g.ints.s, g.fock)
@@ -263,12 +272,59 @@ class ExchangeResponse(Supercell):
 
         return apply
 
+    def _directional_products(self, atom, axis, component):
+        """Real or imaginary part of the derivative of each folded primitive block."""
+        g = self.g
+        def directional(grad):
+            out = {}
+            for key, block in self.primitive_blocks(grad[axis]).items():
+                i, j, r = key
+                if i != atom and j != atom:
+                    continue
+                # A periodic copy of atom i need not move with i at nonzero q.
+                delta = (np.exp(2j*np.pi*(self.q @ r)) if j == atom else 0.) - (i == atom)
+                weight = component(delta)
+                if abs(weight) > 1.e-14:
+                    out[key] = weight*block
+            return out
+
+        dc, dv = directional(self.exx.dc), directional(self.exx.dv)
+        if dc or dv:
+            aux = [s.stop-s.start for s in self._ao_products.aux]
+            return PairProducts(g.period, g.k, np.diff(g.ints.offsets), aux, None, dc, dv, None, None)
+
+    def _primitive_derivative(self, atom, axis):
+        """Explicit unit-displacement derivative on the primitive k-pair orbits."""
+        g = self.g
+        line = tuple(displacement_line(self.operations, self.q, atom, axis))
+        # P = 2 O O^H. Its spin degeneracy cancels the 1/2 in the Fock action.
+        factors = [Factors(c, np.ones(g.no)) for c in g.o]
+        partial = np.zeros_like(g.p, dtype=complex)
+        partner = None if np.max(abs(self.q)) < 1.e-12 else self.partner
+        # Count ordered orbits by Burnside's lemma without storing the pair list.
+        indices = np.arange(len(g.k))
+        fixed = [np.count_nonzero(op.targets == indices) for op, _ in line]
+        self.pair_counts[atom, axis] = sum(n*n for n in fixed)//len(line)
+        components = [(np.real, 1.)]
+        if np.max(abs(2*self.q-np.rint(2*self.q))) > 1.e-10:
+            components.append((np.imag, 1j))
+        for component, scale in components:
+            tangent = self._directional_products(atom, axis, component)
+            if tangent is not None:
+                partial += scale*exchange_matrix(self._ao_products, factors, tangent=tangent,
+                                                 partner=partner, pairs=derivative_pairs(line))
+                del tangent
+        return g.alpha*project_derivative(line, g.k, self.q, partial)
+
     def explicit(self, atom, axis):
         """Moving-AO derivative and external-leg motion of the projected Fock operator."""
         g, K = self.g, self.partner
-        u = np.zeros((len(self.cells), len(g.sites)))
-        u[:, atom] = self.cosine
-        total = self.scale*self.unfold(self.exx.derivative(self.p, u.ravel(), axis), K)
+        if self.operations:
+            total = self._primitive_derivative(atom, axis)
+        else:
+            u = np.zeros((len(self.cells), len(g.sites)))
+            u[:, atom] = self.cosine
+            total = self.scale*self.unfold(self.exx.derivative(self.p, u.ravel(), axis), K)
         # The finite-basis operator is Phi S^-1 F S^-1 Phi^H. Remove the
         # bra and ket derivatives from dF only for the fixed-orbital vertex.
         mask = g.ints.atoms == atom

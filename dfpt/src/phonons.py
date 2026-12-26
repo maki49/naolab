@@ -13,7 +13,7 @@ from linalg import hermitian_eigenpairs
 from xc.fields import LocalXC
 from xc.core import CoreCharge
 from .fields import FourierGrid
-from .symmetry import cell_operations, orbital_map
+from .symmetry import cell_operations, displaced_operations, orbital_map
 
 
 def folded_kpoints(kpoints, repeat):
@@ -97,7 +97,7 @@ class ForceResponse(Supercell):
         self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
                      if g.nlcc else None)
 
-    def force(self, sites, p, w):
+    def force(self, sites, p, w, *, operations=()):
         g = self.g
         if g.nchannels == 1 and p.ndim == 3:
             p, w = p[None], w[None]
@@ -115,15 +115,26 @@ class ForceResponse(Supercell):
         xc = LocalXC(rho+core/g.nchannels, self.fft, g.functional, g.libxc, alpha=g.alpha)
         common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
         force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
-        for vxc, dm in zip(xc.v, packed):
-            force += fvl(grid, common+vxc, dm, packed=True)
+        if len(operations) > 1:
+            from lr.domain import GridDomain
+            from symbasis.derivatives import symmetric_grid_forces
+            from symbasis.grid import GridOrbits
+            orbits = GridOrbits(GridDomain(self.mesh), operations, np.zeros(3))
+            # The folded density already includes the k weights.
+            terms = [(common+xc.v[0], p[0], np.ones(len(operations)))]
+            reduced, = symmetric_grid_forces(orbits, operations, grid, self.super_k,
+                                             np.ones(len(self.super_k)), terms)
+            force += reduced
+        else:
+            for vxc, dm in zip(xc.v, packed):
+                force += fvl(grid, common+vxc, dm, packed=True)
         if self.core is not None:
             force += self.core.force(sites, self.species, xc.v.mean(axis=0))
         if g.alpha:
             from .exchange import Fock
             exx = Fock(g, self.lattice, sites, self.species, self.super_k, derivatives=True,
                        low_rank_exchange=self.wave.low_rank_exchange)
-            force += exx.force(p[0]*len(self.super_k))
+            force += exx.force(p[0]*len(self.super_k), operations=operations)
         return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
                                         p.sum(axis=0), w.sum(axis=0))
 
@@ -160,10 +171,13 @@ class ForceResponse(Supercell):
         u = np.zeros((len(self.cells), len(self.g.sites), 3))
         u[:, atom, axis] = self.phase.real
         u = u.reshape(-1, 3)
-        plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw)
+        operations = ()
+        if self.wave.symmetry_derivatives:
+            operations = displaced_operations(self.wave, self, atom, axis, dp[0])
+        plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw, operations=operations)
         minus = self._reverse(atom, axis, response, plus) if self.wave.little_group else None
         if minus is None:
-            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw)
+            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw, operations=operations)
         df = (plus-minus).reshape(len(self.cells), -1) / (2*step)
         scale = 1 if self.self_inverse else 2
         return -scale * (self.phase.conj() @ df) / len(self.cells)
