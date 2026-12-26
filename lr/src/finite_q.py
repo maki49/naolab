@@ -269,11 +269,16 @@ class FiniteQTDA:
                 local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
-    def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None):
-        """Solve the full space or selected little-group blocks, keeping complete partners."""
+    def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None,
+              adaptive=True):
+        """Solve the full space or selected blocks, keeping complete partners.
+
+        Iterative symmetry solves expand only blocks that can contribute more
+        low roots. Set adaptive=False for the fixed per-irrep root counts.
+        """
         if symmetry or irreps is not None or self.integrals.enabled:
             from lr.irrep import solve_irreps
-            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver))
+            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver, adaptive=adaptive))
         n = self.gaps.size
         count = min(n, 6) if nroots is None else index(nroots)
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
@@ -297,6 +302,8 @@ def main():
     cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
     add_integral_arguments(cli)
     cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
+    cli.add_argument("--no-adaptive", action="store_true",
+                     help="Use fixed root counts in iterative small-irrep solves")
     cli.add_argument("--exx-symmetry", nargs="?", const="auto", choices=("auto", "partners"), default=False,
                      help="Reduce exchange outputs. With --symmetry, 'partners' forces the full little group")
     cli.add_argument("--output", type=Path, help="Save energies (Ry), normalized complex X and band/k indices")
@@ -321,7 +328,7 @@ def main():
                         symmetry_exchange=args.symmetry_exchange, symmetry_grid=args.symmetry_grid,
                         symmetry_memory_mib=args.symmetry_memory_mib)
     roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
-                         symmetry=args.symmetry, irreps=args.irreps)
+                         symmetry=args.symmetry, irreps=args.irreps, adaptive=not args.no_adaptive)
     def output():
         print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")
         extra = {} if roots.irrep_indices is None else dict(irrep_indices=roots.irrep_indices)

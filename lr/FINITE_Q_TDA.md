@@ -37,6 +37,16 @@ print(roots.energies_ry, roots.irrep_indices)
 
 `nroots` 按所选表示中的物理态计数。最后一根所在的 $d_\lambda$ 重态会完整返回，实际根数可能多于请求值。跨表示的偶然简并需要另行检查。输出振幅恢复到原始 KS 规范，NPZ 的 `irrep_indices` 逐根标记表示。约化时 `residuals_ry` 为求解块内的残差，调用 `roots.full_residuals()` 可对每一列用未筛选的完整算符独立复核，MPI 时需要所有进程参加。若只需很少的根，遍历所有表示的代价可能高于直接迭代完整空间。
 
+### 自适应分配各表示的求根数
+
+迭代求解多个表示时，默认先试算，再按能量追加。设目标为 $N$ 个物理态。每个独立根贡献 $d_\lambda$ 个伙伴，单块最多需算 $K_\lambda=\min(m_\lambda,\lceil N/d_\lambda\rceil)$ 根。
+
+1. 同一批表示的初始根数取 $\min(K_\lambda,\lceil N/\sum_\nu d_\nu\rceil)$。当 $m_\lambda\le 10 K_\lambda$ 时，加倍的试探子空间已达到或超过 LOBPCG 的块宽限制，直接一次求足该块的 $K_\lambda$ 根。
+2. 将各块已求得的能量按伙伴数重复，取合并后第 $N$ 个能量 $E_*$。若已知态不足 $N$ 个，先取 $E_*=+\infty$。每块的末根能量是该块后续能量的下界。
+3. 在尚未达到上限的块中，选择末根能量最低的一块。若其末根高于 $E_*+2\,\mathrm{tol}$，或所有块均已达到上限，即可结束。否则将该块的根数翻倍，最多取 $K_\lambda$，再更新 $E_*$。这里的余量用于覆盖比较两端的残差容差。LOBPCG 保留上轮本征向量作初值，并用与它们正交的低带隙方向补足列数。
+
+SA-RI 在追加求根时复用 RI 数据。若缓存交换矩阵受内存限制而分批，则每批独立选取足够的低根，最终跨批合并。整个过程只保留当前表示的格点表。小块或接近全谱的请求可能没有加速。传入 `sector.solve(N, symmetry=True, adaptive=False)` 或使用 `--no-adaptive` 可恢复固定配额。显式对角化、单表示和完整跃迁空间求解均保持单次求解。
+
 ### 在约化求解器中筛选 EXX 输出
 
 同时启用 `symmetry=True` 和 `exx_symmetry=True` 时，求解器直接复用已知的 $D^\lambda(g)$。若 $\mathcal U_g\mathbb X=\mathbb X D^\lambda(g)$，恢复目标列所需的伙伴系数就是 $D^\lambda(g)^\dagger e_0$。需要多列时只对交换分支提供同一 $z$ 的伙伴，格点响应和回投仍只处理第 0 列。

@@ -4,11 +4,42 @@ from unittest.mock import patch
 
 import numpy as np
 
-from linalg import hermitian_eigenpairs, inverse_diagonal, solve_linear
-from lr.solvers import casida_guess, casida_roots, solve_z
+from linalg import EigenpairConvergenceError, hermitian_eigenpairs, inverse_diagonal, solve_linear
+from lr.solvers import _expanded_guess, casida_guess, casida_roots, solve_z
 
 
 class ResponseSolvers(unittest.TestCase):
+    def test_narrow_pilot_can_widen_without_requesting_extra_roots(self):
+        gaps = np.linspace(1., 4., 100)
+        widths = []
+
+        def clustered(op, k, **kw):
+            widths.append(kw["initial_guess"].shape[1])
+            if widths[-1] < 6:
+                raise EigenpairConvergenceError("clustered pilot")
+            return hermitian_eigenpairs(op, k, **kw)
+
+        perturbation = np.random.default_rng(5).normal(size=(100, 100))
+        a = np.diag(gaps) + .003*(perturbation + perturbation.T)
+        with patch("lr.solvers.hermitian_eigenpairs", side_effect=clustered):
+            e, _, _ = casida_roots(lambda x: a @ x, gaps, 1, 1e-8, trial_limit=6)
+        self.assertEqual(widths, [1, 2, 4, 6])
+        np.testing.assert_allclose(e, np.linalg.eigvalsh(a)[:1], atol=1e-12)
+
+    def test_expand_orthogonal_to_converged_low_gap_seeds(self):
+        gaps = np.arange(1., 65.)
+        previous = np.zeros((64, 2), complex)
+        previous[0, 0] = 1j
+        previous[1:3, 1] = np.array([1, 1j])/np.sqrt(2.)
+        previous.setflags(write=False)
+        guess = _expanded_guess(gaps, 5, previous)
+        np.testing.assert_array_equal(guess[:, :2], previous)
+        np.testing.assert_allclose(guess.conj().T @ guess, np.eye(5), atol=1e-14)
+        np.testing.assert_array_equal(guess[5:], 0.)
+        for shape in ((64,), (64, 3), (63, 2)):
+            with self.assertRaisesRegex(ValueError, "previous Ritz"):
+                casida_roots(np.diag(gaps), gaps, 3, 1e-9, previous=np.zeros(shape))
+
     def test_partial_spectrum_stays_matrix_free(self):
         # Even for H2O's 8 transitions and 2 roots (too few rows for LOBPCG).
         gaps = np.arange(1., 9.)

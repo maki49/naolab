@@ -2,6 +2,7 @@
 from operator import index
 
 import numpy as np
+from scipy.linalg import qr
 from scipy.sparse.linalg import LinearOperator
 
 from linalg import EigenpairConvergenceError, hermitian_eigenpairs, inverse_diagonal, solve_linear
@@ -47,8 +48,20 @@ def casida_guess(gaps, count):
     return x
 
 
+def _expanded_guess(gaps, width, previous):
+    """Keep converged Ritz vectors and add independent low-gap directions."""
+    guess = casida_guess(gaps, width)
+    if previous is None:
+        return guess
+    # A converged vector can coincide with any of the coordinate seeds. After
+    # projection at least width - previous.shape[1] independent columns remain.
+    projected = guess - previous @ (previous.conj().T @ guess)
+    extra, _, _ = qr(projected, mode="economic", pivoting=True)
+    return np.column_stack((previous, extra[:, :width-previous.shape[1]]))
+
+
 def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False, dtype=float,
-                 solver="iterative"):
+                 solver="iterative", previous=None, trial_limit=None):
     """Solve the TDA block by operator iteration or explicit Hermitian diagonalization."""
     if solver not in SOLVERS:
         raise ValueError(f"Unknown Casida solver {solver!r}")
@@ -57,6 +70,8 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
     k = index(nroots)
     if not 1 <= k <= n:
         raise ValueError("Root count outside the transition space")
+    if previous is not None and (previous.ndim != 2 or previous.shape[0] != n or previous.shape[1] >= k):
+        raise ValueError("Expected fewer previous Ritz vectors than requested roots")
     independent = independent and comm is not None and comm.size > 1
 
     def solve(op):
@@ -75,21 +90,23 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
 
         def iterate(width):
             return hermitian_eigenpairs(op, k, method="lobpcg", preconditioner=preconditioner,
-                                        initial_guess=casida_guess(gaps, width), tol=tol)
+                                        initial_guess=_expanded_guess(gaps, width, previous), tol=tol)
         # Ranks with a replicated operator can apply additional native trial columns in parallel.
         width = max(k, min(comm.size, n//5)) if independent else k
-        # A cluster near the cutoff can require more trial columns.
-        wider = min(2*width, n//5)
+        # A narrow pilot can stall inside a cluster. Allow the same maximum
+        # trial width as a fixed-quota solve, still returning only k roots.
+        maximum = 2*width if trial_limit is None else max(width, index(trial_limit))
+        maximum = min(maximum, n//5)
         while True:
             try:
                 return iterate(width)
             except EigenpairConvergenceError:
-                if width == wider:
+                if width == maximum:
                     # A low-rank interaction can also give linearly dependent search directions.
                     if n <= 64 or n < 10*k:
                         return lanczos()
                     raise
-                width = wider
+                width = min(2*width, maximum)
 
     if isinstance(hamiltonian, np.ndarray):
         return solve(hamiltonian) if comm is None else root_call(comm, lambda: solve(hamiltonian))

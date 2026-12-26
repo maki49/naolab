@@ -2,6 +2,7 @@
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,53 @@ from lr.finite_q import FiniteQTDA, PeriodicOrbitals
 
 ROOT = Path(__file__).resolve().parents[2]
 SYMMETRY = find_spec("stateid") and find_spec("spgrep")
+
+
+class AdaptiveSpectrum(unittest.TestCase):
+    @staticmethod
+    def block(d, low, size=80):
+        # A dense unitary makes all rows reachable from one low-gap seed.
+        rng = np.random.default_rng(73)
+        q, _ = np.linalg.qr(np.eye(size) + .01*(rng.normal(size=(size, size)) +
+                                                1j*rng.normal(size=(size, size))))
+        energies = np.r_[low, np.linspace(10., 15., size-len(low))]
+        a = (q*energies) @ q.conj().T
+        return SimpleNamespace(size=size, dimension=d, gaps=energies, apply=a.__matmul__,
+                               sector=SimpleNamespace(g=SimpleNamespace(comm=None)),
+                               _prepare_grid=lambda: None, _release_grid=lambda: None)
+
+    def test_merge_counts_partners_and_expands_near_ties(self):
+        from lr.irrep import _solve_batch
+        from lr.solvers import casida_roots
+        tol = 1e-8
+        blocks = [self.block(3, [1., 2., 3.]), self.block(2, [1.5, 4.]),
+                  self.block(1, [2.+tol, 5.]), self.block(1, [6.])]
+        # The seventh physical state belongs to the second triplet. A
+        # singlet at its edge needs a guard root, a distant one does not.
+        with patch("lr.irrep.casida_roots", wraps=casida_roots) as solve:
+            found = _solve_batch(blocks, 7, tol, "iterative", True)
+        widths = [[c.args[2] for c in solve.call_args_list if c.args[1] is b.gaps] for b in blocks]
+        self.assertEqual(widths, [[1, 2, 3], [1, 2], [1, 2], [1]])
+        for c in solve.call_args_list[4:]:
+            self.assertLess(c.kwargs["previous"].shape[1], c.args[2])
+        expected = [1.]*3 + [1.5]*2 + [2.]*3
+        for result in (found, _solve_batch(blocks, 7, tol, "iterative", False),
+                       _solve_batch(blocks, 7, tol, "direct", True)):
+            physical = sorted(e for e, b, _, _ in result for _ in range(b.dimension))
+            np.testing.assert_allclose(physical[:8], expected, atol=1e-12, rtol=0.)
+            self.assertLess(max(r for _, _, _, r in result), tol)
+
+    def test_single_pass_and_small_block_caps(self):
+        from lr.irrep import _solve_batch
+        from lr.solvers import casida_roots
+        blocks = [self.block(1, [1., 2.]), self.block(2, [3.]), self.block(1, [4.], size=3)]
+        for solver, adaptive in (("direct", True), ("iterative", False)):
+            with patch("lr.irrep.casida_roots", wraps=casida_roots) as solve:
+                _solve_batch(blocks, 5, 1e-8, solver, adaptive)
+            self.assertEqual([c.args[2] for c in solve.call_args_list], [5, 3, 3])
+        with patch("lr.irrep.casida_roots", wraps=casida_roots) as solve:
+            _solve_batch(blocks, 5, 1e-8, "iterative", True)
+        self.assertEqual([c.args[2] for c in solve.call_args_list[:3]], [2, 2, 3])
 
 
 @unittest.skipUnless(SYMMETRY and find_spec("pylri") and find_spec("pyabacus.ModuleRI"),

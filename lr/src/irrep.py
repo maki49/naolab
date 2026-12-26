@@ -58,6 +58,10 @@ class IrrepBlock(TransitionMap):
                 s.g.weights, s.partner, slice(0, no), slice(no, no+nv), self, s.integrals, self._reserved)
         self._prepared = True
 
+    def _release_grid(self):
+        self.grid_map = None
+        self._prepared = False
+
     def apply(self, z):
         if not self._prepared:
             next(_prepared_blocks([self]))
@@ -87,8 +91,8 @@ class IrrepBlock(TransitionMap):
         return out
 
 
-def _prepared_blocks(blocks):
-    """Choose batches after counting the shared half transforms in the budget."""
+def _exchange_batches(blocks):
+    """Keep one batch of exchange data live across all root expansions."""
     s = blocks[0].sector
     options = s.integrals
     products = None
@@ -108,8 +112,7 @@ def _prepared_blocks(blocks):
             for block in blocks:
                 block.ri_exchange = action
                 block._reserved = action.nbytes
-                block._prepare_grid()
-                yield block
+            yield blocks
             return
         if options.exchange != "ao":
             peak = [max(b.projection_bytes, b.matrix_bytes+b.required_grid) for b in blocks]
@@ -121,6 +124,12 @@ def _prepared_blocks(blocks):
                 if products is not None:
                     shared = products.nbytes
 
+    if products is None:
+        for block in blocks:
+            block._reserved = shared
+        yield blocks
+        return
+
     def prepare(batch):
         nk, no, nv = s.gaps.shape
         matrices = project_exchange(products, s.symmetry.operations, s.partner, slice(0, no),
@@ -129,26 +138,21 @@ def _prepared_blocks(blocks):
         for b, matrix in zip(batch, matrices):
             b.exchange_matrix = matrix
             b._reserved = reserved
-        del matrices
-        for item in batch:
-            item._prepare_grid()
-            yield item
+        return batch
 
     pending = []
     projection = matrices = grid = 0
     for block in blocks:
-        if products is None or not options.fits(
-                shared+max(block.projection_bytes, block.matrix_bytes+block.required_grid)):
+        if not options.fits(shared+max(block.projection_bytes, block.matrix_bytes+block.required_grid)):
             block._reserved = shared
-            block._prepare_grid()
-            yield block
+            yield [block]
             continue
         # Projection slabs are gone when grid sampling starts. Matrices
         # coexist within a batch, whereas only one grid is live at a time.
         size, cost, required = block.matrix_bytes, block.projection_bytes, block.required_grid
         peak = max(projection+cost, matrices+size+max(grid, required))
         if pending and shared+peak > options.limit:
-            yield from prepare(pending)
+            yield prepare(pending)
             pending = []
             projection = matrices = grid = 0
         pending.append(block)
@@ -156,10 +160,71 @@ def _prepared_blocks(blocks):
         matrices += size
         grid = max(grid, required)
     if pending:
-        yield from prepare(pending)
+        yield prepare(pending)
 
 
-def solve_irreps(sector, labels, nroots, tol, solver):
+def _prepared_blocks(blocks):
+    for batch in _exchange_batches(blocks):
+        for block in batch:
+            block._prepare_grid()
+            yield block
+
+
+def _solve_batch(blocks, count, tol, solver, adaptive):
+    """Merge sorted spectra lazily, counting each independent root d times."""
+    limits = [min(b.size, (count+b.dimension-1)//b.dimension) for b in blocks]
+    targets = limits.copy()
+    if adaptive and solver == "iterative" and len(blocks) > 1:
+        partners = sum(b.dimension for b in blocks)
+        width = (count+partners-1)//partners
+        # For a sizable fraction of the spectrum, take one pass. Reserve
+        # space for the doubled LOBPCG trial block (at most n/5 columns).
+        targets = [limit if b.size <= 10*limit else min(width, limit)
+                   for b, limit in zip(blocks, limits)]
+
+    results = [None]*len(blocks)
+    active = None
+
+    def solve(i, k):
+        nonlocal active
+        block = blocks[i]
+        if block is not active:
+            if active is not None:
+                active._release_grid()
+            block._prepare_grid()
+            active = block
+        previous = None if results[i] is None else results[i][1]
+        results[i] = casida_roots(block.apply, block.gaps, k, tol, comm=block.sector.g.comm,
+                                  dtype=complex, solver=solver, previous=previous,
+                                  trial_limit=2*limits[i])
+
+    for i, k in enumerate(targets):
+        solve(i, k)
+
+    while True:
+        # Every unseen root lies above its block's last computed eigenvalue.
+        # Grow the lowest such frontier first, updating the global upper bound
+        # after each solve. Keep ambiguous frontiers within residual accuracy.
+        pending = [(w[-1], i) for i, (w, _, _) in enumerate(results) if len(w) < limits[i]]
+        if not pending:
+            break
+        edge, i = min(pending)
+        known = np.concatenate([np.repeat(w, b.dimension) for b, (w, _, _) in zip(blocks, results)])
+        if len(known) >= count:
+            cutoff = np.partition(known, count-1)[count-1]
+            if edge > cutoff + 2*tol:
+                break
+        solve(i, min(2*len(results[i][0]), limits[i]))
+
+    candidates = []
+    for block, (w, z, res) in zip(blocks, results):
+        block._release_grid()
+        block.exchange_matrix = block.ri_exchange = None
+        candidates.extend((e, block, v, error) for e, v, error in zip(w, z.T, res))
+    return candidates
+
+
+def solve_irreps(sector, labels, nroots, tol, solver, *, adaptive=True):
     """Merge physical roots, retaining all partners of the last multiplet."""
     sym = sector.symmetry
     m = sym.multiplicities
@@ -174,15 +239,10 @@ def solve_irreps(sector, labels, nroots, tol, solver):
 
     candidates = []
     blocks = [IrrepBlock(sector, label) for label in labels]
-    for block in _prepared_blocks(blocks):
-        d = block.dimension
-        # Higher eigenvalues of this block already have at least count
-        # physical roots below them, even before merging the other blocks.
-        k = min(block.gaps.size, (count+d-1)//d)
-        w, z, res = casida_roots(block.apply, block.gaps, k, tol, comm=sector.g.comm,
-                                  dtype=complex, solver=solver)
-        block.grid_map = block.exchange_matrix = block.ri_exchange = None
-        candidates.extend((e, block, v, error) for e, v, error in zip(w, z.T, res))
+    # Each batch can independently supply at most the first count physical
+    # states. Finish it before allocating the next batch of projected matrices.
+    for batch in _exchange_batches(blocks):
+        candidates.extend(_solve_batch(batch, count, tol, solver, adaptive))
 
     candidates.sort(key=lambda item: item[0])
     ends = np.cumsum([b.dimension for _, b, _, _ in candidates])
