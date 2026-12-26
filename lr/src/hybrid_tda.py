@@ -93,7 +93,7 @@ class WaterTDA:
         self.c_threshold = float(inp["exx_c_threshold"])
         self.v_threshold = float(inp["exx_v_threshold"])
 
-    def exchange(self, source, *, derivatives=False):
+    def exchange(self, source, *, derivatives=False, symmetry_derivatives=False):
         """Build the exchange operator with the same AO ownership as Gint."""
         if self.low_rank_exchange != "all":
             from pylri import RIExchange
@@ -101,7 +101,8 @@ class WaterTDA:
             raise ValueError("integrals must be memory or files")
         if derivatives and source == "files":
             raise ValueError("Use in-memory RI integrals to compute exchange forces")
-        factors = self.low_rank_exchange == "all" or (derivatives and self.low_rank_exchange == "force")
+        factors = self.low_rank_exchange == "all" or (
+            derivatives and (self.low_rank_exchange == "force" or symmetry_derivatives))
         geometry = self.lattice, self.positions, self.nao_per_atom
         thresholds = dict(c_threshold=self.c_threshold, v_threshold=self.v_threshold,
                           device=self.exchange_device, backend=self.exchange_backend)

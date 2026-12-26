@@ -2,6 +2,14 @@
 
 `lr.hse_force.force_components(repo, work, libxc, nvirt=2, nroots=2)` 从一次 HSE06 基态计算返回激发能、Z 方程残差、各根的六项解析力、基态力和总激发态力。生产计算需要原子坐标、数值轨道、UPF、基态波函数及轨道能。局域离子势从 UPF 重建，短程 RI 的 $C,V,\partial C,\partial V$ 在内存生成。已用关闭 `out_mat_dh_vl` 和 `out_ri_cv` 的纯 `ksdft` 计算验证。[解析实现](src/hse_force.py) · [水分子验收](test/verify_hse_force.py)
 
+## 显式导数约化
+
+传入 `symmetry_derivatives=True` 或添加 `--symmetry-derivatives`。此选项默认关闭，需要 spglib。它只改变实 $\Gamma$ 点求力中的格点与 RI 显式导数收缩。Casida 和 Z 方程沿用原求解器。用 `--low-rank-exchange all` 可另行启用两条方程中的低秩交换。
+
+[各根的对称操作](src/force_symmetry.py)必须保持基态密度和有向跃迁矩阵 $P_X=c_o X c_v^{\mathsf T}$ 张成的直线。允许 $P_X$ 变号，因为交换项含两个相同的 $P_X$。在简并空间中，混合不同伙伴的操作被排除。这里返回选定向量的对角力，未求简并子空间分裂矩阵。
+
+[代表格点和交换键](../symbasis/README.md)分别处理移动基组力和交换力。含 Z 的弛豫密度若破坏上述对称性，仅涉及它的项改用完整网格或全部有向原子对。约化的交换导数在 CPU 上按低秩 RI 收缩。有多个相容操作时，未能约化的交换力也用同一低秩接口。使用 `--distributed` 时，按需在各进程还原完整的单个 AO 密度矩阵，格点场按所在分片传递。小体系建议先与默认路径比较总耗时。
+
 ## 运行
 
 按 [积分库安装说明](../ao/README.md#安装) 启用 RI，并安装 [pylri](../pybind11/README.md)。从 naolab 根目录运行，传入 `.` 读取仓库中的水分子模板和轨道。

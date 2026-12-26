@@ -3,6 +3,7 @@ import numpy as np
 
 from ao.low_rank import Factors, RIBlocks, exchange_force, exchange_matrix, factor_density
 from lr.parallel import root_call
+from symbasis.force_orbits import BondOrbits
 
 
 def _gamma(blocks):
@@ -30,12 +31,10 @@ class GammaExchange:
         blocks = RIBlocks(np.ones(3, int), np.zeros((1, 3)), system.nao_per_atom, _gamma(cs), _gamma(vs),
                           gradients, thresholds, grad_thresholds, self.domain.comm)
         self.products = blocks.products()
+        self.screened = any(thresholds.values()) or any((grad_thresholds or {}).values())
 
     def _factors(self, p):
-        if self.domain.comm is not None:
-            full = np.zeros((self.grid.nao, self.grid.nao))
-            full[np.ix_(self.grid.rows, self.grid.cols)] = p
-            p = self.domain.sum(full)
+        p = self.domain.full_density(self.grid, p)
         # A transition density is directed. Only diagonalize a Hermitian
         # density, retaining the signs of the relaxed-density eigenvalues.
         def decompose():
@@ -62,10 +61,12 @@ class GammaExchange:
             return self.domain.sum(h)[np.ix_(self.grid.rows, self.grid.cols)]
         return h
 
-    def exchange_force(self, left, right):
+    def exchange_force(self, left, right, *, operations=()):
+        bonds = BondOrbits(operations, self.screened)
         a = [self._factors(left)]
         b = a if left is right else [self._factors(right)]
-        return self.domain.sum(exchange_force(self.products, a, b))
+        partial = exchange_force(self.products, a, b, bonds=bonds.weights)
+        return bonds.restore(self.domain.sum(partial))
 
 
 def transition_field(exchange, density, occ, x, virt):
