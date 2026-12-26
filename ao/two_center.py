@@ -288,14 +288,27 @@ class BlochIntegrals:
         if self.spinor:
             mask = np.tile(mask, 2)
         for j, (b, db, coupling) in enumerate(self.projectors):
-            # Only B and dB are spin diagonal. D can mix both spin components.
-            dk = self.lift(db[k, axis]) @ coupling
-            dK = self.lift(db[K, axis]) @ coupling
-            bk, bK = self.lift(b[k]), self.lift(b[K])
+            # Only the displaced projector needs all AO rows. For every
+            # other centre the moving AO rows suffice, even for spinor D.
+            rows = slice(None) if j == atom else self.slices[atom]
+            dk = self.lift(db[k, axis, rows]) @ coupling
+            bk = self.lift(b[k])
+            if K == k:
+                dK, bK = dk, bk
+            else:
+                dK = self.lift(db[K, axis, rows]) @ coupling
+                bK = self.lift(b[K])
             if j == atom:
-                fixed += dK @ bk.conj().T + bK @ dk.conj().T
-            core[mask, :] -= dk[mask] @ bk.conj().T
-            core[:, mask] -= bK @ dK[mask].conj().T
+                left = dK @ bk.conj().T
+                fixed = left + (left.conj().T if K == k else bK @ dk.conj().T)
+                if K == k:
+                    core[mask, :] -= left[mask]
+                    core[:, mask] -= left[mask].conj().T
+                    continue
+                dk, dK = dk[mask], dK[mask]
+            left = dk @ bk.conj().T
+            core[mask, :] -= left
+            core[:, mask] -= left.conj().T if K == k else bK @ dK.conj().T
         return ds, core + fixed, fixed
 
 

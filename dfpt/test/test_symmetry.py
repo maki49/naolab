@@ -51,8 +51,9 @@ class DisplacementStars(unittest.TestCase):
             sector = ExchangeSectors(wave, cell, 0, 0)
             self.assertEqual(len(sector.orbits), count)
             rng = np.random.default_rng(13)
-            raw = {key: rng.normal(size=(1, 1)) for images in sector.orbits.values()
-                   for key, *_ in images}
+            nat = len(cell.sites)
+            raw = {(i, j, tuple(r)): rng.normal(size=(1, 1))
+                   for i, j, *r in np.ndindex(nat, nat, *cell.exx.period)}
             projected = sector.project(raw)
             self.assertEqual(len(projected), 2048*len(cell.cells))
             again = sector.project(projected)

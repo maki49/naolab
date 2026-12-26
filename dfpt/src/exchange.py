@@ -89,7 +89,9 @@ class ExchangeSectors:
     """Orbits of cell blocks for one displacement, including its translation character."""
     def __init__(self, wave, cell, atom, axis):
         self.period = cell.exx.period
-        actions = list(cell_operations(wave, cell, atom, axis, self.period))
+        actions = {}
+        for action in cell_operations(wave, cell, atom, axis, self.period):
+            actions.setdefault(id(action.primitive), []).append(action)
         if not actions:
             raise ValueError("No compatible action for exchange reduction")
         nat = len(cell.sites)
@@ -100,18 +102,17 @@ class ExchangeSectors:
             if key in seen:
                 continue
             images = []
-            for action in actions:
-                a, b = action.perm[i], action.perm[j]
-                shift = action.w @ r + action.shift[j] - action.shift[i]
-                rot = action.primitive.rotations
-                # U dP U† = character * dP. Mapping a source block to the
-                # target thus requires the *inverse* displacement character.
-                left = np.conj(action.character)*rot[i % len(rot)]
-                right = rot[j % len(rot)]
-                images.append(((a, b, tuple(shift % self.period)), left, right, False))
-                if wave.real_gmres:
-                    images.append(((b, a, tuple(-shift % self.period)), left, right, True))
-            targets = {item[0] for item in images}
+            for copies in actions.values():
+                rot = copies[0].primitive.rotations
+                translations = []
+                for action in copies:
+                    a, b = action.perm[i], action.perm[j]
+                    shift = action.w @ r + action.shift[j] - action.shift[i]
+                    translations.append(((a, b, tuple(shift % self.period)), action.character, False))
+                    if wave.real_gmres:
+                        translations.append(((b, a, tuple(-shift % self.period)), action.character, True))
+                images.append((rot[i % len(rot)], rot[j % len(rot)], translations))
+            targets = {target for _, _, copies in images for target, _, _ in copies}
             if key not in targets or not targets.isdisjoint(seen):
                 raise ValueError("Inconsistent DFPT exchange orbits")
             seen.update(targets)
@@ -122,10 +123,16 @@ class ExchangeSectors:
         representatives = {}
         for key, images in self.orbits.items():
             value = np.zeros_like(blocks[key])
-            for target, left, right, transpose in images:
-                block = blocks[target]
-                value += left.conj().T @ (block.T if transpose else block) @ right
-            representatives[key] = value/len(images)
+            count = 0
+            for left, right, copies in images:
+                # Keep stabilizer multiplicities when averaging a general probe.
+                combined = np.zeros_like(value)
+                for target, character, transpose in copies:
+                    block = blocks[target]
+                    combined += character*(block.T if transpose else block)
+                value += left.conj().T @ combined @ right
+                count += len(copies)
+            representatives[key] = value/count
         return self.restore(representatives)
 
     def restore(self, blocks):
@@ -133,10 +140,14 @@ class ExchangeSectors:
         result = {}
         for (i, j, r), block in blocks.items():
             images = self.orbits[i, j, tuple(np.remainder(r, self.period))]
-            for target, left, right, transpose in images:
-                if target not in result:
-                    value = left @ block @ right.T
-                    result[target] = value.T if transpose else value
+            for left, right, copies in images:
+                value = None
+                for target, character, transpose in copies:
+                    if target not in result:
+                        if value is None:
+                            value = left @ block @ right.T
+                        # U dP U† = character * dP, so restore with its inverse.
+                        result[target] = np.conj(character)*(value.T if transpose else value)
         return result
 
 

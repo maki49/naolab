@@ -96,6 +96,23 @@ class SecondOrderTest(unittest.TestCase):
         np.testing.assert_allclose(change, fd.phase[:, 1, None, None, None].conj()*expected,
                                    atol=1e-10, rtol=0)
 
+    def test_repeated_projector_shift(self):
+        g = self.g
+        fd = FiniteDisplacements(g, g.k)
+        # Isolate the additive nonlocal projector contribution. The screened
+        # field in a real displaced SCF is not additive.
+        local = np.zeros((len(g.k), g.nchannels, g.grid.npoints))
+        u = np.zeros_like(fd.sites)
+        u[0, 0, 0] = fd.step
+        with patch.object(fd, "_potentials", return_value=(local, None)):
+            one = fd.potential_change(u)
+            u[1] = u[0]
+            with patch.object(fd, "_overlap", wraps=fd._overlap) as overlap:
+                two = fd.potential_change(u)
+            self.assertEqual(overlap.call_count, 1)
+            np.testing.assert_allclose(two, (1+fd.phase[:, 1].conj())[:, None, None, None]*one,
+                                       atol=1.e-12, rtol=0.)
+
     def test_invalid_mesh(self):
         for q in (self.g.k[:2], self.g.k[[0, 0, 0]], [[.5, 0, 0]], []):
             with self.assertRaises(ValueError):

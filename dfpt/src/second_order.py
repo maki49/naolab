@@ -189,14 +189,23 @@ class FiniteDisplacements:
         # NC nonlocal terms are additive in the individual displaced centres.
         # Cross-atom screening enters through the displaced SCF above.
         nonlocal_change = np.zeros((len(self.q), *g.ints.s.shape), complex)
+        displaced = {}
         for cell, atom in np.argwhere(np.any(u != 0, axis=-1)):
+            displaced.setdefault(atom, {}).setdefault(tuple(u[cell, atom]), []).append(cell)
+        for atom, shifts in displaced.items():
             b0, _, d = g.ints.projectors[atom]
             b0 = g.ints.lift(b0)
-            b = self._overlap(atom, u[cell, atom])
-            for t, partner in enumerate(self.partner):
-                delta = (b[partner] @ d @ b.conj().swapaxes(-1, -2)
-                         - b0[partner] @ d @ b0.conj().swapaxes(-1, -2))
-                nonlocal_change[t] += self.phase[t, cell].conj()*delta
+            bd0 = b0 @ d
+            for shift, cells in shifts.items():
+                weight = self.phase[:, cells].sum(axis=1).conj()
+                b = self._overlap(atom, np.asarray(shift))
+                db = b-b0
+                dbd = db @ d
+                # Exact change (B-B0) D B† + B0 D (B-B0)†. Only the left
+                # k permutation depends on the transfer, only the phase on the cell.
+                bh, dbh = b.conj().swapaxes(-1, -2), db.conj().swapaxes(-1, -2)
+                for t, partner in enumerate(self.partner):
+                    nonlocal_change[t] += weight[t]*(dbd[partner] @ bh + bd0[partner] @ dbh)
         if g.alpha:
             # The local term already sums over cells. Undo the 1/N in the
             # normalized Bloch projection for the nonlocal operator too.
