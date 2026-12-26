@@ -7,6 +7,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from bloch import k_partners
 from linalg import solve_linear
+from ao.low_rank import check_mode
 from symbasis.options import Integrals
 from xc.core import CoreCharge
 from .fields import FourierGrid
@@ -96,12 +97,15 @@ class _RealSpace:
 
 class WaveVector:
     def __init__(self, ground, q, *, real_gmres=True, little_group=(), symmetry_basis=False,
-                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
+                 symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None):
         q = np.asarray(q, float)
         if q.shape != (3,) or not np.all(np.isfinite(q)):
             raise ValueError("Supply three finite reciprocal fractional coordinates for q")
         self.q = q - np.floor(q + 0.5)
         self.g = ground
+        if low_rank_exchange is None:
+            low_rank_exchange = getattr(ground, "low_rank_exchange", "off")
+        self.low_rank_exchange = check_mode(low_rank_exchange)
         self.integrals = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
         self.symmetry_basis = symmetry_basis or self.integrals.enabled
         self.symmetry_info = {}
@@ -247,7 +251,7 @@ class WaveVector:
             if np.linalg.norm(matvec(x, exchange)-b) > limit:
                 x = gmres(exchange, x)
             return x.reshape(rhs.shape), fock, len(iterations)
-        if self.little_group and self.exchange is not None:
+        if self.little_group and self.exchange is not None and self.low_rank_exchange != "all":
             reduced = self.exchange.reduced_action(self, atom, axis)
             x = gmres(reduced, x, space)
             if np.linalg.norm(matvec(x, full)-b) <= limit:

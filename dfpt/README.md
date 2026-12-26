@@ -57,6 +57,12 @@ for d in calculate_many(ground, points, symmetry=True):
 
 全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
 
+`GroundState.from_scf(state, low_rank_exchange="force")`、`GroundState(case, low_rank_exchange="force")` 或命令行 `--low-rank-exchange force` 对相容超胞中的正负位移求力使用[带符号的密度因子](../ao/README.md#低秩-ri-交换)，保留 $P\pm h\delta P$ 的负特征值。默认 `off` 保持原有算法。
+
+`all` 还对基态回放、固定密度显式导数和诱导交换使用低秩矩阵作用。显式项分别求导两端三中心顶点和中间的库仑矩阵。GMRES 的试探密度允许非厄米，采用有向分解。诱导交换直接收缩原胞的 $(k+q,k)$ 密度块，复用相容超胞中第一个原胞的 RI 积分。显式导数和位移求力仍使用相容超胞。原生 LibRI 的实空间独立块筛选只在使用原生收缩时生效。若同时指定 SA 投影交换，表示内迭代沿用所选的投影算符，显式项和完整残差用低秩路径。大超胞建议先比较 `force`，因为 `all` 需要保存超胞的半变换和 $V(q)$。
+
+`WaveVector` 和 `calculate_many` 默认继承基态选项，也可用同名关键字覆盖本次响应。二阶有限位移的每次 SCF 继承基态选项，命令行 `python -m dfpt.second_order` 可选 `--low-rank-exchange all`。
+
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 .venv/bin/python -m dft dfpt/examples/h2-ddh --output h2-ddh.npz

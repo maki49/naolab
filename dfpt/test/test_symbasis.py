@@ -138,6 +138,14 @@ class HybridScreening(unittest.TestCase):
                         np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
             self.assertGreater(max(dimensions), 1)
 
+    def test_low_rank_source_and_projected_screening(self):
+        q = [1/3, 0., 0.]
+        ref = WaveVector(self.g, q).solve(0, 0)
+        with patch("dfpt.exchange.Fock._operator", side_effect=AssertionError("native exchange")):
+            wave = WaveVector(self.g, q, symmetry_exchange="ri", low_rank_exchange="all")
+            compare(wave.solve(0, 0), ref)
+        self.assertEqual(set(wave.symmetry_info["symmetry_exchange"]), {"ri"})
+
     def test_complex_q_reuses_supercell_fit(self):
         wave = WaveVector(self.g, [1/3, 0., 0.], symmetry_grid="table", symmetry_exchange="matrix")
         space = wave.response_space
@@ -182,7 +190,7 @@ class HybridScreening(unittest.TestCase):
     def test_exchange_budget(self):
         # Simulate RI factors which are too large even for the smallest block.
         q = [1/3, 0., 0.]
-        with patch("dfpt.adapted.PairProducts.from_blocks", return_value=None):
+        with patch("ao.products.PairProducts.from_blocks", return_value=None):
             wave = WaveVector(self.g, q, symmetry_exchange="auto", symmetry_grid="table")
             for b in prepared_blocks(wave, wave.response_space.blocks([0, 1, 2])):
                 self.assertIsNone(b.exchange_matrix)

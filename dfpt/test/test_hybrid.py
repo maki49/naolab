@@ -24,6 +24,37 @@ class HybridResponse(unittest.TestCase):
         cls.state = run_scf(EXAMPLE)
         cls.g = GroundState.from_scf(cls.state)
 
+    def test_low_rank_exchange_on_displaced_and_induced_densities(self):
+        g = GroundState.from_scf(self.state, low_rank_exchange="all")
+        np.testing.assert_allclose(g.fock, self.g.fock, atol=1.e-12)
+        rng = np.random.default_rng(419)
+        trial = rng.normal(size=g.p.shape)+1j*rng.normal(size=g.p.shape)
+        for q in ([0., 0., 0.], [1/3, 0., 0.]):
+            ref = WaveVector(self.g, q)
+            new = WaveVector(g, q)
+            with patch.object(new.exchange, "fold", side_effect=AssertionError("folded GMRES probe")):
+                np.testing.assert_allclose(new.exchange.induced(trial), ref.exchange.induced(trial), atol=1.e-11)
+            for a, b in zip(new.exchange.explicit(0, 0), ref.exchange.explicit(0, 0)):
+                np.testing.assert_allclose(a, b, atol=1.e-11)
+            x = ref.solve(0, 0)
+            expected = ForceResponse(ref).column(0, 0, x, .001)
+            with patch("dfpt.exchange.Fock._operator", side_effect=AssertionError("native contraction")):
+                y = new.solve(0, 0)
+                np.testing.assert_allclose(y.D, x.D, atol=1.e-10)
+                np.testing.assert_allclose(ForceResponse(new).column(0, 0, y, .001), expected, atol=1.e-9)
+                force = ForceResponse(WaveVector(g, q, low_rank_exchange="force"))
+                np.testing.assert_allclose(force.column(0, 0, x, .001), expected, atol=1.e-9)
+
+    def test_low_rank_displaced_potential(self):
+        q = [[0., 0., 0.]]
+        g = GroundState.from_scf(self.state, low_rank_exchange="all")
+        fd = FiniteDisplacements(g, q)
+        u = np.zeros_like(fd.sites)
+        u[0, 0, 0] = .003
+        expected = FiniteDisplacements(self.g, q).potential_change(u)
+        with patch("dft.src.exchange.Fock.blocks", side_effect=AssertionError("native exchange")):
+            np.testing.assert_allclose(fd.potential_change(u), expected, atol=1.e-11, rtol=0.)
+
     def test_replay_and_exchange_action(self):
         g = self.g
         self.assertLess(g.ks_error, 1e-9)
@@ -92,6 +123,8 @@ class HybridResponse(unittest.TestCase):
             # One action per Krylov vector and one final check. Repeated residual
             # checks and assembly must reuse the previous exchange.
             self.assertEqual(apply.call_count, actual.iterations+1)
+            low = WaveVector(g, point, low_rank_exchange="all").solve(0, 0, tol=1e-11)
+            np.testing.assert_allclose(low.D, actual.D, atol=1.e-10, rtol=0.)
             reference = WaveVector(g, point, real_gmres=False).solve(0, 0, tol=1e-11)
             for name in ("dp", "dw", "density", "field", "D"):
                 np.testing.assert_allclose(getattr(actual, name), getattr(reference, name), atol=1e-10, rtol=0)

@@ -7,6 +7,7 @@ import numpy as np
 from scipy.constants import physical_constants
 
 from abacus_io import save_result
+from ao.low_rank import add_low_rank_argument
 from bloch import FourierGrid, k_partners, reduced_coordinate
 from symbasis.options import add_integral_arguments
 from .ground import GroundState
@@ -35,11 +36,12 @@ def calculate(ground, q, **options):
 
 def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
                    gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False,
-                   symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
+                   symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None):
     """Yield one complete result per requested q, in order. Solve each star just once."""
     symmetry = symmetry or symmetry_basis or symmetry_grid != "ao" or symmetry_exchange != "ao"
     options = dict(real_gmres=real_gmres, symmetry_basis=symmetry_basis, symmetry_grid=symmetry_grid,
-                   symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib)
+                   symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib,
+                   low_rank_exchange=low_rank_exchange)
     points = np.asarray(points, float)
     if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
         raise ValueError("Supply a nonempty list of finite q triplets")
@@ -116,6 +118,7 @@ def main():
     parser.add_argument("--symmetry-basis", action="store_true",
                         help="Solve scalar screening in displacement irreps of the q little group")
     add_integral_arguments(parser)
+    add_low_rank_argument(parser)
     parser.add_argument("--complex-gmres", action="store_true", help="Force complex screening at self-inverse q")
     parser.add_argument("--libxc", help="Path to a Libxc shared library")
     parser.add_argument("--tol", type=float, default=1e-9)
@@ -126,9 +129,9 @@ def main():
     args = parser.parse_args()
     if args.case.is_file():
         with np.load(args.case, allow_pickle=False) as state:
-            ground = GroundState.from_scf(state, args.libxc)
+            ground = GroundState.from_scf(state, args.libxc, low_rank_exchange=args.low_rank_exchange)
     else:
-        ground = GroundState(args.case, args.libxc)
+        ground = GroundState(args.case, args.libxc, low_rank_exchange=args.low_rank_exchange)
     points = [args.q]
     if args.q_file:
         points = json.loads(args.q_file.read_text())

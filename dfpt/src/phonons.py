@@ -121,7 +121,8 @@ class ForceResponse(Supercell):
             force += self.core.force(sites, self.species, xc.v.mean(axis=0))
         if g.alpha:
             from .exchange import Fock
-            exx = Fock(g, self.lattice, sites, self.species, self.super_k, derivatives=True)
+            exx = Fock(g, self.lattice, sites, self.species, self.super_k, derivatives=True,
+                       low_rank_exchange=self.wave.low_rank_exchange)
             force += exx.force(p[0]*len(self.super_k))
         return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
                                         p.sum(axis=0), w.sum(axis=0))

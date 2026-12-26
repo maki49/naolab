@@ -10,6 +10,7 @@ import numpy as np
 from scipy.constants import angstrom, physical_constants
 
 from abacus_io import read_upf_header, save_result
+from ao.low_rank import add_low_rank_argument
 from ao.two_center import bloch_block, image_phases
 from bloch import k_partners
 from dft import run_scf
@@ -108,7 +109,8 @@ class FiniteDisplacements:
             case = Path(tmp)
             for name, content in (("INPUT", self.inputs), ("KPT", self.kpt), ("STRU", stru)):
                 (case/name).write_text(content)
-            state = run_scf(case, libxc=g.libxc, initial_density=self.initial, return_potential=True)
+            state = run_scf(case, libxc=g.libxc, initial_density=self.initial, return_potential=True,
+                            low_rank_exchange=g.low_rank_exchange)
         self.scf_count += 1
         if not state["converged"]:
             raise RuntimeError(f"Displaced SCF failed at indices {np.argwhere(u).tolist()}, "
@@ -368,9 +370,10 @@ def main():
     parser.add_argument("--scf-tol", type=float, default=1e-11)
     parser.add_argument("--max-cells", type=int, default=64)
     parser.add_argument("--libxc")
+    add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
     with np.load(args.scf, allow_pickle=False) as state:
-        ground = GroundState.from_scf(state, args.libxc)
+        ground = GroundState.from_scf(state, args.libxc, low_rank_exchange=args.low_rank_exchange)
 
     def responses():
         for path in args.responses:
