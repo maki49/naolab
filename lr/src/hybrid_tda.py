@@ -7,6 +7,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from ao import density as ao_density, vlocal
+from ao.ri import ri_options, ri_tables
 from linalg import hermitian_eigenpairs
 from lr.domain import GridDomain
 from lr.solvers import SOLVERS, casida_roots
@@ -106,18 +107,10 @@ class WaterTDA:
             if source == "files":
                 cs, vs = read_ri_blocks(self.out, len(self.positions))
                 return cs, vs, None, None
-            from pyabacus.ModuleRI import generate_ri_integrals
-            return generate_ri_integrals(
-                self.lattice, self.positions, self.species, self.orbital_files,
-                kernel=self.kernel, omega=self.omega,
-                singularity_correction=inp["exx_singularity_correction"],
-                lcao_ecut=float(inp["lcao_ecut"]), lcao_dk=float(inp["lcao_dk"]),
-                lcao_dr=float(inp["lcao_dr"]), lcao_rmax=float(inp["lcao_rmax"]),
-                rmesh_times=float(inp["exx_ccp_rmesh_times"]),
-                pca_threshold=float(inp["exx_pca_threshold"]),
-                cs_inv_thr=float(inp["exx_cs_inv_thr"]), auxiliary_files=self.auxiliary_files,
-                derivatives=derivatives, partition=partition,
-            )
+            options = ri_options(inp, self.kernel, self.auxiliary_files)
+            comm = self.comm if self.distributed else None
+            with ri_tables(self.lattice, self.species, self.orbital_files, options, comm) as ri:
+                return ri.compute(self.positions, derivatives=derivatives, partition=partition)
 
         partition = (0, 1)
         if self.distributed:

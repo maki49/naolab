@@ -136,11 +136,14 @@ class GWScreening:
 
         nat = len(g.sites)
         rows = range(comm.rank, nat, comm.size)
+        if comm.size > 1 and len(set(comm.allgather(integrals is None))) != 1:
+            raise ValueError("All ranks must agree on whether to fit or supply RI integrals")
         with _local_inputs(comm):
             if integrals is None:
                 options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
                                auxiliary_files=auxiliary_files)
-                integrals = spencer_integrals(g, self.mesh, rows, options) if rows else ({}, {})
+                # Empty ranks participate in table construction and release.
+                integrals = spencer_integrals(g, self.mesh, rows, options, comm=comm)
             elif comm.size > 1:
                 integrals = tuple({key: v for key, v in blocks.items() if key[0] in rows}
                                   for blocks in integrals)

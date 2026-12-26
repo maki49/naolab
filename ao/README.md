@@ -23,6 +23,10 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
     -Ccmake.define.LIBCOMM_DIR="$HOME/LibComm"
 ```
 
+使用本仓库固定版本的 `pyabacus-int` 时，多进程 DFT、有限 $Q$ LR、分布式 $\Gamma$ 点 LR 和 GW-BSE 的内存拟合会在同一通信器的每个节点上共享一份 RI 径向表及其导数。请让 mpi4py、pyabacus 和 pylri 使用同一 MPI 实现。更新子模块后需重新安装扩展，旧版仍使用进程私有表。
+
+[`fit_periodic`](ri.py) 的所有进程按相同顺序建表和释放，包括没有分到原子行的进程。$C,V$ 和导数块仍按原子行分配，离开拟合上下文后继续有效。单进程、仅根进程拟合和独立执行的 DFPT 使用私有表。可运行 `mpiexec -n 4 .venv/bin/python -m unittest ao.test.test_ri` 检验子通信器、空分区和共享表释放。
+
 安装、下列数值对照和 C++ 计时均可在本仓库完成。[标量 SCF](../dft/README.md) 可直接运行。为现有响应程序生成 ABACUS 基态文件或原生参考时需要相应的 ABACUS 可执行文件。[测试数据与单元测试](../tests/README.md)
 
 ## 共用 AO 积分

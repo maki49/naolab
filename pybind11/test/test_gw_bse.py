@@ -229,6 +229,8 @@ class TestGW(unittest.TestCase):
 
         m, comm = self.model, MPI.COMM_WORLD
         self.assertTrue(m.data["partitioned"])
+        with self.assertRaisesRegex(ValueError, "fit or supply"):
+            GWScreening(self.state, integrals=(m.cs, m.vs) if comm.rank else None)
         self.assertTrue(all(i % comm.size == comm.rank for i, j, r in m.cs))
         self.assertTrue(all(i % comm.size == comm.rank for i, j, r in m.vs))
         cs, vs = (dict(item for part in comm.allgather(blocks) for item in part.items())

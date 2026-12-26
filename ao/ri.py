@@ -1,4 +1,6 @@
 """Periodic RI geometry and k-to-cell transforms for exact exchange."""
+from contextlib import nullcontext
+
 import numpy as np
 
 
@@ -49,6 +51,21 @@ def atom_rows(natoms, comm):
     return range(first, first+n+(comm.rank < extra))
 
 
+def ri_tables(lattice, species, files, options, comm=None):
+    """Open one set of radial tables per node of the fitting communicator.
+
+    All ranks in comm enter and leave together, even those without atom rows.
+    Pass None for an independent fit, including a root-only calculation.
+    """
+    from pyabacus.ModuleRI import RIIntegrator
+
+    if not hasattr(RIIntegrator, "shared_table_bytes"):
+        # Older wheels own private tables and have no collective close.
+        return nullcontext(RIIntegrator(lattice, species, files, **options))
+    shared = comm if comm is not None and comm.size > 1 else None
+    return RIIntegrator(lattice, species, files, comm=shared, **options)
+
+
 def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False,
                  rows=None, period=None, return_auxiliary=False):
     """Fit and fold one first-atom row at a time, before any screening.
@@ -59,19 +76,16 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
     return_auxiliary appends the labels of each primitive atom or None
     for builds without the RI auxiliary index interface.
     """
-    from pyabacus.ModuleRI import RIIntegrator
-
     if rows is None:
         rows = range(len(sites)) if comm is None else atom_rows(len(sites), comm)
     period = np.asarray(repeat if period is None else period)
     fit = np.asarray(repeat) if options["singularity_correction"] == "spencer" else np.ones(3, int)
     cells = np.indices(fit).reshape(3, -1).T
     images = ((cells @ lattice)[:, None, :] + sites).reshape(-1, 3)
-    ri = RIIntegrator(fit[:, None]*lattice, list(species)*len(cells), files, **options)
     cs, vs, dc, dv = {}, {}, tuple({} for _ in range(3)), tuple({} for _ in range(3))
     same_period = np.array_equal(fit, period)
 
-    def add_row(i):
+    def add_row(ri, i):
         # Release all unmerged images before computing the next row. Native
         # tensors are read-only and can be shared if a residue has one source.
         c, v, d1, d2 = ri.compute(images, derivatives=derivatives, partition=(i, len(images)))
@@ -82,16 +96,15 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
                 key = a, j, tuple(residue)
                 out[key] = out[key]+value if key in out else value
 
-    for i in rows:
-        add_row(i)
-    if return_auxiliary:
-        # Read from the actual fit, including extra files and post-PCA filtering.
-        # Older pyabacus wheels remain usable without auxiliary symmetry.
-        labels = None
-        if hasattr(ri, "auxiliary_indices"):
-            by_type = {it: ri.auxiliary_indices(it) for it in set(species)}
-            labels = tuple(by_type[it] for it in species)
-        return cs, vs, dc, dv, labels
+    with ri_tables(fit[:, None]*lattice, list(species)*len(cells), files, options, comm) as ri:
+        for i in rows:
+            add_row(ri, i)
+        if return_auxiliary:
+            labels = None
+            if hasattr(ri, "auxiliary_indices"):
+                by_type = {it: ri.auxiliary_indices(it) for it in set(species)}
+                labels = tuple(by_type[it] for it in species)
+            return cs, vs, dc, dv, labels
     return cs, vs, dc, dv
 
 

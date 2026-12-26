@@ -4,10 +4,10 @@ import numpy as np
 from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options, split_blocks
 
 
-def spencer_integrals(g, repeat, rows, options):
+def spencer_integrals(g, repeat, rows, options, *, comm=None):
     """Primitive RI rows with a Spencer radius set by the BvK volume."""
     return fit_periodic(g.lattice, g.sites, g.species, g.orbital_files, repeat,
-                        options, None, rows=rows)[:2]
+                        options, comm, rows=rows)[:2]
 
 
 def ground_exchange_blocks(g, kernel):
