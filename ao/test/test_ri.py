@@ -8,6 +8,26 @@ from unittest.mock import patch
 import numpy as np
 
 from ao.ri import atom_rows, fit_periodic, ri_tables
+from ao.products import translated_halves
+
+
+class HalfTransform(unittest.TestCase):
+    def test_screened_images_and_spin_trace_inputs(self):
+        rng = np.random.default_rng(128)
+        k = rng.random((5, 3))
+        ao = [slice(0, 3), slice(3, 5)]
+        c = rng.normal(size=(5, 2, 5, 4))+1j*rng.normal(size=(5, 2, 5, 4))
+        cs = {(0, j, (r, 1, -2)): rng.normal(size=(4, 3, 3-j))
+              for j in range(2) for r in range(-1, 2-j)}
+        cs[0, 1, (0, 1, -2)] *= 1.e-7
+        ref = np.zeros((5, 2, 4, 3, 4), complex)
+        for (_, j, r), block in cs.items():
+            if abs(block).max() > 1.e-5:
+                ref += np.einsum("k,Pij,ksjn->ksPin", np.exp(2j*np.pi*(k @ r)), block, c[:, :, ao[j]])
+        for width in (256, 32 << 20):
+            result = dict(translated_halves(k, ao, c, cs, 1.e-5, strip_bytes=width))
+            self.assertEqual(set(result), {0})
+            np.testing.assert_allclose(result[0], ref, atol=3.e-14, rtol=0.)
 
 
 @unittest.skipUnless(find_spec("pyabacus.ModuleRI"), "requires RI fitting")

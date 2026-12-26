@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from abacus_io.scf import SCFBands
+from ao.products import translated_halves
 from bloch import k_partners
 from lr.parallel import get_comm, root_call
 from lr.periodic_exchange import bvk_mesh, spencer_integrals
@@ -223,10 +224,9 @@ class GWScreening:
         # by swapping the two Bloch states and conjugating.
         # Trace spin within each density vertex before contracting two vertices.
         coeff = self.g.c if self.spinor else self.g.c[:, None]
-        for (i, j, r), c in self.cs.items():
+        for i, half in translated_halves(self.g.k, self.ao, coeff, self.cs):
             left = coeff[:, :, self.ao[i]].conj()
-            right = self._phase(r)[:, None, None, None]*coeff[:, :, self.ao[j]]
-            b[..., self.aux[i]] += np.einsum("ksim,lsjn,Pij->klmnP", left, right, c, optimize=True)
+            b[..., self.aux[i]] = np.einsum("ksim,lsPin->klmnP", left, half, optimize=True)
         _sum_rows(self.comm, b)
         return b + b.transpose(1, 0, 3, 2, 4).conj()
 

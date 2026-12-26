@@ -16,6 +16,45 @@ from lr.solvers import casida_roots
 
 
 class MomentumTDA(unittest.TestCase):
+    def test_partial_rows_across_cell_boundary(self):
+        from ao.ri import split_blocks
+        from bloch import k_partners
+
+        rng = np.random.default_rng(273)
+        ex = PeriodicExchange.__new__(PeriodicExchange)
+        ex.mesh, ex.period = np.array([3, 2, 1]), np.array([1, 2, 1])
+        ex.indices = rng.permutation(np.indices(ex.mesh).reshape(3, -1).T)
+        ex.k = ex.indices/ex.mesh
+        cells = np.indices(ex.mesh//ex.period).reshape(3, -1).T
+        ex.counts = [2, 1, 3]
+        ex.offsets = np.cumsum([0, *(ex.counts*len(cells))])
+        def random(shape):
+            return rng.normal(size=shape)+1j*rng.normal(size=shape)
+
+        ex.c = random((6, 6, 5))
+        x = random((6, 2, 3))
+        partner = k_partners(ex.k, np.ones(6)/6, [1/3, 0., 0.])
+        phase = np.exp(2j*np.pi*(ex.k @ cells.T))/np.sqrt(len(cells))
+        c = (phase[:, :, None, None]*ex.c[:, None]).reshape(6, -1, 5)
+        occ, virt = slice(0, 2), slice(2, 5)
+        for ex.rows in (range(2, 4), range(1, 8), range(9, 9)):
+            ex._primitive_layout(cells)
+            u = slice(ex.offsets[ex.rows.start], ex.offsets[ex.rows.stop])
+            ref = np.zeros((*ex.period, u.stop-u.start, ex.offsets[-1]), complex)
+            for k, K in enumerate(partner):
+                ref[tuple(ex.indices[k] % ex.period)] += c[k, u, occ].conj() @ x[k] @ c[K, :, virt].T
+            expected = dict(split_blocks(np.fft.ifftn(ref, axes=(0, 1, 2)), ex.offsets, ex.rows))
+            actual = ex._density(x, partner, occ, virt)
+            self.assertEqual(actual.keys(), expected.keys())
+            for key in expected:
+                np.testing.assert_allclose(actual[key], expected[key], atol=2.e-14, rtol=0.)
+            # The return transform is the adjoint up to the remaining k weight.
+            blocks = {key: random((2, *v.shape)) for key, v in actual.items()}
+            y = ex._project(blocks.items(), partner, occ, virt, 2)
+            for a in range(2):
+                target = sum(np.vdot(expected[key], block[a]) for key, block in blocks.items())
+                np.testing.assert_allclose(np.vdot(x, y[a]), np.prod(ex.period)*target, atol=2.e-12)
+
     def test_primitive_grid_against_sampled_orbitals(self):
         from dft import run_scf
         from lr.periodic_orbitals import PeriodicOrbitals

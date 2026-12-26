@@ -157,7 +157,20 @@ P(0,T)=\frac1M\sum_\kappa e^{2\pi i\kappa\cdot T}
 (K_{\rm x}X)_k=U_o(k)^T\left[\sum_T e^{-2\pi i\kappa\cdot T}H^x(0,T)\right]U_v(K)^* .
 $$
 
-[周期交换](src/periodic_exchange.py)分别收缩实部和虚部得到 $H^x$，已含交换负号和 Ry 换算，外层乘一次杂化比例。每份 AO 矩阵合计 $N_k n N_{\rm AO}^2$ 个元素。只缓存最近使用的布局，重访不同周期时重新拟合。
+[周期交换](src/periodic_exchange.py)在原胞完成带与 AO 的变换。将上式的 $U$ 展开，记 $t,s$ 为超胞内空穴和电子所在的原胞，$R=s-t+LT$ 为相对原胞平移，$LT$ 表示分量相乘。把超胞内的 $1/n$ 和剩余网格的 $1/M$ 合到一次原胞逆 FFT 中，
+
+$$
+\begin{aligned}
+ D(R)&=\frac{1}{N_k}\sum_k e^{2\pi i k\cdot R} C_o(k)^* X_k C_v(K)^T,\\
+ P_{ts}(0,T)&=e^{2\pi i q\cdot s}D(s-t+LT),\\
+ \bar H(R)&=\frac1n\sum_{t,s,T:\,s-t+LT\equiv R}
+              e^{-2\pi i q\cdot s}H^x_{ts}(0,T),\\
+ (K_{\rm x}X)_k&=C_o(k)^T
+       \left[\sum_R e^{-2\pi i k\cdot R}\bar H(R)\right] C_v(K)^* .
+\end{aligned}
+$$
+
+同余按完整 Born–von Kármán 周期判断。LibRI 仍在 $q$ 相容晶胞中分别收缩实部和虚部，得到已含交换负号和 Ry 换算的 $H^x$，外层乘一次杂化比例。原生 AO 布局合计有 $N_k n N_{\rm AO}^2$ 个元素，带变换只需处理 $N_k N_{\rm AO}^2$ 个原胞元素。每个进程只变换本地分片覆盖的不同原胞 AO 行，不保存展开的超胞轨道。不同 $q$ 可复用相同的拟合布局，平移相位按当前 $q$ 更新。
 
 局域项使用与 DFPT 共用的 [原胞格点积分](../ao/README.md#有限动量的原胞积分)。记 $C_o,C_v$ 为所选占据和空带系数，格点收缩的电子端在左，`X` 的存储顺序为空穴在前。对每个自旋通道先形成 $P_k=C_v(K)X_k^T C_o(k)^\dagger$，将 $\sqrt{w_k}$ 传给 `density`。`project` 得到局域算符 $V_{Kk}$ 后按 $\sqrt{w_k}[C_v(K)^\dagger V_{Kk} C_o(k)]^T$ 投回跃迁空间。即使 $q=0$ 也保留复数有向矩阵。显式采样的 KS 波函数仅用于[测试对照](../ao/test/sampled.py)。
 

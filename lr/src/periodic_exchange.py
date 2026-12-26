@@ -1,7 +1,7 @@
 """Ground-state and finite-q exchange on a Gamma-centred BvK mesh."""
 import numpy as np
 
-from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options, split_blocks
+from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options
 
 
 def spencer_integrals(g, repeat, rows, options, *, comm=None):
@@ -90,7 +90,7 @@ class PeriodicExchange:
         # Keep one native context. A symmetry-adapted probe can change
         # sectors without changing the geometry or the fitted RI tensors.
         fit = self._fit if same else None
-        self.exchange = self.orbitals = self.repeat = self._fit = None
+        self.exchange = self.repeat = self._fit = None
         self.period = self.mesh//repeat
         cells = np.indices(repeat).reshape(3, -1).T
         lattice = repeat[:, None]*self.lattice
@@ -98,7 +98,6 @@ class PeriodicExchange:
         counts = self.counts*len(cells)
         self.offsets = np.cumsum([0, *counts])
         self.rows = atom_rows(len(sites), self.comm)
-        self.local = slice(self.offsets[self.rows.start], self.offsets[self.rows.stop])
         # The remaining mesh times this cell still gives the full Spencer volume.
         if fit is None:
             fit = fit_periodic(lattice, sites, self.species*len(cells), self.files,
@@ -108,20 +107,57 @@ class PeriodicExchange:
                                            c_threshold=self.ct, v_threshold=self.vt)
         self._sectors = sectors
         self._fit = fit if sectors is not None else None
-        phase = np.exp(2j*np.pi*(self.k @ cells.T))/np.sqrt(len(cells))
-        self.orbitals = (phase[:, :, None, None]*self.c[:, None]).reshape(len(self.k), -1, self.c.shape[-1])
-        self.groups = [tuple(index % self.period) for index in self.indices]
+        self._primitive_layout(cells)
         self.repeat = repeat
 
-    def _density(self, x, partner, occ, virt):
-        c, rows = self.orbitals, self.local
-        dm = np.zeros((*self.period, rows.stop-rows.start, self.offsets[-1]), complex)
-        for k, K in enumerate(partner):
-            dm[self.groups[k]] += c[k, rows, occ].conj() @ x[k] @ c[K, :, virt].T
+    def _primitive_layout(self, cells):
+        """Map the native local rows onto the distinct primitive AO rows they cover."""
+        nat, nao = len(self.counts), self.c.shape[1]
+        first, stop = self.offsets[self.rows.start], self.offsets[self.rows.stop]
+        # A contiguous rank partition can wrap around a primitive-cell boundary.
+        self.ao_rows = (first+np.arange(min(stop-first, nao))) % nao
+        self.bras = []
+        for i in self.rows:
+            start = (self.offsets[i]-first) % nao
+            self.bras.append(slice(start, start+self.counts[i % nat]))
+        self.kets = [slice(self.offsets[j], self.offsets[j+1]) for j in range(nat)]
+        self.cells = cells
+        self.k_index = np.ravel_multi_index((self.indices % self.mesh).T, self.mesh)
+        self.translations = list(np.ndindex(*self.period))
+        # Relative primitive translation of (t,i ; s,j,R) is s - t + repeat*R.
+        # Cache integer lookups only for the bra cells owned by this rank.
+        shifts = np.asarray(self.translations)*(self.mesh//self.period)
+        self.relative = {}
+        for t in {i//nat for i in self.rows}:
+            delta = cells[:, None, :] - cells[t] + shifts
+            index = np.ravel_multi_index(np.moveaxis(delta % self.mesh, -1, 0), self.mesh)
+            self.relative[t] = index.reshape(len(cells), *self.period)
 
-        # Hole on the left, electron on the right. Translation of the
-        # right endpoint gives +kappa.T, hence ifftn (including 1/N_kappa).
-        return dict(split_blocks(np.fft.ifftn(dm, axes=(0, 1, 2)), self.offsets, self.rows))
+    def _phase(self, partner):
+        # Opposite transfers can share a native geometry but have different phases.
+        q = (self.indices[partner[0]]-self.indices[0])/self.mesh
+        return np.exp(2j*np.pi*(self.cells @ q))
+
+    def _density(self, x, partner, occ, virt):
+        c, rows = self.c, self.ao_rows
+        dm = np.empty((*self.mesh, len(rows), c.shape[1]), complex)
+        flat = dm.reshape(len(c), len(rows), c.shape[1])
+        for k, K in enumerate(partner):
+            flat[self.k_index[k]] = c[k, rows, occ].conj() @ x[k] @ c[K, :, virt].T
+        # Hole on the left, electron on the right. The full primitive FFT
+        # includes both the remaining k weight and the Q-cell normalization.
+        values = np.fft.ifftn(dm, axes=(0, 1, 2)).reshape(flat.shape)
+        phase = self._phase(partner)
+        nat = len(self.counts)
+        pairs = {}
+        for i, u in zip(self.rows, self.bras):
+            relative = self.relative[i//nat]
+            for s, factor in enumerate(phase):
+                for j, v in enumerate(self.kets):
+                    for r in self.translations:
+                        block = values[relative[(s, *r)], u, v]
+                        pairs[i, s*nat+j, r] = block if factor == 1 else factor*block
+        return pairs
 
     def _contract(self, pairs):
         for factor, part in ((1., np.real), (1j, np.imag)):
@@ -130,14 +166,20 @@ class PeriodicExchange:
                 yield (i, j, tuple(r % self.period)), factor*value
 
     def _project(self, blocks, partner, occ, virt, count):
-        c, rows = self.orbitals, self.local
-        dm = np.zeros((count, *self.period, rows.stop-rows.start, self.offsets[-1]), complex)
+        c, rows = self.c, self.ao_rows
+        nat = len(self.counts)
+        dm = np.zeros((count, *self.mesh, len(rows), c.shape[1]), complex)
+        shape = (count, len(c), len(rows), c.shape[1])
+        flat = dm.reshape(shape)
+        # Adjoint cell phases. Every repeated primitive bra is counted once
+        # across ranks after dividing by the number of Q-cell images.
+        phase = self._phase(partner).conj()/len(self.cells)
         for (i, j, r), value in blocks:
-            u = slice(self.offsets[i]-rows.start, self.offsets[i+1]-rows.start)
-            v = slice(self.offsets[j], self.offsets[j+1])
-            dm[(slice(None), *r, u, v)] += value
-        h = np.fft.fftn(dm, axes=(1, 2, 3))
-        return np.stack([c[k, rows, occ].T @ h[(slice(None), *self.groups[k])] @ c[K, :, virt].conj()
+            s, b = divmod(j, nat)
+            delta = self.relative[i//nat][(s, *r)]
+            flat[:, delta, self.bras[i-self.rows.start], self.kets[b]] += phase[s]*value
+        h = np.fft.fftn(dm, axes=(1, 2, 3)).reshape(shape)
+        return np.stack([c[k, rows, occ].T @ h[:, self.k_index[k]] @ c[K, :, virt].conj()
                          for k, K in enumerate(partner)], axis=1)
 
     def apply(self, x, partner, occ, virt):

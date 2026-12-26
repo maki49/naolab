@@ -9,6 +9,40 @@ def _slices(counts):
     return tuple(slice(a, b) for a, b in zip(starts, starts[1:]))
 
 
+def translated_halves(k, ao, coeff, cs, threshold=None, *, strip_bytes=32 << 20):
+    """Yield the RI ket half (k,spin,aux_i,ao_i,band) for each local centre.
+
+    Screen real blocks before the Bloch sum. For a fixed (i,j), the ket
+    coefficients are common to all images. Fold C first, then transform
+    the ket once per k, in strips of the combined (aux_i,ao_i) row.
+    """
+    rows = {}
+    for (i, j, r), c in cs.items():
+        if threshold is None or np.max(abs(c)) > threshold:
+            rows.setdefault(i, {}).setdefault(j, []).append((r, c))
+    nk, spin, _, nb = coeff.shape
+    for i, pairs in rows.items():
+        p, ni, _ = next(iter(pairs.values()))[0][1].shape
+        half = np.zeros((nk, spin, p*ni, nb), complex)
+        for j, images in pairs.items():
+            ket = coeff[:, :, ao[j]]
+            nj = ket.shape[2]
+            shifts, values = zip(*images)
+            phase = np.exp(2j*np.pi*(k @ np.asarray(shifts).T))
+            if len(values) == 1:
+                # Move the scalar phase onto the smaller orbital coefficients.
+                half += values[0].reshape(-1, nj) @ (phase[:, :, None, None]*ket)
+                continue
+            panels = [c.reshape(p*ni, nj) for c in values]
+            width = max(1, strip_bytes//(16*((len(images)+nk)*nj + nk*spin*nb)))
+            for start in range(0, p*ni, width):
+                part = slice(start, start+width)
+                stacked = np.stack([panel[part].ravel() for panel in panels])
+                folded = (phase @ stacked).reshape(nk, 1, -1, nj)
+                half[:, :, part] += folded @ ket
+        yield i, half.reshape(nk, spin, p, ni, nb)
+
+
 class CoulombGrid:
     """Store each pair V(q), V(-q) once, with a common dense read interface."""
 
@@ -79,13 +113,13 @@ class PairProducts:
         for (i, j, r), v in vs.items():
             if thresholds is None or np.max(abs(v)) > thresholds['v_threshold']:
                 vq[tuple(r % mesh)][slices[i], slices[j]] += v
-        self.half = [np.zeros((len(k), p, n, coeff.shape[-1]), complex) for p, n in zip(aux, counts)]
-        for (i, j, r), c in cs.items():
-            if thresholds is not None and np.max(abs(c)) <= thresholds['c_threshold']:
-                continue
-            phase = np.exp(2j*np.pi*(k @ r))
-            right = coeff[:, self.ao[j]]*phase[:, None, None]
-            self.half[i] += (c.reshape(-1, c.shape[-1]) @ right).reshape(self.half[i].shape)
+        self.half = [None]*len(aux)
+        threshold = None if thresholds is None else thresholds["c_threshold"]
+        for i, half in translated_halves(k, self.ao, coeff[:, None], cs, threshold):
+            self.half[i] = half[:, 0]
+        for i, (p, n) in enumerate(zip(aux, counts)):
+            if self.half[i] is None:
+                self.half[i] = np.zeros((len(k), p, n, coeff.shape[-1]), complex)
         if comm is not None and comm.size > 1:
             from mpi4py import MPI
             for part in [vq, *self.half]:

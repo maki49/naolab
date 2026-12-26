@@ -212,9 +212,11 @@ class PartnerExchange(unittest.TestCase):
             s = FiniteQTDA(self.g, q, symmetry_exchange="matrix")
             if plan is None:
                 ex = s.exchange
-                cs, vs = spencer_integrals(self.g, ex.mesh, range(len(self.g.sites)), ex.options)
+                comm = self.g.comm
+                rows = range(comm.rank, len(self.g.sites), comm.size)
+                cs, vs = spencer_integrals(self.g, ex.mesh, rows, ex.options, comm=comm)
                 model = GWScreening(self.state, integrals=(cs, vs))
-                plan = model.dataset.prepare_bse(model.vs, model.vs)
+                plan = model.dataset.prepare_bse(model.vs, model.vs, partitioned_w=comm.size > 1)
             direct = plan.kernels(s.q, components=(False, True, False, False))[1]
             b = next(_prepared_blocks([s.irrep(label)]))
             w = np.column_stack([b.expand(e) for e in np.eye(b.size)])
