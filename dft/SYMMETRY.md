@@ -71,10 +71,12 @@ $$
 标量 $M=1$，共线时 $M$ 选择保持或交换通道，旋量时 $M=\operatorname{diag}(1,(-1)^a A_g)$ 作用在电荷和三个 Pauli 分量上。MPI 只把代表块发给需要它的第一原子行所属进程。每个进程恢复本地行，再按 $e^{2\pi i k\cdot R}$ 折回代表 $k$ 点。这个映射用于采样网格上的 $K(k)$，不提供速度对易子所需的最近镜像力臂。
 
 - [LibRI](../pybind11/libri/exchange.cpp) 在 `cal_Hs` 期间用 `set_symmetry`，调用结束恢复原过滤条件。
-- [LibGDLA](../pybind11/libgdla/gdla.cpp) 的完整收缩用 `PeriodicEXX`。当前版本 5b2187a 通过 `PeriodicGW` 开放输出筛选。两者的底层 `PeriodicLoop3` 都收缩 $C_a V_{a_0 b_0} C_b P_{a_i b_j}$，$i,j\in\{1,2\}$。筛选路径设置 $W=V$、$G=P$，无需频率积分。交换负号、单位和自旋因子由两条路径共用。
-- 约化只作用于交换矩阵。固定密度矩阵下的交换力及绑定中的交换应力仍做完整收缩。LibGDLA 在装入几何导数时才初始化独立的 `PeriodicEXX` 导数计算，保留了指向原始 $C,V$ 存储的引用。当前 SCF 仍在每个进程恢复全网格 $P(k)$，输出也会汇集所有能带和轨道。这里节省的是对角化与交换收缩工作量。
+- [LibGDLA](../pybind11/libgdla/gdla.cpp) 用同一个 `PeriodicEXX` 完成全量和约化交换。两者均调用 `apply(P, 0.)`，通过 `PeriodicCWCG` 收缩 $C_a V_{a_0 b_0} C_b P_{a_i b_j}$，$i,j\in\{1,2\}$。约化时由 `set_symmetry` 指定输出块。交换负号、单位和自旋因子保持一致。
+- 约化只作用于交换矩阵。固定密度矩阵下的交换力和应力复用同一份 $C,V$，计算完整收缩。当前 SCF 仍在每个进程恢复全网格 $P(k)$，输出也会汇集所有能带和轨道。这里节省的是对角化与交换收缩工作量。
 
 ### 验证与计时
+
+[LibGDLA PR #40](https://github.com/userchba/LibGDLA/pull/40) 对应的新绑定在 2 个 CPU 进程上复核了 Si SZ 的 $3^3$ 网格。计算 108 个块中的 10 个并恢复后，$K(R)$、$K(k)$ 和交换能相对完整 LibRI 参考的最大绝对差均小于 $1.4\times10^{-15}$ Ry。以下计时和单卡数据保留自重构前的版本。
 
 [回归测试](test/test_symmetry.py)用全网格 SCF 检验实空间约化，另用任意对称投影后的旋量矩阵逐块检验恢复。偏移 $2^3$ 的 Si 中，$k$ 点从 8 个减到 2 个，原生周期为 $4^3$，256 个有向块只收缩 40 个。在 Fisherd，CPU 全网格 LibRI 和单卡两种约化后端的 SZ 基组 HSE 自洽均用 9 步。相对 CPU 参考，总能绝对差小于 $1.1\times10^{-12}$ Ry，最大力分量差小于 $9\times10^{-14}$ Ry/Bohr。
 

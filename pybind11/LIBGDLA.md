@@ -1,10 +1,10 @@
 # LibGDLA 交换、LR 力和基态交换应力
 
-`RIExchange` 和 `PeriodicRIExchange` 通过 `backend="gdla"` 选择 [LibGDLA 的 PeriodicEXX](https://github.com/maki49/LibGDLA/blob/5b2187aae0be168c8bc49b50113e396d262252b0/include/gdla/contractions/periodic_exx.hpp)。默认 `backend="libri"`。两者共用 [AO 分块、MPI 输入检查和单位换算](libri/exchange.cpp)。LibGDLA 使用 LibRI 的张量类型，需要从 $C,V$ 中确定每个原子的辅助基维数。根进程提供输入和按第一原子分区两种方式均可用。
+`RIExchange` 和 `PeriodicRIExchange` 通过 `backend="gdla"` 选择 [LibGDLA 的 PeriodicEXX](https://github.com/maki49/LibGDLA/blob/01b7850e118911ac99aa86405efb40969454e189/include/gdla/contractions/periodic_exx.hpp)。默认 `backend="libri"`。两者共用 [AO 分块、MPI 输入检查和单位换算](libri/exchange.cpp)。LibGDLA 使用 LibRI 的张量类型，需要从 $C,V$ 中确定每个原子的辅助基维数。根进程提供输入和按第一原子分区两种方式均可用。
 
 ## 版本和构建
 
-双密度力依赖 [LibGDLA PR #25](https://github.com/userchba/LibGDLA/pull/25) 的 `cal_force(outer, save)` 重载。测试版本为 [LibGDLA 5b2187a](https://github.com/maki49/LibGDLA/commit/5b2187aae0be168c8bc49b50113e396d262252b0)、[LibDDLA e5d54e0](https://github.com/userchba/LibDDLA/commit/e5d54e06a3479d6e314707e0965c3e62d3e20fcf)、[LibRI 02b47ea](https://github.com/abacusmodeling/LibRI/commit/02b47ea46513b71bd9b2a748ef146bd8c942f017) 和 LibComm `965bf90`。上游 LibGDLA `90cb4e0` 只有单密度接口。仅构建 LibRI 时维持原来的[安装流程](README.md#编译和验证)，无需 LibDDLA 或 LibGDLA。
+当前绑定需要 [LibGDLA PR #40](https://github.com/userchba/LibGDLA/pull/40) 中的 `PeriodicEXX::apply` 和 `set_symmetry`。本机 CPU 回归使用 [LibGDLA 01b7850](https://github.com/maki49/LibGDLA/commit/01b7850e118911ac99aa86405efb40969454e189)、[LibDDLA e5d54e0](https://github.com/userchba/LibDDLA/commit/e5d54e06a3479d6e314707e0965c3e62d3e20fcf)、LibRI `afa2e06` 和 LibComm `965bf90`。仅构建 LibRI 时维持原来的[安装流程](README.md#编译和验证)，无需 LibDDLA 或 LibGDLA。
 
 沿用 pylri 的 MPI、cereal、LibRI 和 LibComm 环境，以下示例在仓库根目录构建 OpenBLAS 版。`LIBRI_DIR` 和 `LIBCOMM_DIR` 应分别指向包含 `include` 的库根目录。
 
@@ -16,7 +16,7 @@ mkdir -p "$deps"
 git clone https://github.com/userchba/LibDDLA.git "$deps/ddla"
 git -C "$deps/ddla" switch --detach e5d54e0
 git clone https://github.com/maki49/LibGDLA.git "$deps/gdla"
-git -C "$deps/gdla" switch --detach 5b2187a
+git -C "$deps/gdla" switch --detach 01b7850
 
 export CMAKE_PREFIX_PATH="$prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib -DBLA_VENDOR=OpenBLAS)
@@ -36,6 +36,8 @@ export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 单卡 CUDA 使用独立安装目录。在 LibDDLA 的配置命令加 `-DDDLA_USE_CUDA=ON -DDDLA_USE_CCL=OFF`，在 LibGDLA 加 `-DGDLA_GPU_BACKEND=CUDA`，在两者都指定目标架构，例如 RTX 3090 用 `-DCMAKE_CUDA_ARCHITECTURES=86`。在 pylri 安装命令再加 `-Ccmake.define.PYLRI_CUDA=ON`。Fisherd 使用 GCC 13、CUDA 12.4、Intel MPI、MKL 和一张 24 GiB RTX 3090。单卡测试使用一个 MPI 进程，多卡通信未验证。
 
 ## 调用与单位
+
+同一几何只初始化一个 `PeriodicEXX`，矩阵、力和应力共用 $C,V$。矩阵调用 `apply(D, 0.)`，不做能量归约，也不筛去小的跃迁密度块。周期体系传入 `sectors` 时只生成指定的矩阵块。求力和应力时仍对完整输出做收缩。
 
 ```python
 from pylri import RIExchange
@@ -62,6 +64,8 @@ $$
 此处只包含固定 AO 密度的显式交换贡献。完整自洽基态应力还涉及重叠、动能、局域势、非局域势、Hartree、半局域泛函及离子等项。`PeriodicRIExchange` 使用和 `apply_exchange` 一致的块字典，密度每个 BvK 剩余类只给一次。
 
 ## H₂O 实测
+
+以下计时及单卡记录来自重构前的 [LibGDLA 5b2187a](https://github.com/maki49/LibGDLA/commit/5b2187aae0be168c8bc49b50113e396d262252b0) 和 [LibRI 02b47ea](https://github.com/abacusmodeling/LibRI/commit/02b47ea46513b71bd9b2a748ef146bd8c942f017)。新版 CPU 绑定用相同的两态 HSE06 算例、2 个 MPI 进程和每进程 2 个 OpenMP 线程复核，总力相对 ABACUS 解析力和中心差分的最大绝对差分别为 $4.61\times10^{-7}$ 和 $1.44\times10^{-5}$ eV/Å。
 
 [基态输入与轨道](../lr/HSE_FORCE.md#运行)使用 28 Bohr 立方盒、HSE06、实 $\Gamma$ 点、23 个 AO、9 个 $C$ 块和 9 个 $V$ 块。CPU 为 Core Ultra 9 285H、Intel MPI 和 OpenBLAS。两个 BLAS 线程变量均为 1。GPU 数字来自 Fisherd 作业 3246，单卡、单进程、一个 OpenMP 线程。
 

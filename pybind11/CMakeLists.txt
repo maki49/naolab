@@ -95,6 +95,9 @@ if(PYLRI_GW OR PYLRI_BSE)
         "${bse}/bse/screened_cells.cpp" "${bse}/bse/kernel_pairs.cpp"
         "${bse}/bse/kernel_block_exchange.cpp" "${bse}/bse/real_coefficient_transform.cpp"
         "${bse}/io/node_shared_coefficients.cpp" "${bse}/utils/node_shared_array.cpp")
+      if(EXISTS "${bse}/bse/auxiliary_compression.cpp")
+        target_sources(mbpt PRIVATE "${bse}/bse/auxiliary_compression.cpp")
+      endif()
     endif()
     target_compile_definitions(mbpt PRIVATE PYLRI_BSE)
     if(LIBRPA_USE_ELPA AND EXISTS "${bse}/interface/distributed_linalg.cpp")

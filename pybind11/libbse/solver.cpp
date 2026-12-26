@@ -2,6 +2,7 @@
 #include <api/instance_manager.h>
 #include <bse/elpa_solver.h>
 #include <interface/librpa_api.h>
+#include <math/scalapack_connector.h>
 #include <cmath>
 
 namespace mbpt {
@@ -38,9 +39,11 @@ Tile assemble(const py::tuple& blocks, int offset, int factor, const Desc& d,
 void check_pair(Tile& a, const Tile& other, const Desc& d, bool hermitian) {
     Tile transposed(std::max<size_t>(1, local_size(d)));
     Complex dummy{};
-    const auto transpose = hermitian ? LibRPA_API::distributed_conjugate_transpose
-                                     : LibRPA_API::distributed_transpose;
-    transpose(d.m(), d.n(), other.empty() ? &dummy : other.data(), d, transposed.data());
+    // The full-tile and panel-based LibBSE interfaces use these same PBLAS calls.
+    using Sca = librpa_int::ScalapackConnector;
+    const auto transpose = hermitian ? Sca::ptranc_f : Sca::ptranu_f;
+    transpose(d.m(), d.n(), 1., other.empty() ? &dummy : other.data(), 1, 1, d.desc,
+              0., transposed.data(), 1, 1, d.desc);
     int valid = 1;
     for (size_t i = 0; i < a.size(); ++i) {
         if (!(std::abs(a[i] - transposed[i]) <= 2.e-9 + 1.e-9 * std::abs(transposed[i])))
