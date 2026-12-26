@@ -1,0 +1,94 @@
+name: Unit tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unit-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            .github/workflows/unit-tests.yml
+            pyabacus-int/pyproject.toml
+            pybind11/pyproject.toml
+
+      - name: Install CPU and MPI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfftw3-dev libopenblas-dev libscalapack-openmpi-dev libxc-dev \
+            libopenmpi-dev openmpi-bin libcereal-dev
+          python -m pip install numpy==2.4.6 scipy==1.17.1 mpi4py==4.1.2 \
+            spglib==2.7.0 spgrep==0.7.0 \
+            'stateid[symmetry] @ https://github.com/maki49/stateid/archive/a3d08c481f305d3a5de6b82384ae8400ce1882a4.tar.gz'
+
+      - name: Cache native wheels
+        id: native
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/wheels
+          key: cpu-${{ runner.arch }}-${{ hashFiles('.github/workflows/unit-tests.yml', 'pyabacus-int/**', 'pybind11/**') }}
+
+      - name: Build pyabacus-int and pylri against the same RI headers
+        if: steps.native.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          export LIBRI_DIR="$RUNNER_TEMP/LibRI" LIBCOMM_DIR="$RUNNER_TEMP/LibComm"
+          fetch_headers() {
+            mkdir -p "$3"
+            curl -fsSL --retry 3 "https://codeload.github.com/$1/tar.gz/$2" | tar -xz --strip-components=1 -C "$3"
+          }
+          fetch_headers maki49/LibRI afa2e064f1980f266842f4b13950a25ea557b1c6 "$LIBRI_DIR"
+          fetch_headers abacusmodeling/LibComm 965bf90713ce5598bae4fd957d417065f77ceb42 "$LIBCOMM_DIR"
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" ./pyabacus-int \
+            -Ccmake.define.PYABACUS_RI=ON -Ccmake.define.BLA_VENDOR=OpenBLAS \
+            -Ccmake.define.LIBRI_DIR="$LIBRI_DIR" -Ccmake.define.LIBCOMM_DIR="$LIBCOMM_DIR"
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" ./pybind11 \
+            -Ccmake.define.BLA_VENDOR=OpenBLAS
+
+      - name: Verify the test environment
+        run: |
+          python -m pip install "$RUNNER_TEMP"/wheels/*.whl
+          python -m pip check
+          python -c 'import pyabacus.ModuleRI, pylri, stateid.symmetry, spgrep'
+
+      - name: Run serial unit tests
+        run: |
+          python -m unittest discover -v
+          # The native bindings have a separate test directory outside the Python packages.
+          python -m unittest discover -v -s pybind11/test
+
+      - name: Run collective tests with two MPI ranks
+        env:
+          PYTHONPATH: pybind11/test
+        run: |
+          mpiexec -n 2 python -m mpi4py -m unittest -v \
+            ao.test.test_ri test_exchange.TestGammaExchange \
+            dft.test.test_symbasis.AdaptedSCF.test_low_rank_representatives_and_projected_matrix \
+            dft.test.test_symbasis.AdaptedSCF.test_nonzero_force_with_one_fit \
+            lr.test.test_force_symmetry lr.test.test_parallel
