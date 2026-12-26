@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 
 from abacus_io import save_result
+from ao.low_rank import add_low_rank_argument
 from lr.parallel import get_comm
 from symbasis.options import add_integral_arguments
 from . import run_scf
@@ -19,6 +20,7 @@ def main():
     parser.add_argument("--symmetry-basis", action="store_true",
                         help="Solve scalar KS blocks in a symmetry-adapted AO basis")
     add_integral_arguments(parser)
+    add_low_rank_argument(parser)
     parser.add_argument("--exx-symmetry-realspace", action=argparse.BooleanOptionalAction,
                         help="select symmetry-inequivalent native exchange blocks")
     parser.add_argument("--forces", action=argparse.BooleanOptionalAction, help="override cal_force in INPUT")
@@ -26,7 +28,8 @@ def main():
     comm = get_comm()
     result = run_scf(args.case, comm=comm, device=args.device, libxc=args.libxc, verbose=True,
                      forces=args.forces, exx_backend=args.exx_backend, symmetry=args.symmetry,
-                     exx_symmetry_realspace=args.exx_symmetry_realspace, symmetry_basis=args.symmetry_basis,
+                     low_rank_exchange=args.low_rank_exchange, exx_symmetry_realspace=args.exx_symmetry_realspace,
+                     symmetry_basis=args.symmetry_basis,
                      symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
                      symmetry_memory_mib=args.symmetry_memory_mib)
     if not comm.rank:

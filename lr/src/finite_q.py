@@ -13,6 +13,7 @@ import numpy as np
 from abacus_io import require_core_free_pseudo, save_result
 from ao.ri import pbe0_fraction
 from bloch import FourierGrid, k_partners, reduced_coordinate
+from ao.low_rank import add_low_rank_argument
 from symbasis.options import Integrals, add_integral_arguments
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
@@ -70,7 +71,7 @@ class FiniteQTDA:
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
     def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, exx_symmetry=False,
-                 symmetry_exchange="ao", symmetry_grid="ao", symmetry_memory_mib=1024):
+                 symmetry_exchange="ao", symmetry_grid="ao", symmetry_memory_mib=1024, low_rank_exchange="off"):
         self.g = g = ground
         if getattr(g, "nspin", 1) == 4:
             raise ValueError("LR-TDDFT does not yet support spinor response kernels")
@@ -94,6 +95,11 @@ class FiniteQTDA:
         self.integrals = Integrals(grid=symmetry_grid, exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
         if self.integrals.require_exchange and self.kernel not in HYBRIDS:
             raise ValueError("Projected exchange needs a hybrid kernel")
+        if low_rank_exchange not in ("off", "all"):
+            raise ValueError("Finite-Q TDA only accepts low_rank_exchange=off or all")
+        self.low_rank = low_rank_exchange == "all"
+        if self.low_rank and (exx_symmetry or symmetry_exchange != "ao"):
+            raise ValueError("Choose either primitive low-rank exchange or exchange sector/irrep kernels")
         self.exx_symmetry = exx_symmetry
         self.exchange_stars = None
         self.alpha = 0.
@@ -213,6 +219,11 @@ class FiniteQTDA:
         from lr.irrep import IrrepBlock
         return IrrepBlock(self, label)
 
+    def _exchange_action(self, x):
+        if self.low_rank:
+            return self.exchange.low_rank(x, self.partner, self.occ, self.virt, self.integrals.limit)
+        return self.exchange.apply(x, self.partner, self.occ, self.virt)
+
     def _reduced_exchange(self, vectors, actions):
         from lr.exchange_stars import ExchangeStars
         if self.exchange_stars is None or self.exchange_stars.indices != tuple(actions):
@@ -266,7 +277,7 @@ class FiniteQTDA:
         else:
             local = self._scalar_local(x)
             if self.exchange is not None:
-                local += self.alpha*self.exchange.apply(x, self.partner, self.occ, self.virt)
+                local += self.alpha*self._exchange_action(x)
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
     def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None,
@@ -301,6 +312,7 @@ def main():
     cli.add_argument("--libxc")
     cli.add_argument("--symmetry", action="store_true", help="Solve the nonempty little-group blocks")
     add_integral_arguments(cli)
+    add_low_rank_argument(cli, forces=False)
     cli.add_argument("--irreps", type=int, nargs="+", help="Restrict to these zero-based small irrep indices")
     cli.add_argument("--no-adaptive", action="store_true",
                      help="Use fixed root counts in iterative small-irrep solves")
@@ -326,7 +338,7 @@ def main():
     sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
                         libxc=args.libxc, exx_symmetry=args.exx_symmetry,
                         symmetry_exchange=args.symmetry_exchange, symmetry_grid=args.symmetry_grid,
-                        symmetry_memory_mib=args.symmetry_memory_mib)
+                        symmetry_memory_mib=args.symmetry_memory_mib, low_rank_exchange=args.low_rank_exchange)
     roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
                          symmetry=args.symmetry, irreps=args.irreps, adaptive=not args.no_adaptive)
     def output():

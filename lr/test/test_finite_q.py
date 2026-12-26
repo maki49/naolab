@@ -131,6 +131,8 @@ class MomentumTDA(unittest.TestCase):
                 ref = [c[k, :, :1].T @ h @ c[K, :, 1:].conj() for k, K in enumerate(partner)]
                 local = ex.apply(x, partner, slice(0, 1), slice(1, 2))
                 np.testing.assert_allclose(g.domain.sum(local), ref, atol=1e-11, rtol=1e-12)
+                low = ex.low_rank(x, partner, slice(0, 1), slice(1, 2), 1 << 20)
+                np.testing.assert_allclose(g.domain.sum(low), ref, atol=1e-11, rtol=1e-12)
                 np.testing.assert_array_equal(ex.repeat, np.where(shift, mesh, 1))
                 if shift == [1, 0, 0]:
                     positive = ex.exchange

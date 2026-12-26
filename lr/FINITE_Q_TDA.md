@@ -76,6 +76,8 @@ SA-RI 在追加求根时复用 RI 数据。若缓存交换矩阵受内存限制�
 
 闭壳层全局 DDH 使用 `dft_functional pbe0` 和给定的 `exx_fock_alpha`。程序从 SCF 读取 $\alpha$，在所有 $Q$ 固定该值。局域核为 $(1-\alpha)f_x^{\rm PBE}+f_c^{\rm PBE}$，全程 Coulomb 核的 RI 交换乘一次 $\alpha$。文件和内存入口都按原生 LR 的密度和梯度计算 Libxc 二阶导数。DFPT 对基态 SCF 的分段势求导，使用基态的低密度、小梯度判据。当前没有求介电张量或对 $\alpha$ 求导。
 
+`FiniteQTDA(..., low_rank_exchange="all")` 或 `--low-rank-exchange all` 在原胞活性带窗内分解 $X_k^T$，行对应 $k+Q$ 的电子，列对应 $k$ 的空穴。使用[低秩 RI 交换](../ao/README.md#低秩-ri-交换)时，半变换跨 $Q$ 复用，无需展开 $Q$ 相容超胞。默认 `off` 保持原有路径。可以与小群分块、代表格点结合，不能同时指定实空间交换块约化或非 `ao` 的 `symmetry_exchange`。半变换和格点缓存共用 `symmetry_memory_mib` 预算。
+
 命令行也接受基态 NPZ。下例采用 $\alpha=0.32$ 的 [H₂ 输入](../dfpt/examples/h2-ddh)，与 DFPT 共用全带 KS 态。
 
 ```bash

@@ -155,3 +155,28 @@ def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics):
                 D[j, op.targets] += row[j]*rotated
                 errors[j] = np.maximum(errors[j], residual)
     return phi, D, errors
+
+
+def displaced_operations(wave, cell, atom, axis, dp):
+    """Lift the stabilizer of the actual cosine displacement to its force cell."""
+    from symbasis.force_orbits import closed_line, density_character
+    from symbasis.group import Operation
+
+    period = wave.g.period//cell.repeat if wave.g.alpha else None
+    k = cell.super_k
+    operations = []
+    for action in cell_operations(wave, cell, atom, axis, period):
+        if action.character != 1:
+            continue
+        op = action.primitive
+        delta = (k @ np.linalg.inv(action.w))[:, None, :] - k
+        matches = np.max(abs(delta-np.rint(delta)), axis=2) < 1.e-8
+        if not np.all(matches.sum(axis=0) == 1) or not np.all(matches.sum(axis=1) == 1):
+            continue
+        lifted = Operation(action.w, (op.t+action.translation)/cell.repeat, op.q,
+                           action.perm, action.shift, op.rotations*len(cell.cells),
+                           False, False, False, matches.argmax(axis=1))
+        # A geometric symmetry need not preserve an approximate tangent.
+        if density_character(lifted, k, dp, tol=1.e-9) and density_character(lifted, k, cell.p[0]):
+            operations.append(lifted)
+    return tuple(operations) if closed_line(operations) else ()

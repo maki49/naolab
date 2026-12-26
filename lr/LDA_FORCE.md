@@ -1,6 +1,8 @@
 # H₂O 的独立 LDA/TDA 解析激发态力
 
-`lr.lda_force.force_components()` 从一次 LCAO 基态计算出发，在 Python 中解 TDA 和静态 Z 方程。它返回各根的激发能、激发能解析力 $-\partial\Omega/\partial R$ 的四项分解、基态力及总激发态力 $-\partial(E_0+\Omega)/\partial R$。基态力也在 Python 中计算，包含周期离子 Ewald 力。适用范围为实 $\Gamma$ 点、闭壳层整数占据、单重态 TDA、Slater 交换加 PZ81 相关、无 NLCC 的模守恒 UPF2 赝势和固定晶胞。默认显式构造 $N_{ov}\times N_{ov}$ 轨道响应矩阵。`--distributed` 使用矩阵向量乘。两条路径都用零初猜和完整占据–空带窗口的逆能隙预条件求解 Z 方程。[解析实现](src/lda_force.py) · [独立验收](test/verify_lda_force.py)
+`lr.lda_force.force_components()` 从一次 LCAO 基态计算出发，在 Python 中解 TDA 和静态 Z 方程。它返回各根的激发能、激发能解析力 $-\partial\Omega/\partial R$ 的四项分解、基态力及总激发态力 $-\partial(E_0+\Omega)/\partial R$。基态力也在 Python 中计算，包含周期离子 Ewald 力。适用范围为实 $\Gamma$ 点、闭壳层整数占据、单重态 TDA、Slater 交换加 PZ81 相关、无 NLCC 的模守恒 UPF2 赝势和固定晶胞。默认迭代求解 Casida 和 Z 方程，Z 方程采用完整占据–空带窗口的逆能隙预条件。可用 `--casida-solver direct` 和 `--z-solver direct` 独立切换到显式矩阵。[解析实现](src/lda_force.py) · [独立验收](test/verify_lda_force.py)
+
+可选 `symmetry_derivatives=True` 或 `--symmetry-derivatives`，默认关闭。需要 spglib。对每一根只保留使有向跃迁矩阵不变或变号的操作，在代表格点上计算移动 AO 的导数。同一根的多个势共用一次梯度采样，保留每个格点的实际势。涉及 Z 的弛豫密度另行检查，未通过时只将相应项交回原生积分。详见[选态力的约化条件](HSE_FORCE.md#显式导数约化)。LDA 仅使用其中的格点路径。
 
 ## 一次基态计算需要输出什么
 

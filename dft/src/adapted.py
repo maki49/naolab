@@ -3,11 +3,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ao.low_rank import Factors, exchange_matrix
 from ao.products import PairProducts
 from ao.ri import bvk_mesh
+from symbasis.derivatives import InvariantDerivatives
 from symbasis.exchange import project_exchange
 from symbasis.factorized import FactorizedExchange, factorized_exchange
 from symbasis.grid import DensityMap, GridOrbits
+from symbasis.group import directed_pairs
 from symbasis.invariant import InvariantDensityMap
 
 
@@ -30,10 +33,35 @@ class SCFIntegrals:
         mesh = self.grid.orbits.domain.mesh
         return self.grid.density(p).real.reshape(-1, *mesh[1:])
 
-    def exchange(self, p):
+    def exchange(self, p, *, low_rank=False):
+        if low_rank and isinstance(self.kernel, FactorizedExchange):
+            # The copy coordinates contain sqrt(star weight) and the partner
+            # normalization. Restore sqrt(w_k) before the adjoint projection.
+            nk = len(self.mapping.sym.k)
+            factors = [Factors(u, s) for u, s in self.mapping.density_factors(p)]
+            h = exchange_matrix(self.kernel.products, factors, pairs=directed_pairs(self.kernel.pairs))
+            y = self.mapping.project(h.swapaxes(1, 2))*(-self.kernel.scale*np.sqrt(nk)/2)
+            return self._potential(self.mapping.sym.domain.sum(y))[None]
         if isinstance(self.kernel, FactorizedExchange):
             return self._potential(self.kernel.apply(self.mapping, p))[None]
         return self._potential(self.kernel @ p)[None]
+
+    @property
+    def exchange_gradients(self):
+        return isinstance(self.kernel, FactorizedExchange) and self.kernel.products.gradients is not None
+
+    def explicit_force(self, orbitals, p, field):
+        """Local forces for the cached grid and/or factorized RI exchange."""
+        g = orbitals.g
+        frame = self.kernel.products.coeff if self.exchange_gradients else self.mapping.orbital_frame()
+        derivative = InvariantDerivatives(self.mapping, p, frame)
+        out = np.zeros_like(g.sites)
+        if self.grid is not None:
+            out += derivative.grid_force(self.grid, orbitals.grid, field)
+        if self.exchange_gradients:
+            exact = not (any(g.thresholds.values()) or any(g.grad_thresholds.values()))
+            out += derivative.exchange_force(self.kernel, reduce_pairs=exact)
+        return out
 
 
 def _exchange(orbitals, options, mapping, frame, partner, required_grid):
@@ -53,10 +81,11 @@ def _exchange(orbitals, options, mapping, frame, partner, required_grid):
         return None
     products = PairProducts.fit(g.lattice, g.sites, g.species, g.orbitals, sym.k, sym.weights,
                                 np.diff(orbitals.offsets), frame, g.ri, g.thresholds, comm,
-                                options.limit-size-(required_grid if options.factorized else 0))
+                                options.limit-size-(required_grid if options.factorized else 0),
+                                grad_thresholds=g.grad_thresholds if g.cal_force and options.factorized else None)
     if products is None:
         if options.require_exchange:
-            raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+            raise MemoryError("RI half transforms and any cached gradients exceed symmetry_memory_mib")
         return None
     # P is spin summed. The shared direct kernel is unsigned, in Hartree.
     scale = -2*g.alpha/(g.degeneracy*len(sym.k))

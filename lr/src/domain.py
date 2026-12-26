@@ -119,6 +119,14 @@ class GridDomain:
         return DistributedGridIntegrator(*args, comm=self.comm, process_grid=self.process_grid,
                                          block_size=block_size, device=device, grid_slice=self.real_slice)
 
+    def full_density(self, grid, local):
+        """Assemble one Gamma AO density from disjoint block-cyclic rectangles."""
+        if self.comm is None:
+            return local
+        full = np.zeros((grid.nao, grid.nao), dtype=local.dtype)
+        full[np.ix_(grid.rows, grid.cols)] = local
+        return self.sum(full)
+
     def density(self, grid, dm):
         if self.comm is not None:
             dm = dm[np.ix_(grid.rows, grid.cols)]

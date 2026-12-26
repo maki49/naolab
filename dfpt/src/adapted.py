@@ -3,7 +3,6 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from ao.periodic_grid import sample_orbitals
-from ao.products import PairProducts
 from linalg import solve_linear
 from symbasis.basis import intertwiners
 from symbasis.exchange import project_exchange
@@ -165,12 +164,7 @@ def _products(wave, peak, grid):
         required = max(required, max(peak) if options.exchange == "matrix" else min(peak))
     if not options.fits(required):
         return None
-    exchange = wave.exchange
-    labels = exchange.exx.auxiliary
-    products = PairProducts.from_blocks(
-        g.period, g.k, np.diff(g.ints.offsets), g.c,
-        exchange.primitive_blocks(exchange.exx.c), exchange.primitive_blocks(exchange.exx.v),
-        options.limit-required, auxiliary=None if labels is None else labels[:len(g.sites)])
+    products = wave.exchange.primitive_products(g.c, options.limit-required)
     if products is None and options.require_exchange:
         raise MemoryError("RI half transforms exceed symmetry_memory_mib")
     return products
@@ -244,7 +238,7 @@ def screen(wave, directions, rhs, tol):
         steps.append(n)
         active = np.linalg.norm(block.mix.reshape(len(directions), -1), axis=1) > 1.e-10
         counts[active] += n
-    wave.symmetry_info = dict(symmetry_basis=True, response_irreps=np.asarray(labels, int),
+    wave.symmetry_info.update(symmetry_basis=True, response_irreps=np.asarray(labels, int),
                               symmetry_grid=np.asarray(grids, str), symmetry_exchange=np.asarray(exchanges, str),
                               response_block_sizes=np.asarray(sizes, int),
                               response_block_rhs=np.asarray(nrhs, int),

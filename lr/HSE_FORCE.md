@@ -2,6 +2,14 @@
 
 `lr.hse_force.force_components(repo, work, libxc, nvirt=2, nroots=2)` 从一次 HSE06 基态计算返回激发能、Z 方程残差、各根的六项解析力、基态力和总激发态力。生产计算需要原子坐标、数值轨道、UPF、基态波函数及轨道能。局域离子势从 UPF 重建，短程 RI 的 $C,V,\partial C,\partial V$ 在内存生成。已用关闭 `out_mat_dh_vl` 和 `out_ri_cv` 的纯 `ksdft` 计算验证。[解析实现](src/hse_force.py) · [水分子验收](test/verify_hse_force.py)
 
+## 显式导数约化
+
+传入 `symmetry_derivatives=True` 或添加 `--symmetry-derivatives`。此选项默认关闭，需要 spglib。它只改变实 $\Gamma$ 点求力中的格点与 RI 显式导数收缩。Casida 和 Z 方程沿用原求解器。用 `--low-rank-exchange all` 可另行启用两条方程中的低秩交换。
+
+[各根的对称操作](src/force_symmetry.py)必须保持基态密度和有向跃迁矩阵 $P_X=c_o X c_v^{\mathsf T}$ 张成的直线。允许 $P_X$ 变号，因为交换项含两个相同的 $P_X$。在简并空间中，混合不同伙伴的操作被排除。这里返回选定向量的对角力，未求简并子空间分裂矩阵。
+
+[代表格点和交换键](../symbasis/README.md)分别处理移动基组力和交换力。含 Z 的弛豫密度若破坏上述对称性，仅涉及它的项改用完整网格或全部有向原子对。约化的交换导数在 CPU 上按低秩 RI 收缩。有多个相容操作时，未能约化的交换力也用同一低秩接口。使用 `--distributed` 时，按需在各进程还原完整的单个 AO 密度矩阵，格点场按所在分片传递。小体系建议先与默认路径比较总耗时。
+
 ## 运行
 
 按 [积分库安装说明](../ao/README.md#安装) 启用 RI，并安装 [pylri](../pybind11/README.md)。从 naolab 根目录运行，传入 `.` 读取仓库中的水分子模板和轨道。
@@ -22,6 +30,10 @@ run_dir=$(mktemp -d)
 返回的 `excitation_force` 是 $-\partial\Omega_s/\partial R$，`total_force` 是 $-\partial(E_0+\Omega_s)/\partial R$，两者单位 eV/Å。`--device cuda` 传给 pyabacus 的格点积分器和 pylri 的交换上下文，要求二者均已启用 GPU。FFT 当前使用 SciPy，TDA 对角化与 Z 线性方程使用 SciPy，半局域泛函调用启用 KXC 的 Libxc。显式构建两粒子矩阵的内存随 $(n_on_v)^2$ 增长。当前实现限实 $\Gamma$、闭壳层单重态、完整占据窗口及固定晶胞。
 
 默认用 LibRI。安装启用 LibGDLA 的 pylri 后，给上述命令加 `--exchange-backend gdla`，或给 `force_components` 传 `exchange_backend="gdla"`。两个后端都保留跃迁密度与松弛密度的不同收缩规则。[双密度接口、有限差分和性能对照](../pybind11/LIBGDLA.md)
+
+`force_components(..., low_rank_exchange="force")` 或 `--low-rank-exchange force` 用[同一组 RI 收缩](../ao/README.md#低秩-ri-交换)计算基态、跃迁和弛豫交换力。跃迁密度保留方向，弛豫密度与基态密度分别分解后做双线性收缩。默认 `off` 使用原生后端。
+
+`all` 还在 Casida 与 Z-vector 迭代中直接利用 $C_{\rm occ} X C_{\rm virt}^{T}$ 的因子。分布式计算按因子列分摊矩阵作用，按原子行分摊梯度。半变换和库仑矩阵在各进程复制。只求激发能时可用 `python -m lr.hybrid_tda` 的 `--low-rank-exchange all`。
 
 ### MPI 与 OpenMP
 

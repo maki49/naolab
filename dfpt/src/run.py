@@ -7,6 +7,7 @@ import numpy as np
 from scipy.constants import physical_constants
 
 from abacus_io import save_result
+from ao.low_rank import add_low_rank_argument
 from bloch import FourierGrid, k_partners, reduced_coordinate
 from symbasis.options import add_integral_arguments
 from .ground import GroundState
@@ -25,6 +26,8 @@ def _solve(ground, q, star, tol, force_step, max_cells, options):
         vertices.append(response.D)
         residuals.append((response.iterations, response.sternheimer_residual, response.dm_residual,
                           response.density_residual))
+    if wave.symmetry_derivatives and ground.alpha and wave.exchange.operations:
+        wave.symmetry_info["derivative_k_pairs"] = np.array([wave.exchange.pair_counts[d] for d in directions])
     return np.stack(columns, axis=1), np.asarray(vertices), np.asarray(residuals), wave.symmetry_info
 
 
@@ -35,11 +38,13 @@ def calculate(ground, q, **options):
 
 def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
                    gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False,
-                   symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
+                   symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None,
+                   symmetry_derivatives=False):
     """Yield one complete result per requested q, in order. Solve each star just once."""
-    symmetry = symmetry or symmetry_basis or symmetry_grid != "ao" or symmetry_exchange != "ao"
+    symmetry = symmetry or symmetry_basis or symmetry_derivatives or symmetry_grid != "ao" or symmetry_exchange != "ao"
     options = dict(real_gmres=real_gmres, symmetry_basis=symmetry_basis, symmetry_grid=symmetry_grid,
-                   symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib)
+                   symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib,
+                   low_rank_exchange=low_rank_exchange, symmetry_derivatives=symmetry_derivatives)
     points = np.asarray(points, float)
     if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
         raise ValueError("Supply a nonempty list of finite q triplets")
@@ -115,7 +120,10 @@ def main():
     parser.add_argument("--symmetry", action="store_true", help="Reduce scalar DFPT by crystal symmetry")
     parser.add_argument("--symmetry-basis", action="store_true",
                         help="Solve scalar screening in displacement irreps of the q little group")
+    parser.add_argument("--symmetry-derivatives", action="store_true",
+                        help="Reduce scalar grid and RI source derivatives and displaced forces")
     add_integral_arguments(parser)
+    add_low_rank_argument(parser)
     parser.add_argument("--complex-gmres", action="store_true", help="Force complex screening at self-inverse q")
     parser.add_argument("--libxc", help="Path to a Libxc shared library")
     parser.add_argument("--tol", type=float, default=1e-9)
@@ -126,9 +134,9 @@ def main():
     args = parser.parse_args()
     if args.case.is_file():
         with np.load(args.case, allow_pickle=False) as state:
-            ground = GroundState.from_scf(state, args.libxc)
+            ground = GroundState.from_scf(state, args.libxc, low_rank_exchange=args.low_rank_exchange)
     else:
-        ground = GroundState(args.case, args.libxc)
+        ground = GroundState(args.case, args.libxc, low_rank_exchange=args.low_rank_exchange)
     points = [args.q]
     if args.q_file:
         points = json.loads(args.q_file.read_text())
@@ -137,7 +145,7 @@ def main():
                              frequency_floor=args.frequency_floor, gamma_asr=not args.no_gamma_asr,
                              symmetry=args.symmetry, symmetry_basis=args.symmetry_basis,
                              symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
-                             symmetry_memory_mib=args.symmetry_memory_mib,
+                             symmetry_memory_mib=args.symmetry_memory_mib, symmetry_derivatives=args.symmetry_derivatives,
                              real_gmres=not args.complex_gmres)
     for i, result in enumerate(results):
         path = args.output/f"q{i}.npz" if args.q_file else args.output

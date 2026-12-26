@@ -1,7 +1,7 @@
 """Mesh-preserving space-group operations for LCAO self-consistency."""
 import numpy as np
 
-from symbasis.group import mesh_operations, stars
+from symbasis.group import mesh_operations, project_forces, stars
 
 
 def _operations(g, mode, fractional, tol):
@@ -127,10 +127,7 @@ class Symmetry:
         return (out/len(self.ops)).reshape(rho.shape)
 
     def forces(self, forces):
-        out = np.zeros_like(forces)
-        for op in self.ops:
-            out[op.perm] += forces @ op.q.T
-        return out/len(self.ops)
+        return project_forces(self.ops, forces)
 
     def bands(self, data, *, coefficients=False):
         """Use one operation per image to retain orthonormal eigenvectors."""

@@ -10,6 +10,7 @@ from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamm
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
 from ao import BlochIntegrals, PeriodicGrid, TwoCenter
+from ao.low_rank import check_mode
 from ao.ri import bvk_mesh, pbe0_fraction, ri_options
 from ao.spinor import spin_trace
 from xc.core import CoreCharge
@@ -18,7 +19,8 @@ from .fields import FourierGrid
 
 
 class GroundState:
-    def __init__(self, case, libxc=None):
+    def __init__(self, case, libxc=None, *, low_rank_exchange="off"):
+        self.low_rank_exchange = check_mode(low_rank_exchange)
         self.libxc = libxc
         if isinstance(case, SCFBands):
             self._from_memory(case)
@@ -27,9 +29,9 @@ class GroundState:
         self._build()
 
     @classmethod
-    def from_scf(cls, state, libxc=None):
+    def from_scf(cls, state, libxc=None, *, low_rank_exchange="off"):
         """Reuse full-band scalar, collinear or time-reversal invariant spinor SCF arrays."""
-        return cls(SCFBands(state), libxc)
+        return cls(SCFBands(state), libxc, low_rank_exchange=low_rank_exchange)
 
     def _from_memory(self, bands):
         if bands.nspin == 4 and np.max(abs(getattr(bands, "magnetization_density", 0.))) > 1e-8:
@@ -178,7 +180,10 @@ class GroundState:
             from .exchange import Fock
             self.period = bvk_mesh(self.k, self.weights)
             self.ri = ri_options(self.exchange_input, self.functional, self.auxiliary)
-            self.fock = Fock(self, self.lattice, self.sites, self.species, self.k).apply(self.channels[0].p)
+            exx = Fock(self, self.lattice, self.sites, self.species, self.k,
+                       low_rank_exchange=self.low_rank_exchange)
+            self.fock = exx.apply(self.channels[0].p, hermitian=True)
+            del exx
         self.xc = LocalXC(rho+core/self.nchannels, fft, self.functional, self.libxc,
                           response=True, alpha=self.alpha)
         common = ions.field.ravel() + fft.hartree(rho.sum(axis=0)).real

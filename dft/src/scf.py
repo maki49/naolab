@@ -8,6 +8,7 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential, cuda_availa
 
 from abacus_io import load_orbitals
 from ao import TwoCenter, core_matrices, vlocal
+from ao.low_rank import check_mode
 from ao.grid import BlochGridBlocks
 from bloch import FourierGrid
 from electrostatics import ion_energy
@@ -162,7 +163,7 @@ class _Orbitals:
 
 
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
-            exx_backend="libri", symmetry=None, exx_symmetry_realspace=None,
+            exx_backend="libri", low_rank_exchange="off", symmetry=None, exx_symmetry_realspace=None,
             initial_density=None, return_potential=False, symmetry_basis=False,
             symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
@@ -183,13 +184,17 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     matrices (exchange_potential_Ry) and the AO metric (overlap) at each k.
     forces overrides INPUT cal_force. A converged calculation then returns
     forces_Ry_per_bohr in atom order, without subtracting the mean force.
-    exx_backend selects LibRI or LibGDLA ("gdla") for exact exchange.
+    exx_backend selects LibRI or LibGDLA ("gdla") for native exchange.
+    low_rank_exchange="force" uses CPU density factors only at convergence.
+    "all" also applies exchange matrices on factors during SCF.
     symmetry overrides INPUT (-1 off, 0 time reversal, 1 space group).
     Set exx_symmetry_realspace=True with symmetry=1 to select native K(R) sectors.
     symmetry_basis uses the unitary little group inside each scalar representative.
     It selects symmetry=1 when no symmetry override is given.
     symmetry_grid ("table", "orbitals", "auto") and symmetry_exchange
     ("matrix", "ri", "ri-aux", "auto") imply symmetry_basis. Both default to "ao".
+    For forces, cached grids use representative points. The ri and ri-aux
+    modes retain local RI gradients to avoid a second fit at convergence.
     Auto modes use symmetry_memory_mib per rank for projected integrals.
     Only irreducible k points are solved. Returned arrays cover the input mesh.
     """
@@ -203,9 +208,12 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         if not available:
             raise RuntimeError("CUDA Gint must be available on every MPI rank")
     configure_device(comm, device)
+    check_mode(low_rank_exchange)
     options = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
     symmetry_basis = symmetry_basis or options.enabled
     g = System(case)
+    if low_rank_exchange == "all" and options.exchange not in ("ao", "ri"):
+        raise ValueError("Low-rank SCF matrix actions require symmetry_exchange=ao or ri")
     if options.require_exchange and not g.alpha:
         raise ValueError("Projected exchange needs a hybrid functional")
     if symmetry is not None:
@@ -228,7 +236,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")
     cached = orbitals.integrals
     projected = cached is not None and cached.kernel is not None
-    exchange = Fock(orbitals, exx_backend, device) if g.alpha and not projected else None
+    exchange = Fock(orbitals, exx_backend, device, low_rank_exchange) if g.alpha and not projected else None
     grid_mode = cached.grid.mode if orbitals.cached_grid else "ao"
     exchange_mode = (options.exchange if options.factorized else "matrix") if projected else "ao"
     if options.enabled and verbose and not comm.rank:
@@ -280,7 +288,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                                                 -np.sum(total_charge(out)*vh)-np.sum(out*xc.v)]))
         exx = 0.
         if g.alpha:
-            updated = cached.exchange(density.reduced) if projected else exchange.matrix(density.kdm)
+            updated = (cached.exchange(density.reduced, low_rank=low_rank_exchange == "all") if projected
+                       else exchange.matrix(density.kdm))
             exx = .5*expectation(updated, density.kdm, g.weights)
             if np.ndim(fock):
                 deband -= expectation(fock, density.kdm, g.weights)
@@ -306,9 +315,9 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     eig, occ = eig[..., :orbitals.nbands], occ[..., :orbitals.nbands]
     if converged and g.cal_force:
         force = ground_forces(orbitals, coeff, occ, eig, density, ionic, potential, xc.v, forms)
-        if g.alpha:
-            # Projected SCF still uses the fixed-AO derivatives, once at convergence.
-            derivatives = exchange if exchange is not None else Fock(orbitals, exx_backend, device)
+        if g.alpha and not (projected and cached.exchange_gradients):
+            # Matrix mode has released the fitted factors and uses the AO derivative.
+            derivatives = exchange if exchange is not None else Fock(orbitals, exx_backend, device, low_rank_exchange)
             force += derivatives.force(density.kdm)
         if sym:
             force = sym.forces(force)

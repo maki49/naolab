@@ -9,6 +9,7 @@ import numpy as np
 
 from dfpt.adapted import ResponseBlock, prepared_blocks
 from dfpt.ground import GroundState
+from dfpt.phonons import ForceResponse
 from dfpt.response import WaveVector
 from dfpt.run import calculate_many
 from dft import run_scf
@@ -90,6 +91,52 @@ class AdaptedScreening(unittest.TestCase):
             next(prepared_blocks(wave, wave.response_space.blocks([0])))
 
 
+@unittest.skipUnless(find_spec("spglib") and HYBRID, "needs spglib and periodic RI")
+class ExplicitDerivatives(unittest.TestCase):
+    def test_directed_k_pair_orbits_and_grid(self):
+        from symbasis.force_orbits import derivative_pairs, displacement_line
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            si_input(case, hybrid=True)
+            g = ground(case)
+        for q in ([0., 0., 0.], [.5, 0., 0.]):
+            ref = WaveVector(g, q)
+            wave = WaveVector(g, q, symmetry_derivatives=True)
+            expected = ref._basis_motion
+            with patch.object(g.grid, "basis_density", side_effect=AssertionError("full grid")):
+                for a, b in zip(wave._basis_motion, expected):
+                    np.testing.assert_allclose(a, b, atol=1.e-10, rtol=0.)
+            self.assertLess(wave.symmetry_info["derivative_grid_points"], np.prod(g.mesh))
+            for atom, axis in ((0, 0), (1, 2)):
+                original = ref.exchange.explicit(atom, axis)
+                with patch("dfpt.exchange.Fock.derivative", side_effect=AssertionError("supercell")):
+                    reduced = wave.exchange.explicit(atom, axis)
+                for a, b in zip(original, reduced):
+                    np.testing.assert_allclose(a, b, atol=2.e-11, rtol=0.)
+                line = tuple(displacement_line(wave.exchange.operations, wave.q, atom, axis))
+                pairs = list(derivative_pairs(line))
+                self.assertEqual(len(pairs), wave.exchange.pair_counts[atom, axis])
+                self.assertEqual(sum(n for _, _, n in pairs), len(g.k)**2)
+                self.assertLess(len(pairs), len(g.k)**2)
+
+    def test_complex_q_and_displaced_forces(self):
+        g = ground(ROOT/"dfpt/examples/h2-ddh")
+        for q in ([1/3, 0., 0.], [-1/3, 0., 0.]):
+            ref = WaveVector(g, q)
+            wave = WaveVector(g, q, symmetry_derivatives=True, low_rank_exchange="all")
+            x = ref.solve(0, 0)
+            expected = ForceResponse(ref).column(0, 0, x, .001)
+            with (patch("dfpt.exchange.Fock.derivative", side_effect=AssertionError("supercell")),
+                  patch("dfpt.phonons.fvl", side_effect=AssertionError("full grid")),
+                  patch("dfpt.exchange.Fock._operator", side_effect=AssertionError("native exchange"))):
+                y = wave.solve(0, 0)
+                compare(y, x)
+                actual = ForceResponse(wave).column(0, 0, y, .001)
+            np.testing.assert_allclose(actual, expected, atol=2.e-9, rtol=0.)
+            for a, b in zip(wave._basis_motion, ref._basis_motion):
+                np.testing.assert_allclose(a, b, atol=1.e-10, rtol=0.)
+
+
 @unittest.skipUnless(SYMMETRY and HYBRID, "needs stateid[symmetry] and periodic RI")
 class HybridScreening(unittest.TestCase):
     @classmethod
@@ -100,8 +147,11 @@ class HybridScreening(unittest.TestCase):
         points = [[1/3, 0., 0.], [-1/3, 0., 0.]]
         ref = list(calculate_many(self.g, points, symmetry=True, tol=1.e-10))
         result = list(calculate_many(self.g, points, symmetry_grid="auto",
-                                     symmetry_exchange="auto", tol=1.e-10))
+                                     symmetry_exchange="auto", symmetry_derivatives=True, tol=1.e-10))
         for a, b in zip(result, ref):
+            self.assertTrue(a["symmetry_derivatives"])
+            self.assertLess(a["derivative_grid_points"], np.prod(self.g.mesh))
+            self.assertTrue(np.all(a["derivative_k_pairs"] <= len(self.g.k)**2))
             self.assertEqual(set(a["symmetry_exchange"]), {"matrix"})
             self.assertEqual(set(a["symmetry_grid"]), {"table"})
             self.assertFalse(a["response_refinements"].any())
@@ -137,6 +187,14 @@ class HybridScreening(unittest.TestCase):
                     with patch.object(b, attr, None):
                         np.testing.assert_allclose(b.apply(wave, z), exact, atol=1.e-10, rtol=0.)
             self.assertGreater(max(dimensions), 1)
+
+    def test_low_rank_source_and_projected_screening(self):
+        q = [1/3, 0., 0.]
+        ref = WaveVector(self.g, q).solve(0, 0)
+        with patch("dfpt.exchange.Fock._operator", side_effect=AssertionError("native exchange")):
+            wave = WaveVector(self.g, q, symmetry_exchange="ri", low_rank_exchange="all")
+            compare(wave.solve(0, 0), ref)
+        self.assertEqual(set(wave.symmetry_info["symmetry_exchange"]), {"ri"})
 
     def test_complex_q_reuses_supercell_fit(self):
         wave = WaveVector(self.g, [1/3, 0., 0.], symmetry_grid="table", symmetry_exchange="matrix")
@@ -182,7 +240,7 @@ class HybridScreening(unittest.TestCase):
     def test_exchange_budget(self):
         # Simulate RI factors which are too large even for the smallest block.
         q = [1/3, 0., 0.]
-        with patch("dfpt.adapted.PairProducts.from_blocks", return_value=None):
+        with patch("ao.products.PairProducts.from_blocks", return_value=None):
             wave = WaveVector(self.g, q, symmetry_exchange="auto", symmetry_grid="table")
             for b in prepared_blocks(wave, wave.response_space.blocks([0, 1, 2])):
                 self.assertIsNone(b.exchange_matrix)

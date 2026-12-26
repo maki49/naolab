@@ -1,6 +1,7 @@
 """Ground-state and finite-q exchange on a Gamma-centred BvK mesh."""
 import numpy as np
 
+from ao.low_rank import exchange_matrix, factor_density, matrix_pairs
 from ao.ri import atom_rows, bvk_mesh, fit_periodic, ri_options
 
 
@@ -75,6 +76,17 @@ class PeriodicExchange:
                                              self.options, thresholds, self.comm, max_bytes)
             self.window = window
         return self.products
+
+    def low_rank(self, x, partner, occ, virt, max_bytes):
+        """Primitive-cell exchange on X^T (electron rows, hole columns)."""
+        products = self.pair_products(occ, virt, max_bytes)
+        if products is None or products.nbytes > max_bytes:
+            raise MemoryError("RI half transforms exceed symmetry_memory_mib")
+        nk, no, nv = x.shape
+        factors = factor_density(x.swapaxes(-1, -2), hermitian=False)
+        h = exchange_matrix(products, factors, partner=partner, holes=slice(0, no),
+                            electrons=slice(no, no+nv), pairs=matrix_pairs(nk, self.comm))
+        return h.swapaxes(-1, -2)
 
     def cell_repeat(self, partner):
         delta = self.indices[partner[0]] - self.indices[0]

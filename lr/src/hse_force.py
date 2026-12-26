@@ -1,14 +1,16 @@
 """Real-Gamma closed-shell HSE06 TDA Z-vector forces from ground-state orbitals and UPFs."""
 import argparse
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 
 from abacus_io import load_orbitals, read_gamma_wavefunctions, read_stru, read_upf_header
-from ao import density as ao_density, fvl
+from ao import density as ao_density
+from ao.low_rank import add_low_rank_argument
 from electrostatics import ion_force
+from lr.force_symmetry import GammaDerivatives
 from lr.domain import grid_derivatives
+from lr.gamma_exchange import transition_field
 from lr.hybrid_tda import WaterTDA
 from lr.lda_force import BOHR_ANG, RY_EV, ForceResult
 from lr.parallel import get_comm, map_tasks, root_call
@@ -50,14 +52,16 @@ class SemilocalForce:
 
 
 def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cpu', comm=None, distributed=False,
-                     exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative"):
+                     exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative",
+                     low_rank_exchange="off", symmetry_derivatives=False):
     """Return ground, excitation-energy and total forces in eV/Å; ground-state force is unshifted."""
     from pyabacus.ModuleGint import LocalIonicPotential
 
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed,
-                      exchange_device=exchange_device, exchange_backend=exchange_backend)
+                      exchange_device=exchange_device, exchange_backend=exchange_backend,
+                      low_rank_exchange=low_rank_exchange)
     comm = system.comm
     if system.kernel != 'hse':
         raise ValueError('An HSE06 closed-shell Gamma ground state is required')
@@ -95,19 +99,27 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
     local = SemilocalForce(system, rho, libxc)
     ionic = LocalIonicPotential(system.lattice, system.positions, system.species, domain.mesh, upf,
                                 float(system.input['ecutrho']), pseudo_rcut=float(system.input['pseudo_rcut']), fft=domain)
-    exx = system.exchange('memory', derivatives=True)
+    geometry = (system.lattice, system.positions, system.species, system.orbital_files)
+    derivatives = GammaDerivatives(domain, grid, offsets, gs_dm, geometry=geometry if symmetry_derivatives else None)
+    exx = system.exchange('memory', derivatives=True, symmetry_derivatives=len(derivatives.operations) > 1)
+    vgs = ionic.field + local.gs_potential
 
-    def mo_exchange(dm):
-        return domain.sum(cr.T @ exx.apply_exchange(dm) @ cc)
+    def exchange_force(left, right, operations):
+        if operations:
+            return exx.exchange_force(left, right, operations=operations)
+        return exx.exchange_force(left, right)
+
+    def mo_exchange(dm, x=None):
+        k = (exx.apply_exchange(dm) if x is None else
+             transition_field(exx, dm, c[:, :no], x, c[:, no:]))
+        return domain.sum(cr.T @ k @ cc)
 
     def mo(pot):
         return domain.project(grid, pot, c, c)
 
-    basis_force = partial(fvl, grid, offsets=offsets)
-
     def frozen_force(dm, rho_dm):
         force = -domain.sum(np.einsum('axij,ij->ax', dcore, dm))
-        return force + basis_force(ionic.field, dm) + ionic.force(rho_dm)
+        return force + ionic.force(rho_dm)
 
     gaps = (eps[None, no:] - eps[:no, None]).ravel()
 
@@ -117,7 +129,7 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
     if z_solver == "iterative":
         def hessian(x):
             dm = cr[:, :no] @ x.reshape(no, nv) @ cc[:, no:].T
-            hx = mo_exchange(dm)
+            hx = mo_exchange(dm, x.reshape(no, nv))
             local_h = mo(local.gs_response(ao_density(grid, dm)))
             return gaps*x + (4*local_h + alpha*(hx+hx.T))[:no, no:].ravel()
     else:
@@ -159,7 +171,7 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
         t[no:, no:] = x.T@x
         b_trans = 2*system.local_potential(rx)
         b_third = local.third(rx)
-        q = mo_exchange(dm_x)
+        q = mo_exchange(dm_x, x)
         # delta(P:H[P]) / delta(U) includes variations of both orbital indices of directed P.
         g_trans = mo(b_trans) @ ((p+p.T)/2) + alpha*(q@p.T + q.T@p)
 
@@ -188,20 +200,23 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
         residual = np.max(abs(g-g.T))
         dm = cr@t@cc.T
         edm = cr@((g+g.T)/4)@cc.T
+        (trans_ops, _, rel_ops, _), (transition, third, moving, response) = derivatives.forces(
+            [(b_third, gs_dm), (vgs, dm), (vh, gs_dm)], transition=(b_trans, cr @ ((p+p.T)/2) @ cc.T, dm_x))
         terms = {
-            'transition': basis_force(b_trans, cr @ ((p+p.T)/2) @ cc.T),
-            'third_derivative': basis_force(b_third, gs_dm),
-            'relaxed': frozen_force(dm, ao_density(grid, dm, symmetric=True)) + basis_force(local.gs_potential, dm) + basis_force(vh, gs_dm),
+            'transition': transition,
+            'third_derivative': third,
+            'relaxed': frozen_force(dm, ao_density(grid, dm, symmetric=True)) + moving + response,
             'overlap': domain.sum(np.einsum('axij,ij->ax', ds, edm)),
-            'exchange_transition': alpha*exx.exchange_force(dm_x, dm_x),
-            'exchange_relaxed': alpha/2*exx.exchange_force(dm, gs_dm),
+            'exchange_transition': alpha*exchange_force(dm_x, dm_x, trans_ops),
+            'exchange_relaxed': alpha/2*exchange_force(dm, gs_dm, rel_ops),
         }
         return residual, terms
 
     def ground_force():
         ewald = ion_force(system.lattice, system.positions, np.array(charges)[system.species])
-        force = frozen_force(gs_dm, rho_raw) + basis_force(local.gs_potential, gs_dm) + ewald
-        return force + (domain.sum(np.einsum('axij,ij->ax', ds, (cr*(eps*occ))@cc.T)) + alpha/4*exx.exchange_force(gs_dm, gs_dm))
+        (operations,), (moving,) = derivatives.forces([(vgs, gs_dm)])
+        force = frozen_force(gs_dm, rho_raw) + moving + ewald
+        return force + (domain.sum(np.einsum('axij,ij->ax', ds, (cr*(eps*occ))@cc.T)) + alpha/4*exchange_force(gs_dm, gs_dm, operations))
 
     states = ([excited_state(i) for i in range(nroots)] if distributed else map_tasks(comm, nroots, excited_state))
     ground = ground_force() if distributed else root_call(comm, ground_force)
@@ -222,14 +237,19 @@ if __name__ == '__main__':
     cli.add_argument("--exchange-device", choices=("cpu", "cuda"), help="exchange device (defaults to --device)")
     cli.add_argument("--exchange-backend", choices=("libri", "gdla"), default="libri")
     cli.add_argument("--distributed", action="store_true")
+    cli.add_argument("--symmetry-derivatives", action="store_true",
+                     help="Reduce explicit force contractions in the stabilizer of each selected root")
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--z-solver", choices=SOLVERS, default="iterative")
+    add_low_rank_argument(cli)
     args = cli.parse_args()
     comm = get_comm()
     result = force_components(args.repo, args.work, args.libxc, nvirt=args.nvirt, nroots=args.nroots,
                               device=args.device, comm=comm, distributed=args.distributed,
                               exchange_device=args.exchange_device, exchange_backend=args.exchange_backend,
-                              casida_solver=args.casida_solver, z_solver=args.z_solver)
+                              symmetry_derivatives=args.symmetry_derivatives,
+                              casida_solver=args.casida_solver, z_solver=args.z_solver,
+                              low_rank_exchange=args.low_rank_exchange)
     if comm.rank == 0:
         for i, (omega, zerr) in enumerate(zip(result.energies, result.z_residuals)):
             print(f'State {i+1}    {omega:.10f} Ry    Z residual {zerr:.2e} Ry')

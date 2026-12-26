@@ -79,9 +79,6 @@ class Density:
             else:
                 if orbitals.cached_grid:
                     rho = orbitals.integrals.density(self.reduced)
-                    if g.cal_force:
-                        # ground_forces consumes this only for the converged iterate.
-                        self.blocks = map(pack, (dm,))
                 else:
                     rho = contract(dm)
                 ne = g.weights @ f.sum(axis=1)

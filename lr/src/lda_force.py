@@ -2,7 +2,6 @@
 
 import argparse
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -10,10 +9,11 @@ from pyabacus.ModuleGint import LocalIonicPotential
 
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh,
                        read_gamma_wavefunctions, read_input, read_stru, read_upf_header)
-from ao import density as ao_density, fvl, two_center_derivatives
+from ao import density as ao_density
 from electrostatics import ion_force
 from xc import derivatives_lda
 
+from lr.force_symmetry import GammaDerivatives
 from lr.domain import GridDomain, grid_derivatives
 from lr.solvers import SOLVERS, casida_roots, solve_z
 from lr.parallel import get_comm, map_tasks, root_call
@@ -39,7 +39,7 @@ class ForceResult:
         return self.ground_force + self.excitation_force
 
 
-def load_case(repo, work, check_two_center=False, *, comm=None, distributed=False):
+def load_case(repo, work, check_two_center=False, *, comm=None, distributed=False, with_geometry=False):
     comm = get_comm(comm)
     inp = read_input(work / 'INPUT')
     out = work / ('OUT.' + inp.get('suffix', 'ABACUS'))
@@ -87,22 +87,24 @@ def load_case(repo, work, check_two_center=False, *, comm=None, distributed=Fals
         from lr.test.water_reference import check_ao_derivatives
         check_ao_derivatives(out, c.shape, dt, dvnl, grid, distributed)
     ewald = root_call(comm, lambda: ion_force(lattice, sites, np.array(valence)[species]))
-    return fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic
+    result = fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic
+    return (*result, (lattice, sites, species, orbitals)) if with_geometry else result
 
 
 def force_components(repo, work, libxc=None, *, check_two_center=False, comm=None, distributed=False,
-                     casida_solver="iterative", z_solver="iterative"):
+                     casida_solver="iterative", z_solver="iterative", symmetry_derivatives=False):
     """Compute Gamma LDA forces collectively and return all roots on each rank."""
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     comm = get_comm(comm)
-    fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic = load_case(
-        repo, work, check_two_center, comm=comm, distributed=distributed)
+    fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic, geometry = load_case(
+        repo, work, check_two_center, comm=comm, distributed=distributed, with_geometry=True)
     domain = GridDomain(mesh, comm if distributed else None)
     nmo = c.shape[1]
     nv = nmo - nocc
     cr, cc = domain.ao_axes(grid, c)
     gs_dm = (cr * occ) @ cc.T
+    derivatives = GammaDerivatives(domain, grid, offsets, gs_dm, geometry=geometry if symmetry_derivatives else None)
     rho_dm = ao_density(grid, gs_dm, symmetric=True)
     rho0 = rho_dm * (occ.sum() / (grid.grid_weight * domain.sum(rho_dm.sum())))
     vxc, fxc, gxc = derivatives_lda(rho0, libxc)
@@ -116,8 +118,6 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
 
     def mo(potential):
         return domain.project(grid, potential, c, c)
-
-    basis_force = partial(fvl, grid, offsets=offsets)
 
     gaps = (eps[None, nocc:] - eps[:nocc, None]).ravel()
 
@@ -200,17 +200,19 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
         g, kh = orbital_gradient(t)
         residual = np.max(abs(g-g.T))
         dm_rel = cr @ t @ cc.T
-        transition = basis_force(b_trans, dm_trans)
-        third_derivative = basis_force(b_third, gs_dm)
+        directed = cr[:, :nocc] @ x @ cc[:, nocc:].T if symmetry_derivatives else None
+        _, (transition, third_derivative, moving, response) = derivatives.forces(
+            [(b_third, gs_dm), (vgs, dm_rel), (kh, gs_dm)], transition=(b_trans, dm_trans, directed))
         core_force = ionic.force(ao_density(grid, dm_rel, symmetric=True)) - domain.sum(np.einsum('auij,ij->au', dcore, dm_rel))
-        relaxed = core_force + basis_force(vgs, dm_rel) + basis_force(kh, gs_dm)
+        relaxed = core_force + moving + response
         # C' = C U with U + U^T = -C^T S' C leaves the metric multiplier below.
         edm = cr @ ((g+g.T)/4) @ cc.T
         overlap = domain.sum(np.einsum('auij,ij->au', ds, edm))
         return (transition, third_derivative, relaxed, overlap), residual
 
     def ground_force():
-        gs_force = ewald + ionic.force(rho_dm) - domain.sum(np.einsum('auij,ij->au', dcore, gs_dm)) + basis_force(vgs, gs_dm)
+        _, (moving,) = derivatives.forces([(vgs, gs_dm)])
+        gs_force = ewald + ionic.force(rho_dm) - domain.sum(np.einsum('auij,ij->au', dcore, gs_dm)) + moving
         gs_edm = (cr * (eps*occ)) @ cc.T
         return gs_force + domain.sum(np.einsum('auij,ij->au', ds, gs_edm))
 
@@ -228,11 +230,14 @@ if __name__ == '__main__':
     cli.add_argument('work', type=Path)
     cli.add_argument('--libxc', type=Path)
     cli.add_argument("--distributed", action="store_true")
+    cli.add_argument("--symmetry-derivatives", action="store_true",
+                     help="Reduce explicit force contractions in the stabilizer of each selected root")
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--z-solver", choices=SOLVERS, default="iterative")
     args = cli.parse_args()
     comm = get_comm()
     result = force_components(args.repo, args.work, args.libxc, comm=comm, distributed=args.distributed,
+                              symmetry_derivatives=args.symmetry_derivatives,
                               casida_solver=args.casida_solver, z_solver=args.z_solver)
     if comm.rank != 0:
         raise SystemExit(0)

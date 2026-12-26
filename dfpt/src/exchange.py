@@ -1,8 +1,13 @@
 """Closed-shell, static full-range Fock response in a commensurate cell."""
+from functools import cached_property
+
 import numpy as np
 
 from ao import fold_blocks
+from ao.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
+from ao.products import PairProducts
 from ao.ri import bvk_mesh, density_blocks, fit_periodic
+from symbasis.force_orbits import BondOrbits, derivative_pairs, displacement_line, project_derivative, ri_operations
 from .phonons import Supercell
 from .symmetry import cell_operations
 
@@ -14,7 +19,7 @@ def _screen(blocks, threshold):
 
 class Fock:
     """Unweighted, spin-summed P(k) in, alpha K[P/2] in Ry out."""
-    def __init__(self, g, lattice, sites, species, k, *, derivatives=False):
+    def __init__(self, g, lattice, sites, species, k, *, derivatives=False, low_rank_exchange="off"):
         self.alpha, self.lattice, self.sites, self.k = g.alpha, lattice, sites, k
         self.offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in species])
         self.period = bvk_mesh(k, np.full(len(k), 1/len(k)))
@@ -26,10 +31,24 @@ class Fock:
         ct, vt = float(inp["exx_c_threshold"]), float(inp["exx_v_threshold"])
         self.c = _screen(cs, ct)
         self.v = _screen(vs, vt)
-        self.ri = self._operator(self.c, self.v)
+        self.low_rank = low_rank_exchange
         if derivatives:
+            self.screened = any((ct, vt, float(inp.get("exx_c_grad_threshold", ct)),
+                                 float(inp.get("exx_v_grad_threshold", vt))))
             self.dc = [_screen(d, float(inp.get("exx_c_grad_threshold", ct))) for d in dc]
             self.dv = [_screen(d, float(inp.get("exx_v_grad_threshold", vt))) for d in dv]
+
+    @cached_property
+    def ri(self):
+        return self._operator(self.c, self.v)
+
+    def _blocks(self, gradients=None):
+        return RIBlocks(self.period, self.k, np.diff(self.offsets), self.c, self.v,
+                        gradients, auxiliary=self.auxiliary)
+
+    @cached_property
+    def products(self):
+        return self._blocks().products()
 
     def _operator(self, c, v, *, sectors=None):
         from pylri import PeriodicRIExchange
@@ -44,8 +63,10 @@ class Fock:
     def _contract(self, ri, blocks):
         return self.alpha*fold_blocks(ri.apply_exchange(blocks), self.lattice, self.k, self.offsets)
 
-    def apply(self, p):
+    def apply(self, p, *, hermitian=False):
         # GMRES probes are complex and need not obey Hermiticity or time reversal.
+        if self.low_rank == "all":
+            return .5*self.alpha*exchange_matrix(self.products, factor_density(p, hermitian=hermitian))
         d = self._density(p)
         h = self._contract(self.ri, {k: x.real for k, x in d.items()})
         if any(x.imag.any() for x in d.values()):
@@ -58,19 +79,32 @@ class Fock:
             raise ValueError("Static PBE0 DFPT needs a time-reversal invariant real-space density")
         return {key: x.real for key, x in d.items()}
 
-    def force(self, p):
+    def force(self, p, *, operations=()):
+        bonds = BondOrbits(operations, self.screened)
+        if self.low_rank != "off" or bonds.weights is not None:
+            # The displaced geometry and density are used once. Keep only
+            # the signed range of P+h*dP, without projecting onto the GS group.
+            force = self._blocks((self.dc, self.dv)).force(p, bonds=bonds.weights)
+            return .25*self.alpha*bonds.restore(force)
         self.ri.set_derivatives(self.dc, self.dv)
         return 2*self.alpha*self.ri.exchange_force(self._real_density(p))
 
     def derivative(self, p, u, axis):
         """Exact directional derivative at fixed P, for a real displacement."""
-        d = self._real_density(p)
-
         def tangent(gradient):
             return {(i, j, r): (u[j]-u[i])*x for (i, j, r), x in gradient[axis].items()
                     if u[j] != u[i]}
 
         dc, dv = tangent(self.dc), tangent(self.dv)
+        if self.low_rank == "all":
+            # A directional derivative need not contain on-site C blocks.
+            # Keep the auxiliary layout of the unperturbed operator.
+            products = self.products
+            aux = [s.stop-s.start for s in products.aux]
+            deriv = PairProducts(self.period, self.k, np.diff(self.offsets), aux, None,
+                                 dc, dv, None, None)
+            return .5*self.alpha*exchange_matrix(products, factor_density(p), tangent=deriv)
+        d = self._real_density(p)
         result = np.zeros_like(p, dtype=complex)
         # The contraction is quadratic in C and linear in V. Polarization
         # gives both dC terms exactly, without a displacement step or refit.
@@ -158,16 +192,41 @@ class ExchangeResponse(Supercell):
         indices = np.rint(g.period*wave.q).astype(int)
         super().__init__(g, g.period//np.gcd(g.period, indices))
         self.partner = wave.partner
-        self.exx = Fock(g, self.lattice, self.sites, self.species, self.super_k, derivatives=True)
+        self.exx = Fock(g, self.lattice, self.sites, self.species, self.super_k, derivatives=True,
+                         low_rank_exchange=wave.low_rank_exchange)
         # Supercell.fold includes the supercell k weight. LibRI takes unweighted P.
-        self.p = len(self.super_k)*self.fold(g.p, np.arange(len(g.k)))
+        self.operations = ri_operations(wave.derivative_operations, self.exx.screened)
+        self.pair_counts = {}
+        self.q = wave.q
+        if not self.operations:
+            self.p = len(self.super_k)*self.fold(g.p, np.arange(len(g.k)))
         self.cosine = np.cos(2*np.pi*(self.cells @ wave.q))
         self.scale = 1 if np.all(self.repeat <= 2) else 2
         self.dual = np.linalg.solve(g.ints.s, g.fock)
 
     def induced(self, dp):
+        if self.exx.low_rank == "all":
+            # Keep the directed (k+q,k) density in the primitive cell. Folding
+            # every GMRES probe would multiply both AO dimensions by Ncell.
+            f = factor_density(dp, hermitian=False)
+            return .5*self.exx.alpha*exchange_matrix(self._ao_products, f, partner=self.partner)
         p = len(self.super_k)*self.fold(dp, self.partner)
         return self.unfold(self.exx.apply(p), self.partner)
+
+    @cached_property
+    def _ao_products(self):
+        if len(self.cells) == 1:
+            return self.exx.products
+        return self.primitive_products(None, np.inf)
+
+    def primitive_products(self, frame, max_bytes):
+        """Reuse the screened supercell fit for AO or KS screening at any q."""
+        g = self.g
+        labels = self.exx.auxiliary
+        return PairProducts.from_blocks(
+            g.period, g.k, np.diff(g.ints.offsets), frame,
+            self.primitive_blocks(self.exx.c), self.primitive_blocks(self.exx.v),
+            max_bytes, auxiliary=None if labels is None else labels[:len(g.sites)])
 
     def primitive_blocks(self, blocks):
         """View the first primitive rows of a screened C or V on the full BvK mesh."""
@@ -184,6 +243,8 @@ class ExchangeResponse(Supercell):
 
     def real_induced(self, dp):
         """For real-space GMRES only. The folded single-spin input is real by construction."""
+        if self.exx.low_rank == "all":
+            return self.induced(dp)
         p = len(self.super_k)*self.fold(dp, self.partner)
         h = self.exx._contract(self.exx.ri, self.exx._real_density(p))
         return self.unfold(h, self.partner)
@@ -211,12 +272,59 @@ class ExchangeResponse(Supercell):
 
         return apply
 
+    def _directional_products(self, atom, axis, component):
+        """Real or imaginary part of the derivative of each folded primitive block."""
+        g = self.g
+        def directional(grad):
+            out = {}
+            for key, block in self.primitive_blocks(grad[axis]).items():
+                i, j, r = key
+                if i != atom and j != atom:
+                    continue
+                # A periodic copy of atom i need not move with i at nonzero q.
+                delta = (np.exp(2j*np.pi*(self.q @ r)) if j == atom else 0.) - (i == atom)
+                weight = component(delta)
+                if abs(weight) > 1.e-14:
+                    out[key] = weight*block
+            return out
+
+        dc, dv = directional(self.exx.dc), directional(self.exx.dv)
+        if dc or dv:
+            aux = [s.stop-s.start for s in self._ao_products.aux]
+            return PairProducts(g.period, g.k, np.diff(g.ints.offsets), aux, None, dc, dv, None, None)
+
+    def _primitive_derivative(self, atom, axis):
+        """Explicit unit-displacement derivative on the primitive k-pair orbits."""
+        g = self.g
+        line = tuple(displacement_line(self.operations, self.q, atom, axis))
+        # P = 2 O O^H. Its spin degeneracy cancels the 1/2 in the Fock action.
+        factors = [Factors(c, np.ones(g.no)) for c in g.o]
+        partial = np.zeros_like(g.p, dtype=complex)
+        partner = None if np.max(abs(self.q)) < 1.e-12 else self.partner
+        # Count ordered orbits by Burnside's lemma without storing the pair list.
+        indices = np.arange(len(g.k))
+        fixed = [np.count_nonzero(op.targets == indices) for op, _ in line]
+        self.pair_counts[atom, axis] = sum(n*n for n in fixed)//len(line)
+        components = [(np.real, 1.)]
+        if np.max(abs(2*self.q-np.rint(2*self.q))) > 1.e-10:
+            components.append((np.imag, 1j))
+        for component, scale in components:
+            tangent = self._directional_products(atom, axis, component)
+            if tangent is not None:
+                partial += scale*exchange_matrix(self._ao_products, factors, tangent=tangent,
+                                                 partner=partner, pairs=derivative_pairs(line))
+                del tangent
+        return g.alpha*project_derivative(line, g.k, self.q, partial)
+
     def explicit(self, atom, axis):
         """Moving-AO derivative and external-leg motion of the projected Fock operator."""
         g, K = self.g, self.partner
-        u = np.zeros((len(self.cells), len(g.sites)))
-        u[:, atom] = self.cosine
-        total = self.scale*self.unfold(self.exx.derivative(self.p, u.ravel(), axis), K)
+        if self.operations:
+            total = self._primitive_derivative(atom, axis)
+        else:
+            u = np.zeros((len(self.cells), len(g.sites)))
+            u[:, atom] = self.cosine
+            total = self.scale*self.unfold(self.exx.derivative(self.p, u.ravel(), axis), K)
         # The finite-basis operator is Phi S^-1 F S^-1 Phi^H. Remove the
         # bra and ket derivatives from dF only for the fixed-orbital vertex.
         mask = g.ints.atoms == atom
