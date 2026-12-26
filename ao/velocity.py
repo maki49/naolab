@@ -22,9 +22,10 @@ def semilocal_velocity(tables, lattice, sites, species, kpoints, *, position_tab
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
     v = np.zeros((nk, 3, nao, nao), complex)
+    stab = tables.s  # Collective first access, including ranks without pairs.
     for u, w, args in _ao_blocks(tables.basis, lattice, sites, species, kpoints, channels, slices,
                                  rank=rank, size=size):
-        _, ds = bloch_block(tables.s, *args)
+        _, ds = bloch_block(stab, *args)
         v[:, :, u, w] = 1j*ds
 
     pos = position_tables or tables
@@ -105,6 +106,9 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True,
     if derivatives:
         ds = np.zeros((nk, 3, nao, nao), complex)
         dh = np.zeros((nk, 3, dim, dim), complex)
+    # Prepare the same tables on all ranks before partitioning the centres.
+    stab, ttab = tables.s, tables.t
+    btab = tables.b if any(map(len, tables.projector_channels)) else None
     for j in range(rank, len(species), size):
         jt = species[j]
         ket = tables.projector_channels[jt]
@@ -117,9 +121,9 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True,
             reach = tables.basis.rcut_max(it)
             shifts, dr = image_displacements(lattice, delta, reach + tables.basis.rcut_max(jt))
             phase = _phases(lattice, kpoints, shifts, derivatives)
-            overlap, _ = tables.s.calculate_batch(channels[i], channels[j], dr)
+            overlap, _ = stab.calculate_batch(channels[i], channels[j], dr)
             s[:, u, w], grad_s = _fold(overlap, *phase)
-            kinetic, _ = tables.t.calculate_batch(channels[i], channels[j], dr)
+            kinetic, _ = ttab.calculate_batch(channels[i], channels[j], dr)
             t, dt = _fold(kinetic, *phase)
             h[:, u, w] += t
             if tables.spinor:
@@ -131,7 +135,7 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True,
                     dh[:, :, nao:, nao:][:, :, u, w] += dt
             if len(ket):
                 shifts, dr = image_displacements(lattice, delta, reach + tables.beta.rcut_max(jt))
-                values, _ = tables.b.calculate_batch(channels[i], ket, dr)
+                values, _ = btab.calculate_batch(channels[i], ket, dr)
                 b[:, u], grad_b = _fold(values, *_phases(lattice, kpoints, shifts, derivatives))
                 if derivatives:
                     db[:, :, u] = grad_b

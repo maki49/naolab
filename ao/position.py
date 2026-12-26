@@ -1,10 +1,7 @@
 """Position integrals with the reference bra in cell zero, in Bohr."""
-from functools import cached_property
-
 import numpy as np
 
 from periodic.images import image_displacements
-from .two_center import _table
 
 
 class PositionIntegrals:
@@ -12,13 +9,13 @@ class PositionIntegrals:
     def __init__(self, tables):
         self.tables = tables
 
-    @cached_property
+    @property
     def orbital(self):
-        return _table(self.tables.basis, self.tables.basis, "S", self.tables._mesh, with_first_moment=True)
+        return self.tables._integral("r", self.tables.basis, with_first_moment=True)
 
-    @cached_property
+    @property
     def projector(self):
-        return _table(self.tables.basis, self.tables.beta, "S", self.tables._mesh, with_first_moment=True)
+        return self.tables._integral("r_beta", self.tables.beta, with_first_moment=True)
 
     def pairs(self, lattice, sites, species, *, projectors=False, rank=0, size=1):
         """Yield i, j, image shifts, overlaps and Cartesian moments, batched over ket images."""

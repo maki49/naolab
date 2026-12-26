@@ -1,5 +1,5 @@
 """Native two-center integrals in the ABACUS cell-phase convention, with positions in Bohr."""
-from functools import cached_property
+from weakref import finalize
 
 import numpy as np
 
@@ -28,10 +28,22 @@ def _table(bra, ket, operator, mesh, **options):
     return table
 
 
+def _close_tables(cache):
+    for table in cache.values():
+        table.close()
+    cache.clear()
+
+
 class TwoCenter:
-    """Resample the supplied basis once, then tabulate S, T and AO–beta on first use."""
-    def __init__(self, basis, upf=None, *, spinor=False):
-        from pyabacus.ModuleNAO import RadialCollection
+    """With comm, first access to each shared table and close() are collective."""
+    def __init__(self, basis, upf=None, *, spinor=False, comm=None):
+        from pyabacus.ModuleNAO import RadialCollection, shared_tables_available
+
+        self._comm = comm if shared_tables_available and comm is not None and comm.size > 1 else None
+        self._cache = {}
+        if self._comm is not None:
+            # Release long-lived QED tables before mpi4py finalizes MPI.
+            finalize(self, _close_tables, self._cache)
 
         self.basis = basis
         self.spinor = spinor
@@ -47,7 +59,7 @@ class TwoCenter:
         self.projector_channels = [self.beta.orbital_indices(it) for it in range(len(self.info))]
 
     @classmethod
-    def for_position(cls, basis, upf=None, *, lcao_ecut, lcao_dk=.01, lcao_dr=.01):
+    def for_position(cls, basis, upf=None, *, lcao_ecut, lcao_dk=.01, lcao_dr=.01, comm=None):
         """Use a fresh basis with the extended k mesh of ABACUS PosOpBasis.
 
         Both the first moment and its origin correction use this quadrature.
@@ -55,7 +67,7 @@ class TwoCenter:
         """
         if min(lcao_ecut, lcao_dk, lcao_dr) <= 0:
             raise ValueError("Position integral mesh parameters must be positive")
-        tables = cls(basis, upf)
+        tables = cls(basis, upf, comm=comm)
         kmax = (2 if lcao_ecut < 20 else 1)*np.sqrt(lcao_ecut)
         nk = 4*((int(kmax/lcao_dk)+4) | 1) + 1
         for radial in (tables.basis, tables.beta):
@@ -65,29 +77,43 @@ class TwoCenter:
         tables._mesh = (nr, (nr-1)*lcao_dr)
         return tables
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        _close_tables(self._cache)
+
+    def _integral(self, name, ket, op="S", **options):
+        if name not in self._cache:
+            self._cache[name] = _table(self.basis, ket, op, self._mesh, comm=self._comm, **options)
+        return self._cache[name]
+
     def plane_wave_table(self, magnitude, lmax):
         """Retain only the last radial table, shared by all directions of a shell."""
         key = (magnitude, lmax)
-        if getattr(self, "_wave_key", None) != key:
-            self._wave_table = _table(self.basis, self.basis, "S", self._mesh, plane_wave=key)
-            self._wave_key = key
-        return self._wave_table
+        if "wave" in self._cache and self._wave_key != key:
+            self._cache.pop("wave").close()
+        self._wave_key = key
+        return self._integral("wave", self.basis, plane_wave=key)
 
-    @cached_property
+    @property
     def s(self):
-        return _table(self.basis, self.basis, "S", self._mesh)
+        return self._integral("s", self.basis)
 
-    @cached_property
+    @property
     def t(self):
-        return _table(self.basis, self.basis, "T", self._mesh)
+        return self._integral("t", self.basis, "T")
 
-    @cached_property
+    @property
     def b(self):
         if self.beta is None:
             raise ValueError("AO–projector integrals require UPFs")
-        return _table(self.basis, self.beta, "S", self._mesh)
+        return self._integral("b", self.beta)
 
-    @cached_property
+    @property
     def position(self):
         from .position import PositionIntegrals
         return PositionIntegrals(self)

@@ -46,6 +46,10 @@ HF、HSE 和 PBE0 等需要在内存生成 RI 积分的计算还需 MPI、cereal
 
 ## 位置与速度矩阵
 
+LR 速度和 QED 平面波积分在 MPI 下向 `TwoCenter` 传入 `comm`。启用 `PYABACUS_RI` 或 `PYABACUS_MPI` 的构建按节点共享径向积分和样条导数，其余构建使用进程私有表。各进程按相同顺序首次访问、换表和释放，可用 `with TwoCenter(...) as tables` 管理生命周期。单进程调用和只在根进程建表的 SCF 不需要传入通信域。
+
+位置和动量按有向原子对分工。含非局域赝势的乘积按投影子中心分工，先在同一进程收齐该中心的所有 AO 行，再相乘。给 AO 接口传入 `rank` 和 `size` 时返回局部贡献，LR 在投影到 KS 轨道前求和一次。
+
 [位置积分](position.py)沿用 pyabacus 的双中心重叠表。把以 bra 为原点的 $r_\alpha\phi_{lm}$ 分到 $l\pm1$ 两组径向通道，方向余弦系数按角动量缓存，最后加上 $\tau_{i\alpha}S_{ij}(R)$。若 bra 也平移到 $L$ 胞，需在相对平移 $R-L$ 的结果上再加 $L_\alpha S_{ij}(R-L)$，其中 $L_\alpha$ 取笛卡尔分量。普通 `TwoCenter` 可直接使用。对照 `out_mat_r` 时，用独立的一份径向轨道建立 `TwoCenter.for_position(basis, upf, lcao_ecut=...)`，复现原生位置表的加密动量网格。[H₂O 与碳的逐块对照](test/verify_position.py)
 
 [速度矩阵](velocity.py)提供两条路径。`semilocal_velocity` 计算动量及非局域赝势对易子。`full_velocity` 在非正交基中组合 $H,S,\partial_k H,\partial_k S,r$，可包含精确交换。由基态选择方法、投影到 KS 轨道和写出 LibRPA 文件见 [LR 速度矩阵](../lr-mbpt/README.md#velocity-matrices)。

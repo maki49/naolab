@@ -147,7 +147,7 @@ class PeriodicOrbitals(ScalarOrbitals):
     @cached_property
     def plane_wave_tables(self):
         """Use a separate, extended radial mesh without changing the grid orbitals."""
-        return TwoCenter.for_position(load_orbitals(self.orbital_files),
+        return TwoCenter.for_position(load_orbitals(self.orbital_files), comm=self.comm,
                                       lcao_ecut=float(self.input["lcao_ecut"]),
                                       lcao_dk=float(self.input["lcao_dk"]),
                                       lcao_dr=float(self.input["lcao_dr"]))

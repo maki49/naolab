@@ -86,16 +86,17 @@ def ao_velocity(g, method="auto", *, libxc=None):
     if method not in ("semilocal", "full"):
         raise ValueError("Select auto, semilocal or full velocity")
     inp = g.input
-    tables = TwoCenter(load_orbitals(g.orbital_files), g.upf if method == "full" else None)
+    tables = TwoCenter(load_orbitals(g.orbital_files), g.upf if method == "full" else None, comm=g.comm)
     pos = TwoCenter.for_position(load_orbitals(g.orbital_files), g.upf if method == "semilocal" else None,
                                  lcao_ecut=float(inp["lcao_ecut"]), lcao_dk=float(inp["lcao_dk"]),
-                                 lcao_dr=float(inp["lcao_dr"]))
+                                 lcao_dr=float(inp["lcao_dr"]), comm=g.comm)
     args = g.lattice, g.sites, g.species, g.k
     partition = dict(rank=g.comm.rank, size=g.comm.size)
-    if method == "semilocal":
-        return g.domain.sum(semilocal_velocity(tables, *args, position_tables=pos, **partition))
-    position = g.domain.sum(position_matrices(pos, *args, **partition))
-    return full_velocity(*hamiltonian(g, tables, libxc=libxc), position)
+    with tables, pos:
+        if method == "semilocal":
+            return g.domain.sum(semilocal_velocity(tables, *args, position_tables=pos, **partition))
+        position = g.domain.sum(position_matrices(pos, *args, **partition))
+        return full_velocity(*hamiltonian(g, tables, libxc=libxc), position)
 
 
 def ks_velocity(g, method="auto", *, libxc=None):
