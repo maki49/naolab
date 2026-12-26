@@ -2,7 +2,7 @@
 
 Python tools for numerical atomic orbitals, ground-state DFT and response calculations.
 
-- [Atomic orbital integrals](ao/README.md) for overlap, kinetic energy, pseudopotentials, position, densities and forces with [pyabacus-int](pyabacus-int).
+- [Atomic orbital integrals](ao/README.md) for overlap, kinetic energy, pseudopotentials, position, densities and forces with [pyabacus-int](https://github.com/maki49/pyabacus-int).
 - [Ground-state DFT](dft/README.md) for LDA, PBE, HF, PBE0 and HSE energies and analytic forces from ABACUS inputs. Supports collinear and noncollinear magnetism, [spin–orbit coupling](dft/examples/si-soc), multiple k points, [magnetic symmetry and real-space exchange reduction](dft/SYMMETRY.md), MPI, OpenMP and optional CUDA grid integrals. [Scope and priorities](dft/ROADMAP.md)
 - [Linear-response TDDFT](lr-mbpt/README.md) for singlet and spin-conserving excitations at zero and finite momentum, exciton symmetry and analytic excited-state forces.
 - [G₀W₀ and static BSE](lr-mbpt/BSE.md) for scalar and two-component SOC states, with pyabacus RI integrals, LibRPA, LibBSE and finite-momentum excitons.
