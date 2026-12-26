@@ -3,8 +3,8 @@ import argparse
 from pathlib import Path
 
 from abacus_io import save_result
-from ao.low_rank import add_low_rank_argument
-from lr.parallel import get_comm
+from linalg.parallel import get_comm
+from ri.options import add_low_rank_argument
 from symbasis.options import add_integral_arguments
 from . import run_scf
 

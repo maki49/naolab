@@ -181,7 +181,7 @@ def prepared_blocks(wave, blocks):
         return
     orbits = psi = None
     if options.grid != "ao":
-        from lr.domain import GridDomain
+        from periodic.domain import GridDomain
         orbits = GridOrbits(GridDomain(g.mesh), wave.response_space.operations, wave.q)
     storage = [(0, 0) if orbits is None else orbits.storage(len(g.k), g.c.shape[-1], b)
                for b in blocks]

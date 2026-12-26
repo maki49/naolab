@@ -9,14 +9,15 @@ from pyabacus.ModuleGint import LocalIonicPotential
 from abacus_io import read_input, read_stru
 from ao.spinor import spin_diagonal
 from ao.test.sampled import project_field, sample_bloch
-from ao.two_center import bloch_block, image_phases
-from bloch import FourierGrid
+from ao.two_center import bloch_block
+from periodic.bloch import FourierGrid
+from periodic.images import image_phases
+from xc.core import CoreCharge
+from xc.fields import SpinorXC
+from dft import run_scf
 from dfpt.ground import GroundState
 from dfpt.phonons import ForceResponse
 from dfpt.response import WaveVector
-from dft import run_scf
-from xc.core import CoreCharge
-from xc.fields import SpinorXC
 
 
 EXAMPLE = Path(__file__).resolve().parents[1]/"examples/si-soc"

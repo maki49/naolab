@@ -14,7 +14,7 @@ if find_spec("pylri.mbpt") is not None:
 else:
     mbpt = None
 
-CASE = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+CASE = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
 
 
 def variant_model(*, mesh=None, dimer_pair=False, nbands=None):

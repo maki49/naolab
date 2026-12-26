@@ -58,7 +58,7 @@ def check(roots, data, second, direct):
 
 
 def main():
-    case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+    case = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
     state = run_scf(case, project_vxc=True)
     gw = GWScreening(state)
     qp = gw.g0w0()["qp"]

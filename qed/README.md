@@ -1,11 +1,11 @@
 # 激子极化激元
 
-`qed` 连接 [LR-TDA](../lr/FINITE_Q_TDA.md) 的标量闭壳层单重态与腔模。两条路线都用 Hartree 原子单位。`TDARoots.energies_ry`、`FiniteQTDA.gaps` 和 `apply` 保留仓库的 Ry 约定，在模块内部转成 Ha。
+`qed` 连接 [LR-TDA](../lr-mbpt/FINITE_Q_TDA.md) 的标量闭壳层单重态与腔模。两条路线都用 Hartree 原子单位。`TDARoots.energies_ry`、`FiniteQTDA.gaps` 和 `apply` 保留仓库的 Ry 约定，在模块内部转成 Ha。
 
 | 入口 | 计算内容 |
 |---|---|
 | [`optical_pairs`、`plane_wave_kinetic`](src/vertices.py) | 同 $k$ 吸收偶极和电流，跨 $k$ 发射算符的动能项 |
-| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 调用 [LR 的裸激子投影](../lr/src/excitons.py)，把发射动量 $q$ 转为传递动量 $-q$，处理偏振及 $A^2$ 的基态密度背景 |
+| [`exciton_m`、`finite_m`、`density_m`](src/excitons.py) | 调用 [LR 的裸激子投影](../lr-mbpt/src/excitons.py)，把发射动量 $q$ 转为传递动量 $-q$，处理偏振及 $A^2$ 的基态密度背景 |
 | [`polariton_h`、`plane_wave_h`](src/fock.py) | 含反旋转项和局域 $A^2$ 项的稠密直积基哈密顿量 |
 | [`casida_action`、`dense_casida`](src/casida.py) | 联合电子与光子响应的矩阵向量乘和稠密求解 |
 
@@ -30,7 +30,7 @@ def spectrum(g, omega, a0, *, ncells, nexc, nph):
 
 - `nexc` 为保留的裸激子根数。第 0 行是电子基态，每个激子只含一对电子和空穴。`nph` 为允许的最大光子数。矩阵按光子数分块，维数为 $(N_{\rm exc}+1)(N_{\rm ph}+1)$。`C[n, gamma, I]` 是联合态 $I$ 在 $|U_n;\gamma\rangle$ 上的系数。
 - `ncells` 为量子化面积中的物理原胞数，独立于积分网格密度。基态与激子之间的矩阵元含 $\sqrt{N_{\rm cells}}$，激子间的散射没有这个因子。`a0` 是同一量子化体积中的实单光子矢势幅度。`ne` 是该模型的总电子数，含跃迁窗口外的占据带。
-- $M$ 乘光子产生算符，$M^\dagger$ 乘湮灭算符，均未乘 `a0`。投影扣除基态电流，适用于无平衡电流的体系。`exciton_m` 默认调用 [`ks_velocity`](../lr/src/velocity.py)，可传入 `velocity=...` 复用同一轨道基的速度。内存 SCF 的位置积分默认取 `lcao_ecut=ecutrho/4`、`lcao_dk=lcao_dr=0.01`，特殊网格可在 `g.input` 中指定。
+- $M$ 乘光子产生算符，$M^\dagger$ 乘湮灭算符，均未乘 `a0`。投影扣除基态电流，适用于无平衡电流的体系。`exciton_m` 默认调用 [`ks_velocity`](../lr-mbpt/src/velocity.py)，可传入 `velocity=...` 复用同一轨道基的速度。内存 SCF 的位置积分默认取 `lcao_ecut=ecutrho/4`、`lcao_dk=lcao_dr=0.01`，特殊网格可在 `g.input` 中指定。
 
 ## 多模与有限动量
 

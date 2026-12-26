@@ -5,7 +5,7 @@ For displaced and excited states transport each contribution separately.
 """
 import numpy as np
 
-from ao.low_rank import Factors, exchange_force
+from ri.low_rank import Factors, exchange_force, factor_density
 from .force_orbits import bond_weights
 from .group import pair_orbits
 
@@ -189,8 +189,6 @@ def symmetric_grid_forces(orbits, operations, grid, kpoints, weights, terms):
     character(g) times the inverse polar/atom action. Keep the actual field
     at x even if numerical XC cutoffs break the symmetry of the potential.
     """
-    from ao.low_rank import factor_density
-
     fields = np.column_stack([np.asarray(v, float).ravel()*sign[orbits.move] for v, _, sign in terms])
     pulled = orbits.by_move(fields)
     del fields

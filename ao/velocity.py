@@ -3,8 +3,9 @@ from itertools import groupby
 
 import numpy as np
 
-from .two_center import _ao_blocks, _atom_slices, _images, bloch_block
+from periodic.images import image_displacements
 from .spinor import spin_diagonal
+from .two_center import _ao_blocks, _atom_slices, bloch_block
 
 
 def _adjoint(a):
@@ -112,7 +113,7 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True)
             u, w = slices[i], slices[j]
             delta = sites[j] - sites[i]
             reach = tables.basis.rcut_max(it)
-            shifts, dr = _images(lattice, delta, reach + tables.basis.rcut_max(jt))
+            shifts, dr = image_displacements(lattice, delta, reach + tables.basis.rcut_max(jt))
             phase = _phases(lattice, kpoints, shifts, derivatives)
             overlap, _ = tables.s.calculate_batch(channels[i], channels[j], dr)
             s[:, u, w], grad_s = _fold(overlap, *phase)
@@ -127,7 +128,7 @@ def core_matrices(tables, lattice, sites, species, kpoints, *, derivatives=True)
                 if tables.spinor:
                     dh[:, :, nao:, nao:][:, :, u, w] += dt
             if len(ket):
-                shifts, dr = _images(lattice, delta, reach + tables.beta.rcut_max(jt))
+                shifts, dr = image_displacements(lattice, delta, reach + tables.beta.rcut_max(jt))
                 values, _ = tables.b.calculate_batch(channels[i], ket, dr)
                 b[:, u], grad_b = _fold(values, *_phases(lattice, kpoints, shifts, derivatives))
                 if derivatives:

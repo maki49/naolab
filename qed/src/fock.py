@@ -5,7 +5,7 @@ from operator import index
 
 import numpy as np
 
-from lr.excitons import same_q
+from periodic.mesh import same_q
 from .excitons import _basis, density_m
 from .vertices import _vector, _velocity
 

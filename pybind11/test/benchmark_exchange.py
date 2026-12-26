@@ -9,7 +9,7 @@ from mpi4py import MPI
 from pyabacus.ModuleRI import generate_ri_integrals
 from pylri import RIExchange, gdla_compiled
 from abacus_io import read_gamma_wavefunctions
-from lr.parallel import root_call
+from linalg.parallel import root_call
 from lr.test.check_ri_integrals import reference_case
 
 

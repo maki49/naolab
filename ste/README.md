@@ -12,10 +12,11 @@ import numpy as np
 from dft import run_scf
 from dfpt.ground import GroundState
 from dfpt.run import calculate
-from lr.finite_q import FiniteQTDA, PeriodicOrbitals
+from lr.finite_q import FiniteQTDA
+from lr.periodic_orbitals import PeriodicOrbitals
 from ste import from_dfpt, carrier_densities, displacements_bohr
 
-state = run_scf("lr/examples/bse_h2")
+state = run_scf("lr-mbpt/examples/bse_h2")
 g = PeriodicOrbitals.from_scf(state)
 ground = GroundState.from_scf(state)
 roots = [FiniteQTDA(g, Q).solve(3) for Q in g.k]
@@ -33,15 +34,15 @@ gs, excited = model.energy_surface(s.b, scales, nroots=2)
 
 [投影入口](src/projection.py)逐个读取 `calculate` 结果，按裸根的 $Q$ 顺序重新排列 $q$。两套动量使用同一个等权、加法封闭网格。每个 $Q$ 的根数相同，$k$ 网格须在所有动量平移下封闭。各动量共用一份 `PeriodicOrbitals`、相同的带窗口和一份 SCF 波函数。程序可检查网格、能量和几何，跨计算的轨道相位及简并子空间仍需调用方对齐。
 
-[lr.excitons](../lr/src/excitons.py) 将单电子算符从 $k\to k+q$ 投影到 $Q\to Q+q$。导带散射减去价带散射，保留复振幅。共线自旋守恒时按各通道的带窗口收缩后相加。`g_Ry` 已含零点振幅，TDA 振幅已含积分权重。`valid_mode` 为假的模在模型里以零频、零耦合占位。正频模能量由 `2*np.sqrt(omega2_au)` 转成 Ry。
+[lr.excitons](../lr-mbpt/src/excitons.py) 将单电子算符从 $k\to k+q$ 投影到 $Q\to Q+q$。导带散射减去价带散射，保留复振幅。共线自旋守恒时按各通道的带窗口收缩后相加。`g_Ry` 已含零点振幅，TDA 振幅已含积分权重。`valid_mode` 为假的模在模型里以零频、零耦合占位。正频模能量由 `2*np.sqrt(omega2_au)` 转成 Ry。
 
-使用 [GW–BSE](../lr/BSE.md) 时，将上例从 `state` 到 `roots` 的部分换成下面的代码。`ExcitonSector.from_bse` 选取最低若干根并将 Ha 转为 Ry。要求全带窗口的共振 TDA，不能直接丢弃完整 BSE 的 $Y$ 振幅。各 $Q$ 应选择同一自旋多重度。
+使用 [GW–BSE](../lr-mbpt/BSE.md) 时，将上例从 `state` 到 `roots` 的部分换成下面的代码。`ExcitonSector.from_bse` 选取最低若干根并将 Ha 转为 Ry。要求全带窗口的共振 TDA，不能直接丢弃完整 BSE 的 $Y$ 振幅。各 $Q$ 应选择同一自旋多重度。
 
 ```python
 from lr.bse import GWScreening
 from lr.excitons import ExcitonSector
 
-state = run_scf("lr/examples/bse_h2", project_vxc=True)
+state = run_scf("lr-mbpt/examples/bse_h2", project_vxc=True)
 g = PeriodicOrbitals.from_scf(state)
 ground = GroundState.from_scf(state)
 gw = GWScreening(state)

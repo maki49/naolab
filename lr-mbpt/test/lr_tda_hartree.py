@@ -1,0 +1,95 @@
+"""Replay the closed-shell Gamma water TDA example using pyabacus, NumPy FFTs and SciPy."""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+from abacus_io import cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions, read_input, read_stru
+
+from ao.domain import GammaGridDomain
+from linalg.parallel import get_comm, root_call
+from xc import derivatives_lda
+from lr.solvers import casida_roots
+
+
+def lda_kernel(density, libxc_path):
+    """Unpolarized Slater exchange and Perdew-Zunger correlation, in Hartree units."""
+    return derivatives_lda(density, libxc_path, order=2, density_threshold=None)[1]
+
+
+def run(repo, work, libxc_path, *, comm=None, distributed=False):
+    comm = get_comm(comm)
+    suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
+    output = work / f"OUT.{suffix}"
+    inp = read_input(output / "INPUT.info")
+    kernel = inp["xc_kernel"].lower()
+    if (kernel not in ("rpa", "lda") or inp["gamma_only"] != "1" or inp["nspin"] != "1"
+            or inp["lr_target_spin"] != "singlet" or int(inp["nocc"]) != -1):
+        raise ValueError("Use the real Gamma water singlet example with xc_kernel rpa or lda and the full occupied window")
+    structure = read_stru(work / "STRU")
+    lattice, sites, species = cell_geometry(structure)
+    basis = load_orbitals([repo / "tests/PP_ORB" / el["orb_file"] for el in structure["species"]])
+    mesh = read_charge_mesh((output / "running_scf.log").read_text())
+    domain = GammaGridDomain(mesh, comm if distributed else None)
+    grid = domain.integrator(lattice, sites, species, basis, block_size=int(inp["nb2d"]) or 8)
+    c, eps, occupations = read_gamma_wavefunctions(output / "wf_nao.txt")
+    nocc = np.count_nonzero(occupations > 1.)
+    nvirt = int(inp["nvirt"])
+    np.testing.assert_allclose(occupations[:nocc], 2., atol=1e-8)
+    np.testing.assert_allclose(occupations[nocc:], 0., atol=1e-8)
+    if c.shape[0] != grid.nao or nvirt <= 0 or nocc + nvirt > c.shape[1]:
+        raise ValueError("AO layout or transition window does not match the wavefunctions")
+    occ = c[:, :nocc]
+    virt = c[:, nocc:nocc + nvirt]
+    gaps = eps[None, nocc:nocc + nvirt] - eps[:nocc, None]
+
+    miller = domain.miller()
+    reciprocal = 2 * np.pi * np.linalg.inv(lattice).T
+    g2 = np.sum((miller @ reciprocal)**2, axis=-1)
+    mask = (g2 > 0.) & (g2 <= float(inp["ecutrho"]))
+    coulomb = np.zeros_like(g2)
+    coulomb[mask] = 16 * np.pi / g2[mask]  # 4π times 2 for Ry and 2 for singlet
+    fxc = None
+    if kernel == "lda":
+        row, col = domain.ao_axes(grid, occ)
+        rho0 = grid.density(2 * row @ col.T, symmetric=True)
+        ne_grid = grid.grid_weight * domain.sum(rho0.sum())
+        if comm.rank == 0:
+            print(f"Grid-integrated ground-state density before normalization: {ne_grid:.10f}")
+        rho0 *= occupations.sum() / ne_grid
+        fxc = lda_kernel(rho0, libxc_path)
+
+    def apply(x):
+        amplitude = x.reshape(nocc, nvirt)
+        density = domain.orbital_density(grid, occ, amplitude, virt)
+        potential = domain.ifftn(coulomb * domain.fftn(density)).real
+        if fxc is not None:
+            potential += 4 * fxc * density  # spin factor 2 and Hartree to Ry
+        return (gaps * amplitude + domain.project(grid, potential, occ, virt)).ravel()
+
+    count = int(inp["lr_nstates"])
+    roots, _, residuals = casida_roots(apply, gaps, count, 1e-12, comm=comm, independent=not distributed)
+
+    ng = 1 + domain.sum(mask.sum())
+
+    def verify_roots():
+        spectrum = (output / "trans_analysis_singlet_tda.dat").read_text().splitlines()
+        header = next(i for i, row in enumerate(spectrum) if "Excitation Energy" in row)
+        reference = np.loadtxt(spectrum[header + 2:header + 2 + count], usecols=1, ndmin=1)
+        print(f"{kernel.upper()}, {nocc} × {nvirt}, {mesh}, {ng} G-vectors including zero")
+        for i, (omega, abacus, residual) in enumerate(zip(roots, reference, residuals), 1):
+            print(f"Root {i}: Python {omega:.9f} Ry, ABACUS {abacus:.6f} Ry, residual {residual:.2e} Ry")
+        np.testing.assert_allclose(roots, reference, atol=5e-7, rtol=0.)
+        np.testing.assert_array_less(residuals, 1e-10)
+
+    root_call(comm, verify_roots)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", type=Path, help="root containing tests/PP_ORB (use . from naolab)")
+    parser.add_argument("work", type=Path, help="water calculation directory containing INPUT, STRU and OUT.<suffix>")
+    parser.add_argument("--libxc", type=Path, help="libxc.so used by ABACUS, for xc_kernel lda")
+    parser.add_argument("--distributed", action="store_true")
+    args = parser.parse_args()
+    run(args.repo, args.work, args.libxc, distributed=args.distributed)

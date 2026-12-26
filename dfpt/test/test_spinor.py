@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class SpinorTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.scalar = run_scf(ROOT/"lr/examples/bse_h2")
+        cls.scalar = run_scf(ROOT/"lr-mbpt/examples/bse_h2")
         c = cls.scalar["coefficients"]
         nk, nao, nb = c.shape
         # Give every spin-degenerate band its own complex spin frame.

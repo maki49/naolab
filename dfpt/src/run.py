@@ -7,8 +7,9 @@ import numpy as np
 from scipy.constants import physical_constants
 
 from abacus_io import save_result
-from ao.low_rank import add_low_rank_argument
-from bloch import FourierGrid, k_partners, reduced_coordinate
+from periodic.bloch import FourierGrid
+from periodic.mesh import k_partners, reduced_coordinate
+from ri.options import add_low_rank_argument
 from symbasis.options import add_integral_arguments
 from .ground import GroundState
 from .phonons import ForceResponse, force_repeat, phonon_modes

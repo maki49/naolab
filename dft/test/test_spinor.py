@@ -6,11 +6,11 @@ import unittest
 import numpy as np
 
 from ao.spinor import angular_projector
-from bloch import FourierGrid
+from periodic.bloch import FourierGrid
+from xc.fields import SpinorXC
 from dft import run_scf
 from dft.src.inputs import System
 from dft.test.verify_scf import prepare
-from xc.fields import SpinorXC
 
 
 class SpinorTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 """One-electron optical vertices. Emission takes k to [k-q]."""
 import numpy as np
 
-from bloch import k_partners
+from periodic.mesh import k_partners
 
 
 def _vector(value, name, *, real=False):

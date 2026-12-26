@@ -3,7 +3,8 @@ from operator import index
 
 import numpy as np
 
-from lr.excitons import ExcitonBasis, ExcitonSector, same_q
+from periodic.mesh import same_q
+from lr.excitons import ExcitonBasis, ExcitonSector
 from .vertices import _singlet, _vector, _velocity, density_vertex
 
 

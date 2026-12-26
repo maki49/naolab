@@ -3,7 +3,8 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from lr.excitons import ExcitonBasis, same_q
+from periodic.mesh import same_q
+from lr.excitons import ExcitonBasis
 from .solver import STEModel
 
 

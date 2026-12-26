@@ -7,7 +7,7 @@ from scipy import sparse
 from scipy.linalg import block_diag
 
 from ao.harmonics import rotation
-from ao.products import CoulombGrid
+from ri.products import CoulombGrid
 from .basis import intertwiners
 from .factorized import FactorizedExchange, add_factors
 from .group import little_group, pair_orbits

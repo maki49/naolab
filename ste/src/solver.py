@@ -5,7 +5,7 @@ from operator import index
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, eigh
 
-from bloch import k_partners
+from periodic.mesh import k_partners
 
 
 def _real(values, name):

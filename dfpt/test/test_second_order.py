@@ -16,7 +16,7 @@ from dft import run_scf
 class SecondOrderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+        case = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
         cls.g = GroundState.from_scf(run_scf(case))
 
     def test_tiled_basis_motion(self):

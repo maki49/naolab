@@ -9,7 +9,7 @@ import numpy as np
 from abacus_io import (native_tables, read_complex_matrix, read_cube, read_gamma_wavefunctions,
                        read_input, read_k_wavefunctions, read_stru, save_result)
 from ao.test.sampled import project_field, sample_bloch
-from bloch import translations
+from periodic.images import translations
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.run import calculate

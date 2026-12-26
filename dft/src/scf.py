@@ -8,17 +8,17 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential, cuda_availa
 
 from abacus_io import load_orbitals
 from ao import TwoCenter, core_matrices, vlocal
-from ao.low_rank import check_mode
 from ao.grid import BlochGridBlocks
-from bloch import FourierGrid
-from electrostatics import ion_energy
 from linalg import hermitian_eigenpairs
-from lr.domain import GridDomain
-from lr.parallel import configure_device, get_comm, map_tasks, root_call
+from linalg.parallel import configure_device, get_comm, map_tasks, root_call
+from periodic.bloch import FourierGrid
+from periodic.domain import GridDomain
+from periodic.ewald import ion_energy
+from ri.options import check_mode
 from symbasis.options import Integrals
 from symbasis.orbitals import orbital_blocks, orthogonalizer
-from xc.fields import LocalXC, SpinorXC
 from xc.core import CoreCharge
+from xc.fields import LocalXC, SpinorXC
 from .adapted import prepare_integrals
 from .density import Density, normalize, total_charge
 from .exchange import Fock, expectation

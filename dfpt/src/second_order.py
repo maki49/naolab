@@ -10,9 +10,10 @@ import numpy as np
 from scipy.constants import angstrom, physical_constants
 
 from abacus_io import read_upf_header, save_result
-from ao.low_rank import add_low_rank_argument
-from ao.two_center import bloch_block, image_phases
-from bloch import k_partners
+from ao.two_center import bloch_block
+from periodic.images import image_phases
+from periodic.mesh import k_partners
+from ri.options import add_low_rank_argument
 from dft import run_scf
 from .ground import GroundState
 from .phonons import Supercell, inverse_sqrt_mass

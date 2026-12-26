@@ -6,10 +6,11 @@ import unittest
 import numpy as np
 
 from ao.test.sampled import sample_bloch
-from bloch import k_partners
+from periodic.mesh import k_partners
 from dft import run_scf
 from dft.test.verify_scf import prepare
-from lr.finite_q import FiniteQTDA, PeriodicOrbitals
+from lr.finite_q import FiniteQTDA
+from lr.periodic_orbitals import PeriodicOrbitals
 from lr.velocity import ks_velocity
 from qed import (PlaneWaveMode, dense_casida, density_m, density_vertex, exciton_m, finite_m,
                  optical_pairs, plane_wave_h, plane_wave_kinetic, polariton_h)

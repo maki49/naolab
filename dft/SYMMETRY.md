@@ -137,7 +137,7 @@ p_{r\sigma}=\sqrt{\frac{\omega_r}{d_\sigma}}
 \qquad M=\sum_{r\sigma}m_{r\sigma}^2 .
 $$
 
-[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
+[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr-mbpt/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
 
 $$
 \begin{aligned}

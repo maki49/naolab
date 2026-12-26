@@ -10,13 +10,14 @@ from pylri import PeriodicRIExchange, gdla_compiled
 
 from abacus_io import load_orbitals
 from ao import fold_blocks
-from ao.ri import atom_rows, density_blocks, fit_periodic, product_mesh
+from periodic.domain import GridDomain
+from periodic.mesh import product_mesh
+from ri.integrals import atom_rows, density_blocks, fit_periodic
 from dft import run_scf
 from dft.src.exchange_stars import ExchangeStars
 from dft.src.inputs import System
 from dft.src.symmetry import Symmetry
 from dft.test.verify_scf import ROOT, prepare
-from lr.domain import GridDomain
 
 
 def sample(comm, size, basis_name, libxc=None):

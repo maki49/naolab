@@ -2,8 +2,9 @@
 import numpy as np
 
 from ao import fold_blocks
-from ao.low_rank import RIBlocks, exchange_force, exchange_matrix, factor_density, matrix_pairs
-from ao.ri import atom_rows, density_blocks, fit_periodic, product_mesh
+from periodic.mesh import product_mesh
+from ri.integrals import atom_rows, density_blocks, fit_periodic
+from ri.low_rank import RIBlocks, exchange_force, exchange_matrix, factor_density, matrix_pairs
 from .density import pauli_components
 from .exchange_stars import ExchangeStars
 

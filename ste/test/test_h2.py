@@ -7,20 +7,21 @@ from unittest.mock import patch
 import numpy as np
 
 from ao.test.sampled import sample_psi
-from bloch import k_partners
+from periodic.mesh import k_partners
+from dft import run_scf
 from dfpt.ground import GroundState
 from dfpt.run import calculate
 from dfpt.second_order import FiniteDisplacements, calculate as two_phonon
-from dft import run_scf
 from lr.excitons import ExcitonSector
-from lr.finite_q import FiniteQTDA, PeriodicOrbitals
+from lr.finite_q import FiniteQTDA
+from lr.periodic_orbitals import PeriodicOrbitals
 from ste import carrier_densities, displacements_bohr, from_dfpt
 
 
 class HydrogenTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        case = Path(__file__).resolve().parents[2]/"lr/examples/bse_h2"
+        case = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
         cls.state = run_scf(case, project_vxc=True)
         cls.g = PeriodicOrbitals.from_scf(cls.state)
         ground = cls.ground = GroundState.from_scf(cls.state)

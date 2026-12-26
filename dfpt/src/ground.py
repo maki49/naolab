@@ -10,12 +10,12 @@ from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamm
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru, read_upf_header)
 from abacus_io.scf import SCFBands
 from ao import BlochIntegrals, PeriodicGrid, TwoCenter
-from ao.low_rank import check_mode
-from ao.ri import bvk_mesh, pbe0_fraction, ri_options
 from ao.spinor import spin_trace
+from periodic.bloch import FourierGrid
+from periodic.mesh import bvk_mesh, same_q
+from ri.options import check_mode, pbe0_fraction, ri_options
 from xc.core import CoreCharge
 from xc.fields import LocalXC
-from .fields import FourierGrid
 
 
 class GroundState:
@@ -123,8 +123,7 @@ class GroundState:
         """Check the occupied projector, independent of Kramers-pair gauge and SCF metadata."""
         n = p.shape[-1]//2
         for k, point in enumerate(self.k):
-            delta = self.k + point
-            hits = np.flatnonzero(np.max(abs(delta-np.rint(delta)), axis=1) < 3e-8)
+            hits = np.flatnonzero(same_q(self.k, -point))
             if len(hits) != 1 or abs(self.weights[k]-self.weights[hits[0]]) > 1e-10:
                 raise ValueError("Spinor DFPT requires one equally weighted -k partner for each k")
             # Theta = i sigma_y K in the real spatial AO basis.

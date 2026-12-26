@@ -200,7 +200,7 @@ class HybridScreening(unittest.TestCase):
         wave = WaveVector(self.g, [1/3, 0., 0.], symmetry_grid="table", symmetry_exchange="matrix")
         space = wave.response_space
         exchange = wave.exchange
-        with (patch("ao.products.fit_periodic", side_effect=AssertionError),
+        with (patch("ri.products.fit_periodic", side_effect=AssertionError),
               patch("dfpt.exchange.fit_periodic", side_effect=AssertionError)):
             for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
                 z = np.arange(b.size)+1j*np.arange(b.size)[::-1]
@@ -225,7 +225,7 @@ class HybridScreening(unittest.TestCase):
         q = [1/3, 0., 0.]
         wave = WaveVector(self.g, q, symmetry_grid="table", symmetry_exchange=mode)
         space = wave.response_space
-        with patch("ao.products.PairProducts.direct", side_effect=AssertionError):
+        with patch("ri.products.PairProducts.direct", side_effect=AssertionError):
             for b in prepared_blocks(wave, space.blocks([0, 1, 2])):
                 z = np.arange(b.size)+1j*np.arange(b.size)[::-1]
                 dp = space.unpack(b.expand(z))
@@ -240,7 +240,7 @@ class HybridScreening(unittest.TestCase):
     def test_exchange_budget(self):
         # Simulate RI factors which are too large even for the smallest block.
         q = [1/3, 0., 0.]
-        with patch("ao.products.PairProducts.from_blocks", return_value=None):
+        with patch("ri.products.PairProducts.from_blocks", return_value=None):
             wave = WaveVector(self.g, q, symmetry_exchange="auto", symmetry_grid="table")
             for b in prepared_blocks(wave, wave.response_space.blocks([0, 1, 2])):
                 self.assertIsNone(b.exchange_matrix)

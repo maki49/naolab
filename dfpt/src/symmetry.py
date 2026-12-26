@@ -3,12 +3,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from periodic.mesh import same_q
 from symbasis.group import orbital_map, scalar_operations
 
 
 def _same(q, p):
-    delta = q-p
-    return np.max(abs(delta-np.rint(delta))) < 1e-8
+    return same_q(q, p, tol=1e-8)
 
 
 def image_q(op, q):
@@ -169,8 +169,7 @@ def displaced_operations(wave, cell, atom, axis, dp):
         if action.character != 1:
             continue
         op = action.primitive
-        delta = (k @ np.linalg.inv(action.w))[:, None, :] - k
-        matches = np.max(abs(delta-np.rint(delta)), axis=2) < 1.e-8
+        matches = _same((k @ np.linalg.inv(action.w))[:, None, :], k)
         if not np.all(matches.sum(axis=0) == 1) or not np.all(matches.sum(axis=1) == 1):
             continue
         lifted = Operation(action.w, (op.t+action.translation)/cell.repeat, op.q,

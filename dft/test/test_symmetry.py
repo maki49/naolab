@@ -9,15 +9,16 @@ import numpy as np
 from abacus_io import load_orbitals
 from abacus_io.scf import SCFBands
 from ao.harmonics import rotation
-from ao.ri import atom_rows, density_blocks, product_mesh
+from linalg.parallel import get_comm
+from periodic.domain import GridDomain
+from periodic.mesh import product_mesh
+from ri.integrals import atom_rows, density_blocks
 from dft import run_scf
 from dft.src.density import pauli_components
 from dft.src.exchange_stars import ExchangeStars
 from dft.src.inputs import System
 from dft.src.symmetry import Symmetry
 from dft.test.verify_scf import ROOT, prepare
-from lr.domain import GridDomain
-from lr.parallel import get_comm
 
 
 def occupied(state):

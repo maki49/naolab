@@ -88,7 +88,7 @@ jobs:
           PYTHONPATH: pybind11/test
         run: |
           mpiexec -n 2 python -m mpi4py -m unittest -v \
-            ao.test.test_ri test_exchange.TestGammaExchange \
+            ri.test.test_ri periodic.test.test_domain test_exchange.TestGammaExchange \
             dft.test.test_symbasis.AdaptedSCF.test_low_rank_representatives_and_projected_matrix \
             dft.test.test_symbasis.AdaptedSCF.test_nonzero_force_with_one_fit \
             lr.test.test_force_symmetry lr.test.test_parallel

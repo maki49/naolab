@@ -3,9 +3,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ao.low_rank import Factors, exchange_matrix
-from ao.products import PairProducts
-from ao.ri import bvk_mesh
+from periodic.mesh import bvk_mesh
+from ri.low_rank import Factors, exchange_matrix
+from ri.products import PairProducts
 from symbasis.derivatives import InvariantDerivatives
 from symbasis.exchange import project_exchange
 from symbasis.factorized import FactorizedExchange, factorized_exchange

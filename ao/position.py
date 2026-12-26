@@ -3,8 +3,9 @@ from functools import cached_property, lru_cache
 
 import numpy as np
 
-from .two_center import _images, _table
+from periodic.images import image_displacements
 from .harmonics import real_harmonics
+from .two_center import _table
 
 
 @lru_cache(maxsize=None)
@@ -91,7 +92,7 @@ class PositionIntegrals:
                 continue
             for i, it in enumerate(species):
                 reach = t.basis.rcut_max(it) + ket_basis.rcut_max(jt)
-                shifts, dr = _images(lattice, sites[j] - sites[i], reach)
+                shifts, dr = image_displacements(lattice, sites[j] - sites[i], reach)
                 if not len(shifts):
                     continue
                 s, _ = overlap.calculate_batch(t.orbitals[it], ket, dr)

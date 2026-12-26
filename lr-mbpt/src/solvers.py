@@ -1,0 +1,148 @@
+"""Transition-space initial guesses, preconditioners and MPI operator application."""
+from operator import index
+
+import numpy as np
+from scipy.linalg import qr
+from scipy.sparse.linalg import LinearOperator
+
+from linalg import EigenpairConvergenceError, hermitian_eigenpairs, inverse_diagonal, solve_linear
+from linalg.parallel import collective_solver, map_tasks, root_call
+
+
+SOLVERS = ("iterative", "direct")
+
+
+def casida_guess(gaps, count):
+    """ABACUS closed-shell set_x_init in (hole k, occupied, virtual) order.
+
+    Start at HOMO-LUMO. The first k point chooses the direction along each
+    band-pair diagonal. At finite q its virtual energies are taken at k+q.
+    """
+    gaps = np.asarray(gaps)
+    if gaps.ndim == 1:
+        # Collinear transition spaces can have different sizes for up and down.
+        x = np.zeros((gaps.size, count))
+        x[np.argsort(gaps, kind="stable")[:count], np.arange(count)] = 1.
+        return x
+    if gaps.ndim == 2:
+        gaps = gaps[None, :, :]
+    if gaps.ndim != 3:
+        raise ValueError("Expected gaps in (k, occupied, virtual) or (occupied, virtual) order")
+    nk, no, nv = gaps.shape
+    count = index(count)
+    if not 1 <= count <= gaps.size:
+        raise ValueError("Invalid number of Casida guess vectors")
+    reverse = no >= 2 and nv >= 2 and gaps[0, -2, 0]-1e-5 > gaps[0, -1, 1]
+    pairs = []
+    for diagonal in range(no+nv-1):
+        virtuals = range(max(0, diagonal-no+1), min(diagonal, nv-1)+1)
+        for a in reversed(virtuals) if reverse else virtuals:
+            i = no-1-diagonal+a
+            pairs.append(i*nv+a)
+        if len(pairs) >= count:
+            break
+    x = np.zeros((gaps.size, count))
+    for state in range(count):
+        k, pair = divmod(state, no*nv)
+        x[k*no*nv + pairs[pair], state] = 1./nk
+    return x
+
+
+def _expanded_guess(gaps, width, previous):
+    """Keep converged Ritz vectors and add independent low-gap directions."""
+    guess = casida_guess(gaps, width)
+    if previous is None:
+        return guess
+    # A converged vector can coincide with any of the coordinate seeds. After
+    # projection at least width - previous.shape[1] independent columns remain.
+    projected = guess - previous @ (previous.conj().T @ guess)
+    extra, _, _ = qr(projected, mode="economic", pivoting=True)
+    return np.column_stack((previous, extra[:, :width-previous.shape[1]]))
+
+
+def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False, dtype=float,
+                 solver="iterative", previous=None, trial_limit=None):
+    """Solve the TDA block by operator iteration or explicit Hermitian diagonalization."""
+    if solver not in SOLVERS:
+        raise ValueError(f"Unknown Casida solver {solver!r}")
+    gaps = np.asarray(gaps)
+    n = gaps.size
+    k = index(nroots)
+    if not 1 <= k <= n:
+        raise ValueError("Root count outside the transition space")
+    if previous is not None and (previous.ndim != 2 or previous.shape[0] != n or previous.shape[1] >= k):
+        raise ValueError("Expected fewer previous Ritz vectors than requested roots")
+    independent = independent and comm is not None and comm.size > 1
+
+    def solve(op):
+        if solver == "direct" or k == n or (k == n-1 and np.issubdtype(op.dtype, np.complexfloating)):
+            return hermitian_eigenpairs(op, k, method="eigh", tol=tol)
+
+        def lanczos():
+            # A single band-pair seed can miss whole symmetry sectors.
+            v0 = np.random.default_rng(0).standard_normal(n)
+            return hermitian_eigenpairs(op, k, method="eigsh", initial_guess=v0, tol=tol)
+
+        if n < 5*k:
+            # SciPy's LOBPCG would silently materialize the operator here.
+            return lanczos()
+        preconditioner = inverse_diagonal(gaps)
+
+        def iterate(width):
+            return hermitian_eigenpairs(op, k, method="lobpcg", preconditioner=preconditioner,
+                                        initial_guess=_expanded_guess(gaps, width, previous), tol=tol)
+        # Ranks with a replicated operator can apply additional native trial columns in parallel.
+        width = max(k, min(comm.size, n//5)) if independent else k
+        # A narrow pilot can stall inside a cluster. Allow the same maximum
+        # trial width as a fixed-quota solve, still returning only k roots.
+        maximum = 2*width if trial_limit is None else max(width, index(trial_limit))
+        maximum = min(maximum, n//5)
+        while True:
+            try:
+                return iterate(width)
+            except EigenpairConvergenceError:
+                if width == maximum:
+                    # A low-rank interaction can also give linearly dependent search directions.
+                    if n <= 64 or n < 10*k:
+                        return lanczos()
+                    raise
+                width = min(2*width, maximum)
+
+    if isinstance(hamiltonian, np.ndarray):
+        return solve(hamiltonian) if comm is None else root_call(comm, lambda: solve(hamiltonian))
+
+    def apply_block(x):
+        block = x.reshape(n, -1)
+        columns = map_tasks(comm, block.shape[1], lambda j: hamiltonian(block[:, j]))
+        result = np.column_stack(columns)
+        return result[:, 0] if x.ndim == 1 else result
+
+    def run(apply):
+        op = LinearOperator((n, n), matvec=lambda x: apply(x.reshape(n)),
+                            matmat=apply if independent else None, dtype=dtype)
+        return solve(op)
+
+    return collective_solver(comm, apply_block if independent else hamiltonian, run)
+
+
+def solve_z(hessian, rhs, gaps, *, comm=None, solver="iterative"):
+    """Static response in the full occupied–virtual space, with optional direct solve."""
+    if solver not in SOLVERS:
+        raise ValueError(f"Unknown Z-vector solver {solver!r}")
+    n = rhs.size
+
+    def solve(op):
+        if solver == "direct":
+            return solve_linear(op, rhs, method="solve")
+        preconditioner = inverse_diagonal(gaps) if gaps is not None else None
+        return solve_linear(op, rhs, method="minres", preconditioner=preconditioner,
+                            initial_guess=np.zeros_like(rhs), tol=1e-14, maxiter=max(100, 5*n),
+                            atol=1e-10*max(1., np.linalg.norm(rhs)))
+
+    if isinstance(hessian, np.ndarray):
+        return solve(hessian) if comm is None else root_call(comm, lambda: solve(hessian))
+
+    def run(apply):
+        return solve(LinearOperator((n, n), matvec=lambda x: apply(x.reshape(n)), dtype=rhs.dtype))
+
+    return collective_solver(comm, hessian, run)
