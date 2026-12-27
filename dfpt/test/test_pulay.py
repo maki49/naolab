@@ -11,6 +11,7 @@ from dft import run_scf
 from dfpt.ground import GroundState
 from dfpt.pulay import pulay_modes, transport_hamiltonian
 from dfpt.response import WaveVector
+from dfpt.test.pulay_reference import GeometryCorrection
 from dfpt.run import calculate_many
 from dfpt.second_order import FiniteDisplacements
 
@@ -18,7 +19,10 @@ from dfpt.second_order import FiniteDisplacements
 class PulayTransport(unittest.TestCase):
     def test_degenerate_displaced_gauge(self):
         rng = np.random.default_rng(42)
-        random = lambda n: rng.normal(size=(n, n))+1j*rng.normal(size=(n, n))
+
+        def random(n):
+            return rng.normal(size=(n, n))+1j*rng.normal(size=(n, n))
+
         # A projected frame may have non-unit singular values. Polar alignment
         # must be invariant to phases, degeneracy rotations and permutations.
         m = random(4)/8
@@ -75,6 +79,10 @@ class PulayTransport(unittest.TestCase):
             with patch("dfpt.second_order.run_scf", side_effect=AssertionError("repeat SCF")):
                 result, _ = fd.derivative(*pair)
             self.assertGreater(fd.cached_samples, 0)
+            check = GeometryCorrection(fd.sc, fd.partner, fd.phase)
+            check.fields = fd.correction.fields
+            expected, _ = check.derivative(*pair)
+            np.testing.assert_allclose(result-original[order], expected, atol=5e-6, rtol=0)
             np.testing.assert_allclose(result, target[order], atol=6e-6, rtol=0)
             np.testing.assert_array_equal(fixed.derivative(*pair)[0], original)
 
@@ -110,13 +118,58 @@ class PulayTransport(unittest.TestCase):
         curvature = (levels[1]+levels[2]-2*levels[0])/direct.step**2
         mixing = 2*abs(response.D_pulay[0, 0, 1])**2/(g.e[0, 0]-g.e[0, 1])
         self.assertAlmostEqual(second[0, 0, 0, 0].real, curvature-mixing, delta=1.e-6)
-        corrected = FiniteDisplacements(g, q, vertex="corrected", pulay_step=.0005, **opts)
+        corrected = FiniteDisplacements(g, q, vertex="corrected", **opts)
         fields = np.zeros((2, 3, response.field.size), complex)
         fields[0, 0] = response.field
         corrected.correction.set_field(0, fields)
         h, d = corrected.derivative(0, 0, 0)
+        check = GeometryCorrection(corrected.sc, corrected.partner, corrected.phase)
+        check.fields = corrected.correction.fields
+        # A clamped radial spline extended through R=0 can contain |R|^3.
+        # Its contribution to a diagonal second difference is linear in step.
+        exact, slope = corrected.correction.derivative(0, 0, 0)
+        coarse, fd_slope = check.derivative(0, 0, 0, opts["step"])
+        fine, _ = check.derivative(0, 0, 0, opts["step"]/2)
+        self.assertLess(np.max(abs(fine-exact)), .65*np.max(abs(coarse-exact)))
+        np.testing.assert_allclose(2*fine-coarse, exact, atol=1.5e-6, rtol=0)
+        np.testing.assert_allclose(slope, fd_slope, atol=5e-7, rtol=0)
         np.testing.assert_allclose(d, first, atol=5e-7, rtol=0)
-        np.testing.assert_allclose(h, second, atol=4e-6, rtol=0)
+        # Compare at equal stencil order and also extrapolate the independent
+        # transported SCF minus fixed SCF difference toward the analytic limit.
+        np.testing.assert_allclose(h-exact+coarse, second, atol=4e-6, rtol=0)
+        opts["step"] *= .5
+        small = FiniteDisplacements(g, q, vertex="transport", **opts).derivative(0, 0, 0)[0]
+        fixed = FiniteDisplacements(g, q, **opts).derivative(0, 0, 0)[0]
+        error, half_error = second-h, small-fixed-exact
+        self.assertLess(np.max(abs(half_error)), .75*np.max(abs(error)))
+        # Two independent SCFs at half step also amplify their residuals by four.
+        np.testing.assert_allclose(2*half_error, error, atol=5e-6, rtol=0)
+
+    def test_sparse_ao_columns_on_finer_k_mesh(self):
+        # A skew bond, p orbitals, nonzero mixed axes and two folded k groups.
+        example = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
+        with TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            assets = example.parents[2]/"tests/PP_ORB"
+            text = (example/"INPUT").read_text().replace("../../../tests/PP_ORB", str(assets))
+            (case/"INPUT").write_text(text.replace("nbands 2", "nbands 10"))
+            (case/"KPT").write_text("K_POINTS\n0\nGamma\n4 1 1 0 0 0\n")
+            text = (example/"STRU").read_text().replace("1s.orb", "2s1p.orb")
+            text = text.replace("303 4.0 4.0", "303 3.902 4.147").replace("697 4.0 4.0", "697 4.215 3.975")
+            (case/"STRU").write_text(text)
+            g = GroundState.from_scf(run_scf(case))
+        fd = FiniteDisplacements(g, g.k[[2, 0]], vertex="corrected")
+        check = GeometryCorrection(fd.sc, fd.partner, fd.phase)
+        rng = np.random.default_rng(1)
+        for i in range(2):
+            fields = rng.standard_normal((2, 3, np.prod(g.mesh)))
+            fd.correction.set_field(i, fields)
+            check.set_field(i, fields)
+        for pair in [(1, 0, 4), (0, 0, 1), (0, 2, 5)]:
+            exact = fd.correction.derivative(*pair)[0]
+            numerical = check.derivative(*pair, step=.0005)[0]
+            self.assertGreater(np.max(abs(exact)), .01)
+            np.testing.assert_allclose(exact, numerical, atol=3.e-6, rtol=0)
 
 
 if __name__ == "__main__":

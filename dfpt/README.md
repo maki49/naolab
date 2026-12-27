@@ -194,7 +194,9 @@ $$
 
 [平行输运](src/pulay.py)将跨构型重叠 $M=C(u)^\dagger S(u,0)C_0$ 做奇异值分解 $M=V\Sigma W^\dagger$，用 $U=VW^\dagger$ 得到 $U^\dagger E(u)U$。每个构型都以平衡态为参考。截断能带会改变输运子空间。
 
-`corrected` 保留原有自洽势差分。在修正项中，局域势只保留平衡值与一阶响应，KB 投影子随位移移动，DDH 交换只需平衡态 Fock 矩阵和投影后的归一化因子。求导时用 `--pulay-step`（默认 0.001 Bohr）单独差分几何积分，不做额外的位移 SCF。改变这个步长不影响原 SCF 缓存。只执行 `populate_cache()` 时仍写入固定端点的带符号和。
+`corrected` 保留原有自洽势差分，用平衡态 AO 的一、二阶导数解析补齐端点运动。局域势只需平衡值与一阶屏蔽场，KB 投影子随位移移动，DDH 交换只需平衡态 Fock 矩阵和投影后的归一化因子。补差不需要独立步长，也不增加位移 SCF。`populate_cache()` 仍写入固定端点的带符号和。
+
+请用本分支的 `pyabacus-int` 子模块重新构建绑定。两中心积分由 `calculate_batch(..., cal_hess=True)` 返回。局域势积分由 `cal_gint_ddvlocal` 返回单侧 Hessian 和双侧梯度乘积，配套的一阶导数用 `cal_gint_dvlocal(..., hermite=True)`。三者均在 CPU 上计算。[几何差分](test/pulay_reference.py)仅用于独立测试。
 
 `dfpt.run` 的 `save_fields=True` 或 `--save-fields` 可选输出 `field_Ry_per_bohr[atom,axis,grid_point]`，包含完整原胞内相位。开启对称性时先恢复全部方向和 $q$ 星。使用旧的代表扰动时，可用 [`restore_fields`](src/symmetry.py) 将种子场恢复到目标 $q$，并核对 `fft_mesh` 和电子结构输入。只有带间矩阵元的文件无法恢复格点屏蔽场。
 

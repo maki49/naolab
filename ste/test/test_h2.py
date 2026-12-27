@@ -87,7 +87,7 @@ class HydrogenTest(unittest.TestCase):
         roots = self.roots[:1]
         q = self.g.k[:1]
         response = calculate(ground, q[0], save_fields=True)
-        opts = dict(step=.001, scf_tol=1e-13, symmetry_directions=True, scf_symmetry=True)
+        opts = dict(step=.0005, scf_tol=1e-13, symmetry_directions=True, scf_symmetry=True)
         with TemporaryDirectory() as cache:
             full = two_phonon(ground, [response], vertex="transport", **opts)
             ref = from_dfpt(roots, [response], second_order=full, skip_imaginary=True)

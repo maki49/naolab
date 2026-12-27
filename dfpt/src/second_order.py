@@ -20,11 +20,10 @@ from .displacement_cache import DisplacementCache
 from .displacements import DisplacementPlan
 from .ground import GroundState
 from .phonons import Supercell, inverse_sqrt_mass
-from .pulay import FoldedFrame, GeometryCorrection, cross_overlap
+from .pulay import FoldedFrame, AnalyticCorrection, cross_overlap
 
 
 VERTICES = ("fixed", "transport", "corrected")
-DEFAULT_PULAY_STEP = .001
 DEFAULT_STEP = .02 * angstrom / physical_constants["Bohr radius"][0]
 
 
@@ -42,21 +41,22 @@ class FiniteDisplacements:
     scf_symmetry finds the residual space group of each actual supercell.
     cache_dir checkpoints each representative's signed sums in the KS basis.
     vertex="fixed" uses fixed endpoints. "transport" aligns the complete
-    moving eigensystem. "corrected" reuses fixed caches and differentiates
-    the endpoint correction with pulay_step (Bohr) and DFPT local fields.
+    moving eigensystem. "corrected" reuses fixed caches and evaluates
+    analytic endpoint derivatives using the first-order DFPT local fields.
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
                  mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False, scf_symmetry=False,
-                 cache_dir=None, vertex="fixed", pulay_step=DEFAULT_PULAY_STEP):
+                 cache_dir=None, vertex="fixed"):
         self.g = g = ground
         if vertex not in VERTICES:
             raise ValueError(f"Expected vertex in {VERTICES}")
         if vertex != "fixed" and (g.nspin != 1 or getattr(g, "metallic", False)):
             raise ValueError("Second-order Pulay vertices require an insulating nspin=1 ground state")
-        if not 0 < pulay_step < np.inf:
-            raise ValueError("Expected positive finite pulay_step in Bohr")
-        self.vertex, self.pulay_step = vertex, pulay_step
+        if vertex == "corrected" and not hasattr(g.grid.integrator, "cal_gint_ddvlocal"):
+            raise RuntimeError("Analytic Pulay correction requires AO Hessians. Rebuild pyabacus-int "
+                               "from the matching submodule before running corrected vertices.")
+        self.vertex = vertex
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
                 or not np.isfinite(q).all()):
@@ -79,7 +79,7 @@ class FiniteDisplacements:
         self.frame = FoldedFrame(self.sc, self.partner) if vertex == "transport" else None
         self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
-        self.correction = (GeometryCorrection(self.sc, self.partner, self.phase)
+        self.correction = (AnalyticCorrection(self.sc, self.partner, self.phase)
                            if vertex == "corrected" else None)
         self.sites = self.sc.sites.reshape(n, -1, 3)
         self.step = float(step)
@@ -215,7 +215,7 @@ class FiniteDisplacements:
         u[cell,atom,axis] is real, in Bohr. Includes N to cancel the BvK
         normalization. For transport use the full aligned Hamiltonian.
         For corrected retain the fixed potential here, applying the separate
-        geometry step in derivative() after reading the signed SCF sums.
+        endpoint derivative in derivative() after reading the signed SCF sums.
         """
         g = self.g
         u = np.asarray(u)
@@ -289,31 +289,30 @@ class FiniteDisplacements:
         if self.cache is None:
             raise ValueError("populate_cache requires cache_dir")
         for stencil in self.plan:
-            self._signed_sums(stencil, self.step, self.potential_change, self.cache)
+            self._signed_sums(stencil)
 
     def _evaluate(self, stencil):
         if self.correction is not None:
             self.correction.check_fields()
-        second, first = self._differentiate(stencil, self.step, self.potential_change, self.cache)
+        second, first = self._signed_sums(stencil)
+        if first is not None:
+            second, first = second/self.step**2, first/(2*self.step)
+        else:
+            second = second/(4*self.step**2)
         if self.correction is not None:
             # Apply after normalization, before symmetry, Fourier and mode projection.
             # Keep the signed sums in the original fixed cache unchanged.
-            d2, d1 = self._differentiate(stencil, self.pulay_step, self.correction.change, None)
+            d2, d1 = self.correction.derivative(*stencil.pair)
             second += d2
             if first is not None:
                 first += d1
         return second, first
 
-    def _differentiate(self, stencil, step, change, cache):
-        second, first = self._signed_sums(stencil, step, change, cache)
-        if first is not None:
-            return second/step**2, first/(2*step)
-        return second/(4*step**2), None
-
-    def _signed_sums(self, stencil, h, change, cache):
+    def _signed_sums(self, stencil):
         """Accumulate all signs for one independent Cartesian derivative."""
         cell, i, j = stencil.pair
         diagonal = cell == 0 and i == j
+        h, cache = self.step, self.cache
         done, second, first = 0, None, None
         if cache is not None:
             saved = cache.load_group(stencil)
@@ -326,7 +325,7 @@ class FiniteDisplacements:
             flat[cell, i] = s*h
             if not diagonal:
                 flat[0, j] = t*h
-            value = change(u)
+            value = self.potential_change(u)
             if second is None:
                 second = np.zeros_like(value)
                 if diagonal:
@@ -474,7 +473,7 @@ def calculate(ground, responses, **options):
                 nspin=g.nspin, functional=g.functional, exx_alpha=g.alpha,
                 band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
-                vertex=fd.vertex, pulay_step_bohr=fd.pulay_step if fd.correction is not None else 0.,
+                vertex=fd.vertex,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
                 supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count, cached_samples=fd.cached_samples,
                 symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions,
@@ -492,8 +491,6 @@ def main():
     parser.add_argument("--step", type=float, default=DEFAULT_STEP, help="Displacement in Bohr")
     parser.add_argument("--vertex", choices=VERTICES, default="fixed",
                         help="Fixed endpoints, polar transport, or a corrected fixed cache (needs DFPT fields)")
-    parser.add_argument("--pulay-step", type=float, default=DEFAULT_PULAY_STEP,
-                        help="Geometry-only correction step in Bohr")
     parser.add_argument("--scf-tol", type=float, default=1e-11)
     parser.add_argument("--scf-nmax", type=int, default=100, help="Maximum iterations per displaced SCF")
     parser.add_argument("--max-cells", type=int, default=64)
@@ -518,7 +515,7 @@ def main():
     options = dict(step=args.step, scf_tol=args.scf_tol, maxiter=args.scf_nmax,
                    max_cells=args.max_cells, symmetry=args.symmetry,
                    symmetry_directions=args.symmetry_directions, scf_symmetry=args.scf_symmetry,
-                   cache_dir=args.cache_dir, vertex=args.vertex, pulay_step=args.pulay_step)
+                   cache_dir=args.cache_dir, vertex=args.vertex)
     comm = get_comm()
     if args.output is None:
         fd, _ = _prepare(ground, responses(), options)
