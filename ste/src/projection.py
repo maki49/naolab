@@ -75,7 +75,7 @@ def _quadratic(basis, d, masses, e, w2, valid):
     return G2
 
 
-def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
+def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False, pulay=None):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
     For a quadratic model pass a dfpt.second_order.FiniteDisplacements object
@@ -84,6 +84,8 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
     Its ordered pairs may use another momentum order with the same mode gauges.
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
+    For a linear model pulay=True selects g_pulay_Ry. For a quadratic model
+    the choice follows the second-order vertex and must agree if specified.
     """
     basis = ExcitonBasis(roots)
     g = basis.g
@@ -104,6 +106,14 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
             c = g.c.reshape(len(g.k), -1, g.c.shape[-1]) if g.nspin == 4 else g.c
             if c.shape != fd.g.c.shape or not np.allclose(c, fd.g.c, rtol=0, atol=1e-8):
                 raise ValueError("Displacements and excitons must use the same KS wavefunctions")
+    if second_order is not None:
+        vertex = fd.vertex if fd is not None else str(second_order.get("vertex", "fixed"))
+        if vertex not in ("fixed", "transport", "corrected"):
+            raise ValueError(f"Unknown second-order vertex {vertex}")
+        if pulay is not None and pulay != (vertex != "fixed"):
+            raise ValueError("First- and second-order Pulay conventions must agree")
+        pulay = vertex != "fixed"
+    vertex_key = "g_pulay_Ry" if pulay else "g_Ry"
     nm = 3*len(g.sites)
     w = np.zeros((N, nm))
     omega2 = np.empty_like(w)
@@ -128,7 +138,15 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
             raise ValueError("Incorrect DFPT k_plus_q")
         w2 = np.asarray(d["omega2_au"])
         valid = np.asarray(d["valid_mode"], bool)
-        vertices = np.asarray(d["g_Ry"])
+        if vertex_key in d:
+            vertices = np.asarray(d[vertex_key])
+        elif fd is not None and pulay and "g_Ry" in d:
+            # Archives predating D_pulay retain only fixed-endpoint modes.
+            # The live displacement object provides their checked ground state.
+            from dfpt.pulay import pulay_modes
+            vertices = pulay_modes(fd.g, d)
+        else:
+            raise ValueError(f"Missing first-order DFPT vertex {vertex_key}")
         if (w2.shape != (nm,) or valid.shape != (nm,) or np.iscomplexobj(w2) or not np.isfinite(w2).all()
                 or np.any(w2[valid] <= 0) or np.shape(d["eigenvectors"]) != (nm, nm)
                 or vertices.shape != (nm, *g.e.shape, g.e.shape[-1])):

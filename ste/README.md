@@ -69,6 +69,8 @@ s = model.solve(tol=1e-11)
 print(fd.scf_count, s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
 ```
 
+使用[二阶 Pulay 顶角](../dfpt/README.md#pulay-顶角与旧缓存)时，给 `FiniteDisplacements` 传 `vertex="transport"` 或 `vertex="corrected"`。后者要求一阶 `calculate(ground, q, save_fields=True)` 的格点场，可沿用固定端点 SCF 缓存。`from_dfpt` 由二阶对象或文件自动选择 `g_pulay_Ry`，显式指定不一致的 `pulay` 会报错。对于只有 `g_Ry` 的旧数据，直接传入位移对象时会从平衡态积分恢复一阶差值。读取已保存的二阶文件时，需先用 `dfpt.pulay.pulay_modes(ground, response)` 恢复 `g_pulay_Ry` 或使用新版一阶结果。单独对照一阶模型可用 `from_dfpt(roots, responses, pulay=True)`。
+
 标量闭壳层可在构造 `FiniteDisplacements` 时传入 `symmetry=True` 合并等价构型，或使用 `symmetry_directions=True` 进一步约化方向对。先读取 `fd.planned_scf_count` 可以估算代价。两者都在平衡 KS 规范中恢复电子矩阵元，再投影到给定的激子态，无需对激子根构造表示。混合方向的步长误差见[二阶差分约定](../dfpt/README.md#有限位移的对称性)。
 
 长作业可以在构造 `FiniteDisplacements` 时加入 `cache_dir="fd-cache"`，中断后用同样的参数重新运行。`from_dfpt` 会从[位移组缓存](../dfpt/README.md#按位移组断点续算)读取电子响应，补齐剩余构型，再投影到当前的激子态。也可以先用 `python -m dfpt.second_order` 的 `--cache-dir` 选项 预计算这些组。变更保留的激子根时，保持平衡 KS 波函数和位移计算设置一致即可复用，不需要先展开完整电子张量。

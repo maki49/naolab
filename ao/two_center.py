@@ -166,13 +166,15 @@ def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_deri
     return (overlap, derivative) if ket_center_derivative else overlap
 
 
-def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *, gradients=True):
+def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *, gradients=True,
+                      projector_sites=None):
     """Yield B=<AO|beta>, its projector-centre derivative and coupling for each atom.
 
     selected maps each atom's requested channels onto the AO axis of B. At real Gamma
     only the union of this rank's rows and columns is needed, even for long-range KB blocks.
     """
     sites = np.asarray(sites)
+    centres = sites if projector_sites is None else np.asarray(projector_sites)
     nk, dtype = (1, float) if kpoints is None else (len(kpoints), complex)
     for j, jt in enumerate(species):
         data = tables.info[jt]
@@ -183,7 +185,7 @@ def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *
             if not len(bra) or not nch:
                 continue
             reach = tables.basis.rcut_max(species[i]) + tables.beta.rcut_max(jt)
-            r, phase = image_phases(lattice, sites[j] - sites[i], reach, kpoints)
+            r, phase = image_phases(lattice, centres[j] - sites[i], reach, kpoints)
             b[:, u], grad = bloch_block(tables.b, bra, tables.projector_channels[jt], r, phase, gradients=gradients)
             if gradients:
                 db[:, :, u] = grad
@@ -194,15 +196,15 @@ def _kb_matrix(b, coupling):
     return b @ coupling @ b.conj().swapaxes(-2, -1)
 
 
-def nonlocal_matrices(tables, lattice, sites, species, kpoints):
-    """Build Vnl(k) in Ry from just AO–beta overlaps, streaming one projector centre at a time."""
+def nonlocal_matrices(tables, lattice, sites, species, kpoints, *, projector_sites=None):
+    """Build Vnl(k) in Ry. The projector centres can move independently of the AOs."""
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     selected = list(zip(_atom_slices(offsets), channels))
     dim = offsets[-1]*(2 if tables.spinor else 1)
     matrix = np.zeros((len(kpoints), dim, dim), complex)
     for b, _, coupling in _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1],
-                                           gradients=False):
+                                           gradients=False, projector_sites=projector_sites):
         matrix += _kb_matrix(spin_diagonal(b) if tables.spinor else b, coupling)
     return matrix
 

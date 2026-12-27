@@ -1,6 +1,8 @@
 """SCF -> finite-Q TDA and DFPT -> STE. Only stable modes of the H2 fixture are used."""
 from io import BytesIO
+from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +80,34 @@ class HydrogenTest(unittest.TestCase):
             h = (psi[:, :, 0].T*z).conj() @ pairs
             np.testing.assert_allclose(electron[j], (abs(e)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
             np.testing.assert_allclose(hole[j], (abs(h)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
+
+    @unittest.skipUnless(find_spec("spglib"), "requires spglib for displaced symmetry")
+    def test_pulay_projection(self):
+        ground = self.ground
+        roots = self.roots[:1]
+        q = self.g.k[:1]
+        response = calculate(ground, q[0], save_fields=True)
+        opts = dict(step=.001, scf_tol=1e-13, symmetry_directions=True, scf_symmetry=True)
+        with TemporaryDirectory() as cache:
+            full = two_phonon(ground, [response], vertex="transport", **opts)
+            ref = from_dfpt(roots, [response], second_order=full, skip_imaginary=True)
+            with self.assertRaisesRegex(ValueError, "conventions"):
+                from_dfpt(roots, [response], second_order=full, pulay=False)
+            without = dict(response)
+            del without["g_pulay_Ry"], without["D_pulay_Ry_per_bohr"]
+            with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):
+                from_dfpt(roots, [without], second_order=full, skip_imaginary=True)
+            fixed = FiniteDisplacements(ground, q, cache_dir=cache, **opts)
+            fixed.populate_cache()
+            fd = FiniteDisplacements(ground, q, vertex="corrected", cache_dir=cache, **opts)
+            with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
+                direct = from_dfpt(roots, [without], second_order=fd, skip_imaginary=True)
+            self.assertEqual(fd.scf_count, 0)
+        linear = from_dfpt(roots, [response], pulay=True, skip_imaginary=True)
+        np.testing.assert_allclose(direct.coupling_ry, linear.coupling_ry, atol=1e-11)
+        np.testing.assert_allclose(direct.coupling_ry, ref.coupling_ry, atol=1e-11)
+        self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-6)
+        np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-7, rtol=0)
 
     def test_project_before_fourier(self):
         # A real potential with a mixed derivative between adjacent cells.

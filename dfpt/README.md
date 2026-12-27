@@ -166,7 +166,7 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 
 `dfpt.second_order.calculate` 和命令行的 `--output` 输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。两条路径都可以[按位移组断点续算](#按位移组断点续算)。
 
-[有限位移模块](src/second_order.py)采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
+[有限位移模块](src/second_order.py)默认采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
 
 设 $I=3\kappa+\alpha$，第二个位移固定在原点胞。取归一到 $N$ 个原胞的电子态，$K=k+q+p$，则
 
@@ -181,6 +181,31 @@ D^{(2)}_{IJ}(q,p).
 $$
 
 质量和角频率取原子单位。`D2_Ry_per_bohr2[q,p,I,J,k,m,n]` 是未乘 $1/2$ 的 Hessian，`g2_Ry[q,p,nu,mu,k,m,n]` **已含 $1/2$**，任一模式被排除时置零。共线自旋在 $k$ 前另有自旋轴。`k_plus_q_qp[q,p,k]` 给出末态索引。`D_fd_Ry_per_bohr[q,I,k,m,n]` 来自同一批单坐标位移，供对照一阶 DFPT。内存接口 `dfpt.second_order.calculate(ground, responses, step=...)` 的 `responses` 依次提供各 $q$ 的 `dfpt.run.calculate` 结果，输出沿用此顺序。
+
+### Pulay 顶角与旧缓存
+
+标量绝缘体可用 `vertex`（命令行 `--vertex`）选择两端电子态的约定。输出文件的 `vertex` 同时标记 `D_fd_Ry_per_bohr`、`D2_Ry_per_bohr2` 和 `g2_Ry`。旧文件按 `fixed` 处理。
+
+| `vertex` | 求导的矩阵 | 所需数据 |
+|---|---|---|
+| `fixed`（默认） | 两端固定在平衡态的自洽势 | 位移 SCF 或原有缓存 |
+| `transport` | 对每个超胞动量，把全部折叠本征态与同一个平衡态对齐，再对哈密顿量差分 | 位移 SCF 返回全部空带和占据带，单独缓存输运矩阵的带符号和 |
+| `corrected` | 在 `fixed` 的导数上加端点运动修正 | 复用 `fixed` 缓存，另需每个 $q$ 的一阶局域屏蔽场 |
+
+[平行输运](src/pulay.py)将跨构型重叠 $M=C(u)^\dagger S(u,0)C_0$ 做奇异值分解 $M=V\Sigma W^\dagger$，用 $U=VW^\dagger$ 得到 $U^\dagger E(u)U$。每个构型都以平衡态为参考。截断能带会改变输运子空间。
+
+`corrected` 保留原有自洽势差分。在修正项中，局域势只保留平衡值与一阶响应，KB 投影子随位移移动，DDH 交换只需平衡态 Fock 矩阵和投影后的归一化因子。求导时用 `--pulay-step`（默认 0.001 Bohr）单独差分几何积分，不做额外的位移 SCF。改变这个步长不影响原 SCF 缓存。只执行 `populate_cache()` 时仍写入固定端点的带符号和。
+
+`dfpt.run` 的 `save_fields=True` 或 `--save-fields` 可选输出 `field_Ry_per_bohr[atom,axis,grid_point]`，包含完整原胞内相位。开启对称性时先恢复全部方向和 $q$ 星。使用旧的代表扰动时，可用 [`restore_fields`](src/symmetry.py) 将种子场恢复到目标 $q$，并核对 `fft_mesh` 和电子结构输入。只有带间矩阵元的文件无法恢复格点屏蔽场。
+
+```bash
+.venv/bin/python -m dfpt.run h2.npz --q 0 0 0 --save-fields --symmetry --output gamma.npz
+.venv/bin/python -m dfpt.second_order h2.npz gamma.npz --vertex corrected \
+    --cache-dir fd-cache --step .001 --symmetry-directions --output corrected.npz
+.venv/bin/python -m dfpt.test.verify_second_order h2.npz corrected.npz gamma.npz
+```
+
+验证脚本用一阶 `D_pulay_Ry_per_bohr` 和独立的正负集体位移输运矩阵核验两种 Pulay 算法。实际计算应检查位移步长与 SCF 阈值的收敛。
 
 ### 有限位移的对称性
 
@@ -237,7 +262,7 @@ print(fd.cache.path, fd.scf_count, fd.cached_samples)
 ```
 
 - [缓存](src/displacement_cache.py)按代表位移组 $(R,I,J)$ 分文件。开启对称性时只保存位移计划选出的独立组。每完成一个独立的正负号构型，先恢复该构型在组内的等价像，再写入临时文件，写完后一次性替换该组的 NPZ 文件。记录包含已完成的符号数、二阶差分的未归一化带符号和，单坐标组还包含一阶和。下次从组内下一个构型继续。未收敛的 SCF 从头重算，可用 `--scf-nmax` 增加迭代上限。
-- 每个和的形状为 $[t,k,m,n]$，其中 $t=q+p$，共线自旋另有通道轴。平衡态局域势和可选的交换势单独保存在 `equilibrium.npz`。单个组损坏时发出警告并重算该组。MPI 由 0 号进程读写，再将命中结果广播给全部进程。
+- 每个和的形状为 $[t,k,m,n]$，其中 $t=q+p$，共线自旋另有通道轴。平衡态局域势和可选的交换势（输运路径为平衡态输运矩阵）单独保存在 `equilibrium.npz`。单个组损坏时发出警告并重算该组。MPI 由 0 号进程读写，再将命中结果广播给全部进程。
 - 基态结构、电子网格、KS 系数及能量、赝势与基组文件内容、位移步长、SCF 精度和对称操作等决定缓存子目录。同一组 $q$ 点可以重排，也可以换成等价倒格矢表示（如分量 $+1/2$ 和 $-1/2$）。更换声子模或激子基、调整 MPI 进程数仍可复用。改变 KS 规范会另建缓存。升级底层数值库后若要强制重算，可指定新目录。
 - `scf_count`、`scf_kpoints` 和 `scf_exchange_blocks` 只统计实际执行的 SCF。`cached_samples` 累计复用的独立非零位移数，平衡态单独处理。完整命中时 `scf_count` 为零。缓存恢复后重新做组间对称变换及所需投影。
 

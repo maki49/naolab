@@ -8,11 +8,14 @@ from dfpt.second_order import FiniteDisplacements
 
 
 def check(ground, second, responses, h=.002):
-    fd = FiniteDisplacements(ground, second["q"])
+    # Use the full transported SCF as an independent reference for post-correction.
+    pulay = str(second.get("vertex", "fixed")) != "fixed"
+    fd = FiniteDisplacements(ground, second["q"], vertex="transport" if pulay else "fixed")
     n = len(fd.q)
     d2, d1 = second["D2_Ry_per_bohr2"], second["D_fd_Ry_per_bohr"]
     np.testing.assert_allclose([d["q"] for d in responses], fd.q, atol=1e-10)
-    ref = np.stack([d["D_Ry_per_bohr"] for d in responses]).reshape(d1.shape)
+    key = "D_pulay_Ry_per_bohr" if pulay else "D_Ry_per_bohr"
+    ref = np.stack([d[key] for d in responses]).reshape(d1.shape)
     print("Max |D_fd - D_DFPT| (Ry/Bohr)", np.max(abs(d1-ref)))
 
     u = np.random.default_rng(129).normal(size=fd.sites.shape)
