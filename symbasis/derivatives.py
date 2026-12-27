@@ -5,31 +5,10 @@ For displaced and excited states transport each contribution separately.
 """
 import numpy as np
 
+from periodic.images import derivative_tiles
 from ri.low_rank import Factors, exchange_force, factor_density
 from .force_orbits import bond_weights
 from .group import pair_orbits
-
-
-def _tiles(integrator, points, k, *, values=True):
-    """Group translated copies by atom, retaining their physical cell labels."""
-    if not len(points):
-        return
-    phases = {}
-    real = np.array_equal(2*k, np.rint(2*k))
-    # Amortize tile setup on small cells without widening large AO panels.
-    width = min(2048, max(512, (1 << 16)//integrator.nao))
-    for part, samples in integrator.tiles(width, gradients=True, points=points):
-        images = {}
-        for image in samples:
-            r = tuple(image.translation)
-            if r not in phases:
-                angle = 2*np.pi*(k @ r)
-                phases[r] = np.cos(angle) if real else np.exp(1j*angle)
-            phi = image.values if values else None
-            _, copies = images.setdefault(image.atom, (image.orbitals, []))
-            copies.append((phases[r], phi, image.gradients, r))
-        if images:
-            yield part, images
 
 
 def _bloch(copies, k):
@@ -49,7 +28,7 @@ def grid_forces(integrator, points, kpoints, weights, terms, nat, *, samples=Non
     out = np.zeros((len(terms), terms[0][0].shape[1], nat, 3))
     for i, (field, factors) in enumerate(terms):
         grouped.setdefault(id(factors), (factors, []))[1].append((out[i], field))
-    for part, images in _tiles(integrator, points, kpoints, values=samples is None):
+    for part, images in derivative_tiles(integrator, points, kpoints, values=samples is None):
         for k, weight in enumerate(weights):
             if samples is None:
                 phi = {i: _bloch(copies, k) for i, (_, copies) in images.items()}
@@ -110,7 +89,7 @@ def basis_motion(orbits, operations, q, grid, kpoints, weights, density, potenti
         back = np.bincount(orbits.owner, weights=field, minlength=len(points))*grid.grid_weight
         ket = np.zeros((len(kpoints), 3, grid.nao, grid.nao), complex)
     phonon = {}
-    for part, images in _tiles(grid, points, kpoints):
+    for part, images in derivative_tiles(grid, points, kpoints):
         for k, weight in enumerate(weights):
             chi = np.zeros((part.stop-part.start, grid.nao), complex)
             for orbitals, copies in images.values():

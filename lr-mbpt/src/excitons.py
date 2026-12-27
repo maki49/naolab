@@ -15,6 +15,8 @@ class ExcitonSector:
     partner: np.ndarray
     energies_ry: np.ndarray
     channels: list
+    tda: object | None = None
+    bse_spin: str | None = None
 
     @classmethod
     def from_tda(cls, root):
@@ -24,7 +26,7 @@ class ExcitonSector:
         else:
             x = root.spin_amplitudes
             channels = [(i, v, c, x[i]) for i, _, v, c, _ in s.spin_blocks]
-        return cls(s.g, s.q, s.partner, root.energies_ry, channels)
+        return cls(s.g, s.q, s.partner, root.energies_ry, channels, tda=s)
 
     @classmethod
     def from_bse(cls, g, states, nroots):
@@ -38,13 +40,23 @@ class ExcitonSector:
         x = states.x[:, :n].T.copy().reshape(n, nk, g.no, nb-g.no)
         channels = [(0, slice(0, g.no), slice(g.no, nb), x)]
         partner = k_partners(g.k, g.weights, states.q)
-        return cls(g, states.q, partner, 2*states.energies[:n], channels)
+        spin = None if getattr(states, "interpolated", False) else getattr(states, "spin", "singlet")
+        return cls(g, states.q, partner, 2*states.energies[:n], channels, bse_spin=spin)
 
 
 def _scattering(X, Y, electron, hole, minus):
     """Initial hole k. The final hole is k in the electron term and k-q in the hole term."""
-    return (np.einsum("mkvb,...kbc,nkvc->...mn", Y.conj(), electron, X, optimize=True)
-            - np.einsum("mkic,...kvi,nkvc->...mn", Y[:, minus].conj(), hole, X, optimize=True))
+    # Apply one operator at a time. Batching all phonon branches here
+    # would replicate the full set of TDA amplitudes for each branch.
+    m, n = len(Y), len(X)
+    ye = Y.conj().reshape(m, -1)
+    yh = Y[:, minus].conj().reshape(m, -1)
+    out = np.empty((*electron.shape[:-3], m, n), np.result_type(X, Y, electron, hole))
+    for idx in np.ndindex(out.shape[:-2]):
+        e = X @ electron[idx].swapaxes(-1, -2)
+        h = hole[idx].swapaxes(-1, -2) @ X
+        out[idx] = ye @ e.reshape(n, -1).T - yh @ h.reshape(n, -1).T
+    return out
 
 
 class ExcitonBasis:

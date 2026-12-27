@@ -5,21 +5,11 @@ import numpy as np
 
 from periodic.mesh import same_q
 from symbasis.bonds import periodic_rotation
-from symbasis.group import orbital_map, scalar_operations
+from symbasis.group import displacement, image_q, orbital_map, scalar_operations
 
 
 def _same(q, p):
     return same_q(q, p, tol=1e-8)
-
-
-def image_q(op, q):
-    return np.linalg.solve(op.w.T, q)
-
-
-def displacement(op, q):
-    """Map polar displacements from q to W^-T q, using cell phases only."""
-    phases = np.exp(-2j*np.pi*(op.shift @ image_q(op, q)))
-    return np.kron(np.diag(phases)[np.argsort(op.perm)], op.q)
 
 
 @dataclass

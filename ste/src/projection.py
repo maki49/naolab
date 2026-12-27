@@ -75,8 +75,14 @@ def _quadratic(basis, d, masses, e, w2, valid):
     return G2
 
 
-def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
+def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=False,
+              second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
+
+    At level 0 use fixed-AO vertices. Level 1 uses the Pulay vertices.
+    Level 2 also transports both sides of the frozen interaction kernel.
+    Pass screening=gw for level 2 BSE roots.
+    Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
     For a quadratic model pass a dfpt.second_order.FiniteDisplacements object
     as second_order to project each mixed derivative immediately. A saved
@@ -85,6 +91,15 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
     """
+    if level not in (0, 1, 2):
+        raise ValueError("Select STE level 0, 1 or 2")
+    if level and second_order is not None:
+        raise ValueError("Moving-AO levels 1 and 2 require a first-order STE model")
+    if screening is not None and level != 2:
+        raise ValueError("BSE screening is only used at level 2")
+    if kernel_symmetry and level != 2:
+        raise ValueError("Kernel symmetry is only used at level 2")
+    vertex_key = "g_pulay_Ry" if level else "g_Ry"
     basis = ExcitonBasis(roots)
     g = basis.g
     if len({len(r.energies_ry) for r in basis.roots}) != 1:
@@ -128,7 +143,9 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
             raise ValueError("Incorrect DFPT k_plus_q")
         w2 = np.asarray(d["omega2_au"])
         valid = np.asarray(d["valid_mode"], bool)
-        vertices = np.asarray(d["g_Ry"])
+        if vertex_key not in d:
+            raise ValueError(f"Missing first-order DFPT vertex {vertex_key}")
+        vertices = np.asarray(d[vertex_key])
         if (w2.shape != (nm,) or valid.shape != (nm,) or np.iscomplexobj(w2) or not np.isfinite(w2).all()
                 or np.any(w2[valid] <= 0) or np.shape(d["eigenvectors"]) != (nm, nm)
                 or vertices.shape != (nm, *g.e.shape, g.e.shape[-1])):
@@ -145,6 +162,13 @@ def from_dfpt(roots, responses, *, second_order=None, skip_imaginary=False):
         raise ValueError("Missing DFPT momentum")
     # Drop the last response from a streaming input before the displaced SCFs.
     del d, vertices
+    if level == 2:
+        from dfpt.phonons import zero_point_displacements
+        from lr.kernel_motion import kernel_basis_response
+        z = zero_point_displacements(masses, omega2, e, w > 0)
+        derivative = kernel_basis_response(basis, screening=screening, symmetry=kernel_symmetry)
+        for i in range(N):
+            G[i] += np.tensordot(z[i].T, derivative[i], axes=1)
     G2 = None
     if fd is not None:
         G2 = _displaced_quadratic(basis, fd, order, e, omega2, w > 0)

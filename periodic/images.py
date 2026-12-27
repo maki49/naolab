@@ -27,3 +27,25 @@ def image_phases(lattice, delta, reach, kpoints):
     if kpoints is None:  # Real Gamma fold
         return displacements, None
     return displacements, np.exp(2j*np.pi*(kpoints @ shifts.T))
+
+
+def derivative_tiles(integrator, points, k, *, values=True):
+    """Group translated copies by atom, retaining their physical cell labels."""
+    if points is not None and not len(points):
+        return
+    phases = {}
+    real = np.array_equal(2*k, np.rint(2*k))
+    # Amortize tile setup on small cells without widening large AO panels.
+    width = min(2048, max(512, (1 << 16)//integrator.nao))
+    for part, samples in integrator.tiles(width, gradients=True, points=points):
+        images = {}
+        for image in samples:
+            r = tuple(image.translation)
+            if r not in phases:
+                angle = 2*np.pi*(k @ r)
+                phases[r] = np.cos(angle) if real else np.exp(1j*angle)
+            phi = image.values if values else None
+            _, copies = images.setdefault(image.atom, (image.orbitals, []))
+            copies.append((phases[r], phi, image.gradients, r))
+        if images:
+            yield part, images

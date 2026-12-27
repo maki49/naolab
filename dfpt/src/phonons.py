@@ -220,6 +220,21 @@ def inverse_sqrt_mass(masses):
     return 1/np.sqrt(mass_au)
 
 
+def zero_point_displacements(masses, omega2, eigenvectors, valid):
+    """Cartesian displacements [q, atom*3+axis, mode] in Bohr, zero for excluded modes."""
+    inv = inverse_sqrt_mass(masses)
+    e, w2, valid = np.asarray(eigenvectors), np.asarray(omega2), np.asarray(valid, bool)
+    m = len(inv)
+    if (w2.ndim != 2 or w2.shape[1] != m or e.shape != (len(w2), m, m)
+            or valid.shape != w2.shape or np.iscomplexobj(w2) or not np.isfinite(w2).all()
+            or np.any(w2[valid] <= 0) or not np.isfinite(e).all()
+            or not np.allclose(e.conj().swapaxes(-1, -2) @ e, np.eye(m), atol=1e-8, rtol=0)):
+        raise ValueError("Inconsistent phonon modes")
+    scale = np.zeros_like(w2, float)
+    scale[valid] = 1/np.sqrt(2*np.sqrt(w2[valid]))
+    return e * inv[None, :, None] * scale[:, None, :]
+
+
 def phonon_modes(phi, masses, vertices, frequency_floor=1e-6):
     """phi in Ry/Bohr², masses in u, D in Ry/Bohr; omega in Hartree, g in Ry."""
     if not np.isfinite(frequency_floor) or frequency_floor < 0:

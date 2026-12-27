@@ -6,7 +6,7 @@ import numpy as np
 from pyabacus.ModuleGint import GridIntegrator
 
 from abacus_io import load_orbitals
-from ao import PeriodicGrid
+from ao import PeriodicGrid, transported_projection
 from ao.grid import BlochGridBlocks, pack_density
 from ao.test.sampled import density_pair, project_field, sample_bloch
 
@@ -49,6 +49,22 @@ class PeriodicGridTest(unittest.TestCase):
                                        np.einsum("k,kij,kij->", weights, self.p.conj(), h), atol=2e-12, rtol=0)
         with self.assertRaises(ValueError):
             grid.density(self.p, self.w, q, real=True)
+
+    def test_transported_projection(self):
+        grid = PeriodicGrid(GridIntegrator(*self.args), self.mesh, self.k, self.offsets)
+        partner = np.array([3, 2, 0, 1])  # +1/4, folded in the input order
+        connection = np.stack([self.p, self.p.conj(), 1j*self.p], axis=1)
+        z = -self.grad - self.chi[:, None] @ connection
+        bra, ket = transported_projection(grid, self.f, partner, connection)
+        batch = transported_projection(grid, np.stack([self.f, 1j*self.f]), partner, connection)
+        for actual, ref in zip(batch, (bra, ket)):
+            np.testing.assert_allclose(actual, np.stack([ref, 1j*ref]), atol=2e-12, rtol=0)
+        for k, K in enumerate(partner):
+            for d in range(3):
+                ref = project_field(z[K, d], self.f, self.chi[k], self.dv)
+                np.testing.assert_allclose(bra[k, d], ref, atol=2e-12, rtol=0)
+                ref = project_field(self.chi[K], self.f, z[k, d], self.dv)
+                np.testing.assert_allclose(ket[k, d], ref, atol=2e-12, rtol=0)
 
     def test_shared_density_phases(self):
         grid = GridIntegrator(*self.args)

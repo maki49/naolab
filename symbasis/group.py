@@ -174,13 +174,27 @@ def orbital_map(op, k):
     return phase[:, :, None]*op.orbital_map.toarray()
 
 
+def image_q(op, q):
+    return np.linalg.solve(op.w.T, q)
+
+
+def displacement(op, q):
+    """Map polar displacements from q to W^-T q, using cell phases only."""
+    phases = np.exp(-2j*np.pi*(op.shift @ image_q(op, q)))
+    return np.kron(np.diag(phases)[np.argsort(op.perm)], op.q)
+
+
 def pair_orbits(operations):
     """Yield k, l, orbit size and whether to add a distinct Hermitian reverse.
 
     The same operation moves both k points. The reverse of an ordered
     pair sometimes belongs to this very orbit, so count it only once.
     """
-    targets = np.array([op.targets for op in operations])
+    yield from permutation_pairs(np.array([op.targets for op in operations]))
+
+
+def permutation_pairs(targets):
+    """Pair orbits for a group of permutations on a common index set."""
     nk = targets.shape[1]
     seen = np.zeros((nk, nk), bool)
     for k, l in np.ndindex(nk, nk):
