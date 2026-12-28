@@ -30,8 +30,8 @@ class HydrogenTest(unittest.TestCase):
         cls.data = [calculate(ground, q) for q in cls.g.k]
         cls.roots = [FiniteQTDA(cls.g, q).solve(3) for q in cls.g.k]
 
-    def check_solution(self, roots):
-        model = from_dfpt(roots, reversed(self.data), skip_imaginary=True)
+    def check_solution(self, roots, **options):
+        model = from_dfpt(roots, reversed(self.data), skip_imaginary=True, **options)
         s = model.solve()
         self.assertLessEqual(s.residual_ry, 1e-10)
         gs, es = model.energy_surface(s.b, [0., 1.], nroots=2)
@@ -39,7 +39,7 @@ class HydrogenTest(unittest.TestCase):
         np.testing.assert_allclose(es[:, 0], [s.free_ry, s.energy_ry], atol=1e-10)
         cells = [[i, 0, 0] for i in range(3)]
         for density in carrier_densities(roots, s.a, cells):
-            self.assertAlmostEqual(density.sum()*self.g.dv, 1., delta=5e-5)
+            self.assertAlmostEqual(self.g.domain.sum(density.sum())*self.g.dv, 1., delta=5e-5)
         u = displacements_bohr(model, s.b, cells)
         # Check normalization and Ry/Ha conversion independently via the force constants.
         phase = np.exp(-2j*np.pi*(model.q @ np.array(cells).T))
@@ -52,6 +52,35 @@ class HydrogenTest(unittest.TestCase):
     def test_lda(self):
         s = self.check_solution(self.roots)
         self.assertAlmostEqual(s.energy_ry, 1.10053554, delta=2e-6)
+
+    def test_moving_levels(self):
+        from lr.kernel_motion import kernel_basis_response
+        from scipy.constants import atomic_mass, electron_mass
+
+        pulay = from_dfpt(self.roots, self.data, order=1, level=1, skip_imaginary=True)
+        manual = [dict(d, g_Ry=d["g_pulay_Ry"]) for d in self.data]
+        fixed = from_dfpt(self.roots, manual, skip_imaginary=True)
+        np.testing.assert_array_equal(pulay.coupling_ry, fixed.coupling_ry)
+
+        # Independent phonon phases at q and -q. The interaction must pick
+        # up the same phase and zero-point amplitude as the one-body term.
+        phase = np.exp(1j*np.random.default_rng(54).normal(size=pulay.phonon_ry.shape))
+        data = [dict(d, eigenvectors=d["eigenvectors"]*p, g_pulay_Ry=d["g_pulay_Ry"]*p[:, None, None, None])
+                for p, d in zip(phase, self.data)]
+        model = from_dfpt(self.roots, reversed(data), order=1, level=2, skip_imaginary=True)
+        if find_spec("stateid") and find_spec("spglib"):
+            reduced = from_dfpt(self.roots, data, level=2, kernel_symmetry=True, skip_imaginary=True)
+            np.testing.assert_allclose(reduced.coupling_ry, model.coupling_ry, atol=1.e-11, rtol=0)
+        dk = kernel_basis_response(self.roots)
+        expected = pulay.coupling_ry.copy()
+        mass = np.repeat(self.ground.masses, 3)*atomic_mass/electron_mass
+        for i, nu in zip(*np.nonzero(pulay.phonon_ry)):
+            u = pulay.eigenvectors[i, :, nu]/np.sqrt(mass*pulay.phonon_ry[i, nu])
+            expected[i, nu] += np.einsum("a,aqmn->qmn", u, dk[i])
+        self.assertGreater(np.max(abs(expected-pulay.coupling_ry)), 1.e-5)
+        np.testing.assert_allclose(model.coupling_ry, expected*phase[:, :, None, None, None], atol=1e-12)
+        self.assertAlmostEqual(model.solve().energy_ry, self.check_solution(self.roots, level=2).energy_ry,
+                               delta=1e-9)
 
     def test_coherent_carriers_against_sampled_bands(self):
         # A shifted, unordered k mesh. The two opposite Q sectors interfere
@@ -90,20 +119,24 @@ class HydrogenTest(unittest.TestCase):
         opts = dict(step=.0005, scf_tol=1e-13, symmetry_directions=True, scf_symmetry=True)
         with TemporaryDirectory() as cache:
             full = two_phonon(ground, [response], vertex="transport", **opts)
-            ref = from_dfpt(roots, [response], second_order=full, skip_imaginary=True)
-            with self.assertRaisesRegex(ValueError, "conventions"):
-                from_dfpt(roots, [response], second_order=full, pulay=False)
+            ref = from_dfpt(roots, [response], order=2, level=1, second_order=full, skip_imaginary=True)
+            with self.assertRaisesRegex(ValueError, "requires STE level 1"):
+                from_dfpt(roots, [response], second_order=full)
             without = dict(response)
             del without["g_pulay_Ry"], without["D_pulay_Ry_per_bohr"]
             with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):
-                from_dfpt(roots, [without], second_order=full, skip_imaginary=True)
+                from_dfpt(roots, [without], level=1, second_order=full, skip_imaginary=True)
             fixed = FiniteDisplacements(ground, q, cache_dir=cache, **opts)
+            with self.assertRaisesRegex(ValueError, "requires STE level 0"):
+                from_dfpt(roots, [response], level=1, second_order=fixed)
             fixed.populate_cache()
             fd = FiniteDisplacements(ground, q, vertex="corrected", cache_dir=cache, **opts)
+            with self.assertRaisesRegex(ValueError, "electron-hole kernel"):
+                from_dfpt(roots, [response], order=2, level=2, second_order=fd)
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
-                direct = from_dfpt(roots, [without], second_order=fd, skip_imaginary=True)
+                direct = from_dfpt(roots, [without], level=1, second_order=fd, skip_imaginary=True)
             self.assertEqual(fd.scf_count, 0)
-        linear = from_dfpt(roots, [response], pulay=True, skip_imaginary=True)
+        linear = from_dfpt(roots, [response], level=1, skip_imaginary=True)
         np.testing.assert_allclose(direct.coupling_ry, linear.coupling_ry, atol=1e-11)
         np.testing.assert_allclose(direct.coupling_ry, ref.coupling_ry, atol=1e-11)
         self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-6)
@@ -127,7 +160,8 @@ class HydrogenTest(unittest.TestCase):
         fd = FiniteDisplacements(self.ground, self.g.k[[1, 2, 0]])
         with patch.object(FiniteDisplacements, "potential_change", potential):
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
-                direct = from_dfpt(self.roots, reversed(data), second_order=fd, skip_imaginary=True)
+                direct = from_dfpt(self.roots, reversed(data), order=2, level=0, second_order=fd,
+                                   skip_imaginary=True)
             full = two_phonon(self.ground, [data[2], data[0], data[1]])
         with BytesIO() as buffer:
             np.savez(buffer, **full)
@@ -155,8 +189,27 @@ class HydrogenTest(unittest.TestCase):
         roots = [ExcitonSector.from_bse(self.g, gw.solve(qp, q, tda=True), 3) for q in self.g.k]
         s = self.check_solution(roots)
         self.assertAlmostEqual(s.energy_ry, 1.39545654, delta=5e-5)
+        moving = self.check_solution(roots, level=2, screening=gw)
+        self.assertGreater(abs(moving.energy_ry-s.energy_ry), 1e-5)
+        with self.assertRaisesRegex(ValueError, "GWScreening"):
+            from_dfpt(roots, self.data, level=2, skip_imaginary=True)
 
     def test_invalid_inputs(self):
+        with self.assertRaisesRegex(ValueError, "order 1 or 2"):
+            from_dfpt(self.roots, self.data, order=3)
+        with self.assertRaisesRegex(ValueError, "requires second_order"):
+            from_dfpt(self.roots, self.data, order=2, level=1)
+        with self.assertRaisesRegex(ValueError, "cannot use second_order"):
+            from_dfpt(self.roots, self.data, order=1, second_order={})
+        with self.assertRaisesRegex(ValueError, "level"):
+            from_dfpt(self.roots, self.data, level=3)
+        with self.assertRaisesRegex(ValueError, "level"):
+            from_dfpt(self.roots, self.data, kernel_symmetry=True)
+        with self.assertRaisesRegex(ValueError, "first-order"):
+            from_dfpt(self.roots, self.data, level=2, second_order={})
+        with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):
+            old = {k: v for k, v in self.data[0].items() if k != "g_pulay_Ry"}
+            from_dfpt(self.roots, [old], level=2, skip_imaginary=True)
         with self.assertRaisesRegex(ValueError, "Imaginary"):
             from_dfpt(self.roots, self.data)
         with self.assertRaisesRegex(ValueError, "Missing"):

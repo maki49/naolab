@@ -72,6 +72,7 @@ class Excitations:
     residuals: np.ndarray
     spin: str = "singlet"
     solver: str = "numpy"
+    interpolated: bool = False
 
 
 class _BSECache:
@@ -137,14 +138,15 @@ class GWScreening:
 
         nat = len(g.sites)
         rows = range(comm.rank, nat, comm.size)
+        self.ri_options = None
         if comm.size > 1 and len(set(comm.allgather(integrals is None))) != 1:
             raise ValueError("All ranks must agree on whether to fit or supply RI integrals")
         with _local_inputs(comm):
             if integrals is None:
-                options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
-                               auxiliary_files=auxiliary_files)
+                self.ri_options = dict(kernel="hf", singularity_correction="spencer", lcao_ecut=lcao_ecut,
+                                       auxiliary_files=auxiliary_files)
                 # Empty ranks participate in table construction and release.
-                integrals = spencer_integrals(g, self.mesh, rows, options, comm=comm)
+                integrals = spencer_integrals(g, self.mesh, rows, self.ri_options, comm=comm)
             elif comm.size > 1:
                 integrals = tuple({key: v for key, v in blocks.items() if key[0] in rows}
                                   for blocks in integrals)
@@ -473,7 +475,8 @@ class GWScreening:
             for idx, state in zip(indices, states, strict=True):
                 backend = "LibBSE" if native else "dense RI"
                 results[idx] = Excitations(self.g.k[idx].copy(), backend, *state, spin=spin,
-                                            solver="elpa" if distributed else "numpy")
+                                            solver="elpa" if distributed else "numpy",
+                                            interpolated=screened is not None)
                 pending.remove(idx)
         return [results[iq] for iq in requested]
 

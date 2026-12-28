@@ -189,12 +189,16 @@ class FiniteQTDA:
             v += 4*gga_response(density, grad, self.grad0, self.gga, divergence)
         return v
 
-    def _density(self, x, occ, virt, spin=None):
+    def transition_matrix(self, x, occ, virt, spin=None):
+        """Unweighted directed AO transition density at (k+Q,k)."""
         g = self.g
         c = g.c if spin is None else g.c[spin]
         # Electron on the left. X is stored in (hole, electron) order.
-        p = c[self.partner, :, virt] @ x.swapaxes(1, 2) @ c[:, :, occ].conj().swapaxes(1, 2)
-        return g.grid.density(p, self.sqrtw, self.q)
+        return c[self.partner, :, virt] @ x.swapaxes(1, 2) @ c[:, :, occ].conj().swapaxes(1, 2)
+
+    def _density(self, x, occ, virt, spin=None):
+        p = self.transition_matrix(x, occ, virt, spin)
+        return self.g.grid.density(p, self.sqrtw, self.q)
 
     def _project(self, field, occ, virt, spin=None):
         g = self.g
@@ -233,10 +237,19 @@ class FiniteQTDA:
         return self.exchange.reduced(vectors, self.partner, self.occ, self.virt,
                                      self.exchange_stars, actions)
 
-    def _scalar_local(self, x):
+    def transition_potential(self, vector):
+        """Frozen Hartree/XC field for one TDA column, with a leading spin axis."""
+        x = np.asarray(vector).reshape(self.gaps.shape)
+        if self.spin_blocks:
+            dn = np.zeros((2, self.fft.phase.size), complex)
+            for s, sl, occ, virt, shape in self.spin_blocks:
+                dn[s] = self._density(x[sl].reshape(shape), occ, virt, s)
+            return self.potential(dn)
         dn = self._density(x, self.occ, self.virt)
-        field = self.potential(dn.reshape(self.fft.phase.shape))
-        return self._project(field, self.occ, self.virt)
+        return self.potential(dn.reshape(self.fft.phase.shape))[None]
+
+    def _scalar_local(self, x):
+        return self._project(self.transition_potential(x)[0], self.occ, self.virt)
 
     def apply_block(self, vectors):
         """Apply independent columns, sharing EXX images only for a closed span."""
@@ -267,10 +280,7 @@ class FiniteQTDA:
         g = self.g
         x = np.asarray(vector).reshape(self.gaps.shape)
         if self.spin_blocks:
-            dn = np.zeros((2, self.fft.phase.size), complex)
-            for s, sl, occ, virt, shape in self.spin_blocks:
-                dn[s] = self._density(x[sl].reshape(shape), occ, virt, s)
-            fields = self.potential(dn)
+            fields = self.transition_potential(x)
             local = np.empty(x.size, complex)
             for s, sl, occ, virt, _ in self.spin_blocks:
                 local[sl] = self._project(fields[s], occ, virt, s).ravel()

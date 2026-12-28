@@ -124,6 +124,8 @@ $$
 
 原生 CPU 核按空间块流式计算 AO 及梯度，临时数组随线程复用。[数值测试](test/test_periodic_grid.py)对照独立 Bloch 和，覆盖复数有向输入、移出原胞的原子、不等 AO 数、格点分片及加权伴随关系。
 
+[`ao_connection`](transport.py) 用单侧重叠导数构造 $A_k=S_k^{-1}\langle\Phi_k|\partial_{\rm ket}\Phi_k\rangle$，形状为 `(k, axis, AO, AO)`。对 $K=k+q$，`transported_projection(grid, field, partner, connection)` 分别给出 $\langle Z_K|V_q|\Phi_k\rangle$ 和 $\langle\Phi_K|V_q|Z_k\rangle$，其中 $Z= -\nabla\Phi-\Phi A$ 按列对各自中心求导。两块都含体积元，调用方选取移动原子对应的行或列，并处理权重和 MPI 归约。见 [STE 一阶核导数](../ste/README.md#核导数与投影)。
+
 ### 平面波的双中心积分
 
 [`plane_wave_matrices`](two_center.py) 的 `q` 是未折叠的倒格分数坐标。令 $\boldsymbol\kappa$ 为对应的笛卡尔波矢。函数计算 $e^{i\boldsymbol\kappa\cdot\mathbf r}$ 的 AO 矩阵，传入 `polarization` 时计算沿该方向的对称化动量。QED 发射传入 $-q$ 和共轭偏振。MPI 按有向原子对分工，返回值需要在调用端归并一次。

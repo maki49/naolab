@@ -1,0 +1,188 @@
+"""Compare finite-q kernel derivatives with real displaced H2 supercells."""
+from dataclasses import replace
+from importlib.util import find_spec
+from pathlib import Path
+import unittest
+
+import numpy as np
+from pyabacus.ModuleGint import GridIntegrator
+
+from abacus_io import load_orbitals
+from ao import TwoCenter
+from dft import run_scf
+from lr.bse import Excitations, GWScreening
+from lr.excitons import ExcitonBasis, ExcitonSector
+from lr.finite_q import FiniteQTDA
+from lr.kernel_motion import _direct, kernel_basis_response
+from lr.periodic_orbitals import PeriodicOrbitals
+from periodic.images import image_displacements
+from ri.integrals import fit_periodic
+
+
+class Supercell:
+    """Three cells at Gamma. One 1s AO and one s auxiliary per H."""
+
+    def __init__(self, roots):
+        self.basis = basis = ExcitonBasis(roots)
+        self.g = g = basis.g
+        self.lattice = np.diag([3, 1, 1]) @ g.lattice
+        self.sites = np.concatenate([g.sites + i*g.lattice[0] for i in range(3)])
+        self.tables = TwoCenter(load_orbitals(g.orbital_files))
+        self.phase = np.exp(2j*np.pi*np.outer(np.arange(3), g.k[:, 0]))/np.sqrt(3)
+        self.c = np.einsum("rk,kub->rukb", self.phase, g.c).reshape(6, 6)
+        self.x = np.zeros((basis.size, 3, 3), complex)
+        for sector, sl in zip(basis.roots, basis.slices):
+            self.x[sl, np.arange(3), sector.partner] = sector.channels[0][-1][:, :, 0, 0]
+
+    def overlap(self, a, b):
+        t = self.tables
+        orbital = t.orbitals[0]
+        s = np.zeros((6, 6))
+        for i, j in np.ndindex(s.shape):
+            _, r = image_displacements(self.lattice, b[j]-a[i], 2*t.basis.rcut_max())
+            s[i, j] = t.s.calculate_batch(orbital, orbital, r, cal_grad=False)[0].sum()
+        return s
+
+    def displaced(self, step):
+        sites = self.sites.copy()
+        sites[0, 0] += step
+        # Polar alignment from cross-geometry overlaps, no AO derivatives.
+        s = self.overlap(sites, sites)
+        y = self.overlap(sites, self.sites) @ self.c
+        a = np.linalg.solve(s, y)
+        e, u = np.linalg.eigh(y.conj().T @ a)
+        return sites, a @ (u/np.sqrt(e)) @ u.conj().T
+
+    def local(self, sites, c):
+        g = self.g
+        mesh = (3*g.mesh[0], *g.mesh[1:])
+        grid = GridIntegrator(self.lattice, sites, g.species*3, g.basis, mesh)
+        psi = grid.sample_bloch(np.zeros((1, 3)), c[None], None)[0]
+        rho = np.einsum("nkl,pk,pl->np", self.x, psi[:, ::2].conj(), psi[:, 1::2], optimize=True)
+        # Apply the same frozen LR kernels to all displaced densities,
+        # resolving their Fourier components along the three cells.
+        result = np.zeros((len(rho), len(rho)), complex)
+        for root in self.basis.roots:
+            phase = np.exp(-2j*np.pi*np.arange(3)*root.q[0])/np.sqrt(3)
+            part = np.einsum("r,nrp->np", phase, rho.reshape(len(rho), 3, -1))
+            slab = part.reshape(len(rho), *g.mesh)[(slice(None),)+g.domain.real_slice]
+            field = [root.tda.potential(d).ravel() for d in slab]
+            result += g.dv*slab.reshape(len(rho), -1).conj() @ np.array(field).T
+        return g.domain.sum(result)
+
+    def ri(self, sites, c, options, *, alpha=1., gw=None, factor=0):
+        g = self.g
+        cs, vs, _, _ = fit_periodic(self.lattice, sites, g.species*3, g.orbital_files,
+                                     np.ones(3, int), options, None)
+        v = np.zeros((6, 6))
+        b = np.zeros((6, 6, 6))
+        for (i, j, _), block in vs.items():
+            v[i, j] += block.item()
+        for (i, j, _), block in cs.items():
+            b[i, i, j] += block.item()
+            b[i, j, i] += block.item()
+        b = c.conj().T @ b @ c
+        w = v
+        if gw is not None:
+            def unfold(a):
+                return np.einsum("rk,kij,tk->ritj", self.phase, a, self.phase.conj()).reshape(6, 6)
+            v0, w0 = unfold(gw.vq), unfold(gw.wq)
+            # Only auxiliary 0 moves. Its cross overlap with itself is
+            # even, so using the on-site value is exact to first order.
+            cross = v0.copy()
+            cross[0] = v[0]
+            project = cross @ np.linalg.inv(v0)
+            w = v + project @ (w0-v0) @ project.conj().T
+        direct = np.einsum("pij,pq,qab->iajb", b[:, ::2, ::2].conj(), w, b[:, 1::2, 1::2])
+        t = b[:, ::2, 1::2].reshape(6, 9)
+        x = self.x.reshape(-1, 9)
+        return 2*x.conj() @ (factor*t.conj().T @ v @ t - alpha*direct.reshape(9, 9)) @ x.T
+
+    def check(self, evaluate, screening=None, step=2.e-4):
+        ref = (evaluate(*self.displaced(step))-evaluate(*self.displaced(-step)))/(2*step)
+        dk = kernel_basis_response(self.basis, screening=screening)
+        actual = np.empty_like(ref)
+        for iq, q in enumerate(self.basis.q):
+            for i, Q in enumerate(self.basis.q):
+                d = self.basis.q-Q-q
+                j = np.argmin(np.linalg.norm(d-np.rint(d), axis=1))
+                actual[self.basis.slices[j], self.basis.slices[i]] = dk[iq, 0, i]/3
+        np.testing.assert_allclose(actual, ref, atol=3.e-7, rtol=0.)
+        return dk
+
+
+class KernelTest(unittest.TestCase):
+    def test_direct_projection(self):
+        rng = np.random.default_rng(901)
+
+        def random(*shape):
+            return rng.normal(size=shape) + 1j*rng.normal(size=shape)
+
+        h, dh = random(7, 3, 3), random(2, 7, 3, 3)
+        e, de = random(7, 5, 5), random(2, 7, 5, 5)
+        y, x = random(4, 3, 5), random(6, 3, 5)
+        ref = np.einsum("mia,pij,dpab,njb->dmn", y.conj(), h.conj(), de, x)
+        ref += np.einsum("mia,dpij,pab,njb->dmn", y.conj(), dh.conj(), e, x)
+        np.testing.assert_allclose(_direct(h, dh, e, de, y, x), ref, atol=1.e-11, rtol=1.e-12)
+
+    def test_lda(self):
+        state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
+        g = PeriodicOrbitals.from_scf(state)
+        sc = Supercell([FiniteQTDA(g, q).solve(3) for q in g.k[::-1]])
+        sc.check(sc.local)
+
+    def test_collinear_singlet(self):
+        state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
+        g = PeriodicOrbitals.from_scf(state)
+        scalar = FiniteQTDA(g, np.zeros(3), kernel="rpa").solve(2)
+
+        def double(a):
+            return np.stack([a, a])
+
+        split = dict(state, nspin=2, coefficients=double(g.c), eigenvalues_Ry=double(g.e),
+                     occupations=double(g.occupations)/2, spin_density=double(state["density"])/2)
+        sector = FiniteQTDA.from_scf(split, np.zeros(3), kernel="rpa")
+        collinear = replace(scalar, sector=sector, x=np.vstack([scalar.x, scalar.x])/np.sqrt(2))
+        np.testing.assert_allclose(kernel_basis_response([scalar]), kernel_basis_response([collinear]), atol=1e-12)
+
+    @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
+    def test_ddh(self):
+        state = run_scf(Path(__file__).resolve().parents[2]/"dfpt/examples/h2-ddh")
+        g = PeriodicOrbitals.from_scf(state)
+        roots = [FiniteQTDA(g, q).solve(3) for q in g.k]
+        sc = Supercell(roots)
+        alpha = roots[0].sector.alpha
+        dk = sc.check(lambda sites, c: sc.local(sites, c) + sc.ri(sites, c, g.exchange.options, alpha=alpha))
+        if find_spec("stateid") and find_spec("spglib"):
+            reduced = kernel_basis_response(roots, symmetry=True)
+            np.testing.assert_allclose(reduced, dk, atol=2.e-10, rtol=0)
+            # Deliberately retain different states at symmetry-related Q.
+            broken = [replace(r, energies_ry=r.energies_ry[:1], x=r.x[:, :1]) for r in roots]
+            broken[2] = replace(broken[2], energies_ry=roots[2].energies_ry[1:2], x=roots[2].x[:, 1:2])
+            with self.assertRaisesRegex(ValueError, "not closed"):
+                kernel_basis_response(broken, symmetry=True)
+
+    @unittest.skipUnless(find_spec("pyabacus.ModuleRI"), "needs RI fitting")
+    def test_bse(self):
+        state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
+        gw = GWScreening(state)
+        gw.wq = gw.dense_wq
+        g = gw.g
+        c = np.einsum("kub,st->ksubt", g.c, np.eye(2)).reshape(3, 2, 2, 4)
+        doubled = GWScreening(dict(state, nspin=4, coefficients=c, eigenvalues_Ry=g.e.repeat(2, axis=1),
+                                    occupations=g.occ.repeat(2, axis=1)/2))
+        doubled.wq = gw.wq
+        # General complex columns also test off-diagonal matrix elements.
+        rng = np.random.default_rng(147)
+        for spin, factor in (("singlet", 2), ("triplet", 0)):
+            states, spinors = [], []
+            for q in g.k:
+                x = np.linalg.qr(rng.normal(size=(3, 3))+1j*rng.normal(size=(3, 3)))[0]
+                s = Excitations(q, "dense RI", np.ones(3), x, x*0, np.zeros(3), spin=spin)
+                states.append(s)
+                channel = np.diag([1., 1. if factor else -1.])/np.sqrt(2)
+                z = np.einsum("kn,st->kstn", x, channel).reshape(12, 3)
+                spinors.append(ExcitonSector.from_bse(doubled.g, replace(s, x=z, y=z*0, spin="spinor"), 3))
+            sc = Supercell([ExcitonSector.from_bse(gw.g, s, 3) for s in states])
+            dk = sc.check(lambda sites, c: sc.ri(sites, c, gw.ri_options, gw=gw, factor=factor), gw)
+            np.testing.assert_allclose(kernel_basis_response(spinors, screening=doubled), dk, atol=2e-12)

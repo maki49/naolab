@@ -19,7 +19,7 @@ from dft import run_scf
 from .displacement_cache import DisplacementCache
 from .displacements import DisplacementPlan
 from .ground import GroundState
-from .phonons import Supercell, inverse_sqrt_mass
+from .phonons import Supercell, zero_point_displacements
 from .pulay import FoldedFrame, AnalyticCorrection, cross_overlap
 
 
@@ -374,7 +374,7 @@ class FiniteDisplacements:
         trailing shape. The leading phonon indices follow self.q in both the
         inputs and the returned array. The Taylor factor 1/2 is included.
         """
-        z = _zero_point(self.g.masses, omega2, eigenvectors, valid)
+        z = zero_point_displacements(self.g.masses, omega2, eigenvectors, valid)
         if len(z) != len(self.q):
             raise ValueError("Expected one set of phonon modes per momentum")
         second = self._accumulate(shape, project=project)
@@ -408,23 +408,9 @@ class FiniteDisplacements:
         return second
 
 
-def _zero_point(masses, omega2, eigenvectors, valid):
-    inv = inverse_sqrt_mass(masses)
-    e, w2, valid = np.asarray(eigenvectors), np.asarray(omega2), np.asarray(valid, bool)
-    m = len(inv)
-    if (w2.ndim != 2 or w2.shape[1] != m or e.shape != (len(w2), m, m)
-            or valid.shape != w2.shape or np.iscomplexobj(w2) or not np.isfinite(w2).all()
-            or np.any(w2[valid] <= 0) or not np.isfinite(e).all()
-            or not np.allclose(e.conj().swapaxes(-1, -2) @ e, np.eye(m), atol=1e-8, rtol=0)):
-        raise ValueError("Inconsistent phonon modes")
-    scale = np.zeros_like(w2, float)
-    scale[valid] = 1/np.sqrt(2*np.sqrt(w2[valid]))
-    return e * inv[None, :, None] * scale[:, None, :]
-
-
 def project_modes(second, masses, omega2, eigenvectors, valid):
     """Contract both Cartesian indices with zero-point displacements, including 1/2."""
-    z = _zero_point(masses, omega2, eigenvectors, valid)
+    z = zero_point_displacements(masses, omega2, eigenvectors, valid)
     return _contract(second, z)
 
 
@@ -466,7 +452,7 @@ def calculate(ground, responses, **options):
     e = np.stack([d["eigenvectors"] for d in data])
     w2 = np.stack([d["omega2_au"] for d in data])
     valid = np.stack([d["valid_mode"] for d in data])
-    z = _zero_point(g.masses, w2, e, valid)
+    z = zero_point_displacements(g.masses, w2, e, valid)
     second, first = fd.cartesian()
     g2 = _contract(second, z)
     return dict(q=fd.q, k=g.k, k_weights=g.weights, k_plus_q_qp=fd.partner[fd.plus],
