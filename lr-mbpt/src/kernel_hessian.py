@@ -1,0 +1,180 @@
+"""Cartesian Hessian of a frozen real-space interaction in the AO polar frame."""
+import numpy as np
+
+from abacus_io import load_orbitals
+from ao.transport import PolarTransport
+from .kernel_motion import _first_derivative, _kernel_setup, _ri_products
+
+
+def _density_matrix(root, channel, row):
+    spin, occ, virt, x = root.channels[channel]
+    p = root.tda.transition_matrix(x[row], occ, virt, spin if root.g.nspin == 2 else None)
+    return p * root.tda.sqrtw[:, None, None]
+
+
+def _project_field(frame, grid, partner, field):
+    """<Phi, Xi, Q Phi'' | field | Phi, Xi, Q Phi''> for the needed blocks."""
+    nk, n = len(partner), frame.offsets[-1]
+    shape = (nk, n, n)
+    v = np.zeros(shape, complex)
+    left, right = np.zeros((2, 3, *shape), complex)
+    ll, rr = np.zeros((2, 6, *shape), complex)
+    lr = np.zeros((3, 3, *shape), complex)
+    for part, phi, z, zz in frame.tiles(grid, second=True):
+        w = field[part, None]*grid.integrator.grid_weight
+        for k, K in enumerate(partner):
+            a = phi[K].conj().T
+            b = w*phi[k]
+            v[k] += a @ b
+            left[:, k] += z[K].conj().swapaxes(-1, -2) @ b
+            right[:, k] += (a*w.T) @ z[k]
+            ll[:, k] += zz[K].conj().swapaxes(-1, -2) @ b
+            rr[:, k] += (a*w.T) @ zz[k]
+            lr[:, :, k] += z[K, :, None].conj().swapaxes(-1, -2) @ (w*z[k])
+    return v, left, right, ll, rr, lr
+
+
+def _one_leg(frame, a, matrix, z, zz, final, intermediate):
+    """Contract one moving orbital of <rho_target|K|rho_source>.
+
+    a is the transition AO matrix with the moving index first. Store the
+    ordered -Xi_i W_j and normalization terms. The transpose with q,p
+    exchanged supplies the opposite ordering, so split Phi_ij in half.
+    """
+    n = len(frame.ao)
+    out = np.empty((n, 3, n, 3), complex)
+    offsets = frame.offsets[:-1]
+    dual = (frame.inverse[final] @ matrix).conj() @ a.T
+    direct = np.einsum('duv,uv->du', zz.conj(), a)
+    direct = .5*np.add.reduceat(direct, offsets, axis=1)
+    for x in range(3):
+        same = z[x].conj() @ a.T
+        for y in range(3):
+            term = -frame.w[intermediate, y]*same - .5*frame.gram[intermediate, x, y]*dual
+            block = np.add.reduceat(np.add.reduceat(term, offsets, axis=0), offsets, axis=1)
+            block.flat[::n+1] += direct[frame.component[x][y]]
+            out[:, x, :, y] = block
+    return out
+
+
+def _same_end(basis, frame, plus, minus, result, target, weight):
+    """Both derivatives on the source pair, then the reverse adjoint."""
+    roots, g = basis.roots, basis.g
+    dest = roots[target]
+    offsets = frame.offsets[:-1]
+    m = 3*len(offsets)
+    for row, amps in enumerate(zip(*(x for _, _, _, x in dest.channels))):
+        fields = dest.tda.transition_potential(np.concatenate([x.ravel() for x in amps]))
+        for channel, (spin, *_) in enumerate(dest.channels):
+            v, l, r, ll, rr, lr = _project_field(frame, g.grid, dest.partner, fields[spin].ravel())
+            for i, source in enumerate(roots):
+                t = plus[target, minus[i]]
+                for col in range(len(source.energies_ry)):
+                    dm = _density_matrix(source, channel, col)
+                    for p, shift in enumerate(roots):
+                        q = plus[t, minus[p]]
+                        block = np.zeros((m, m), complex)
+                        for k, K in enumerate(source.partner):
+                            # Electron goes from K to K+t, hole from k to k-t.
+                            h = roots[minus[t]].partner[k]
+                            hp = roots[minus[p]].partner[k]
+                            electron = _one_leg(frame, dm[k], v[k], l[:, k], ll[:, k],
+                                                dest.partner[k], shift.partner[K])
+                            hole = _one_leg(frame, dm[k].conj().T, v[h].conj().T,
+                                            r[:, h].conj().transpose(0, 2, 1),
+                                            rr[:, h].conj().transpose(0, 2, 1), h, hp)
+                            # One derivative on each particle, meeting at Q_target.
+                            mixed = lr[:, :, hp].conj()*dm[k]
+                            mixed = np.add.reduceat(np.add.reduceat(mixed, offsets, axis=2), offsets, axis=3)
+                            pair = electron + hole.conj() + mixed.transpose(2, 0, 3, 1)
+                            block += pair.reshape(m, m)
+                        block *= weight
+                        result[q, p, :, :, i, row, col] += block
+                        result[p, q, :, :, i, row, col] += block.T
+                        result[minus[q], minus[p], :, :, target, col, row] += block.conj()
+                        result[minus[p], minus[q], :, :, target, col, row] += block.conj().T
+
+
+def _density_derivatives(basis, frame, middle, rows):
+    """First derivatives ending at a common momentum, in an exciton strip."""
+    g = basis.g
+    offsets = frame.offsets[:-1]
+    out = np.zeros((len(rows), len(offsets), 3, g.nspin, g.grid.npoints), complex)
+    inverse = np.argsort(middle.partner)
+    for channel, (spin, *_) in enumerate(middle.channels):
+        matrices = [_density_matrix(basis.roots[i], channel, row) for i, row in rows]
+        for part, phi, z, _ in frame.tiles(g.grid, second=False):
+            for n, ((i, _), dm) in enumerate(zip(rows, matrices)):
+                for k, K in enumerate(basis.roots[i].partner):
+                    e = z[middle.partner[k]]*(phi[k].conj() @ dm[k].T)
+                    h = z[inverse[K]].conj()*(phi[K] @ dm[k])
+                    total = np.add.reduceat(e+h, offsets, axis=2)
+                    out[n, :, :, spin, part] += total.transpose(2, 0, 1)
+    return out.reshape(len(rows), 3*len(offsets), -1)
+
+
+def _cross_ends(basis, frame, plus, minus, result, target, weight):
+    """<rho^I | K | rho^J> with no occupied/empty orbital samples on the mesh."""
+    middle, g = basis.roots[target], basis.g
+    tda = middle.tda
+    nm = 3*len(g.sites)
+    ns = len(middle.energies_ry)
+    rows = list(np.ndindex(len(basis.roots), ns))
+    # A common strip width on all FFT ranks, including unequal real slabs.
+    grid_size = nm*g.nspin*np.prod(g.mesh)
+    matrix_size = len(g.k)*frame.offsets[-1]**2
+    width = max(1, (64 << 20)//(16*max(grid_size, matrix_size)))
+    shape = tda.fft.phase.shape
+    for start in range(0, len(rows), width):
+        cols = rows[start:start+width]
+        rho = _density_derivatives(basis, frame, middle, cols)
+        field = np.empty_like(rho)
+        for a, b in np.ndindex(len(cols), nm):
+            d = rho[a, b]
+            field[a, b] = tda.potential(d if g.nspin == 2 else d.reshape(shape)).ravel()
+        for end in range(0, len(rows), width):
+            bra = rows[end:end+width]
+            left = rho if start == end else _density_derivatives(basis, frame, middle, bra)
+            for a, (j, row) in enumerate(bra):
+                q = plus[j, minus[target]]
+                for b, (i, col) in enumerate(cols):
+                    p = plus[target, minus[i]]
+                    block = (weight*g.dv)*(left[a].conj() @ field[b].T)
+                    result[q, p, :, :, i, row, col] += block
+                    result[p, q, :, :, i, row, col] += block.T
+
+
+def kernel_basis_hessian(roots, *, screening=None, symmetry=False, return_first=False):
+    """Return d²K[q,p,I,J,Q,final,initial] in Ry/Bohr² before Taylor and mode factors.
+
+    As for kernel_basis_response, supply a closed set of finite-Q TDA
+    roots or resonant BSE sectors and their GWScreening. With return_first
+    return (dK, d²K), reusing the orbitals, sewing matrices and RI fit.
+    """
+    basis, plus, reduction = _kernel_setup(roots, screening, symmetry)
+    g, sectors = basis.g, basis.roots
+    n, m, ns = len(sectors), 3*len(g.sites), len(sectors[0].energies_ry)
+    tda = sectors[0].tda
+    zero = np.argmin(np.linalg.norm(basis.q-np.rint(basis.q), axis=1))
+    minus = np.argsort(plus, axis=1)[:, zero]
+    frame = PolarTransport(load_orbitals(g.orbital_files), g.lattice, g.sites, g.species, g.k)
+    result = np.zeros((n, n, m, m, n, ns, ns), complex)
+    if tda is not None:
+        targets = reduction.fields() if reduction else ((j, 1) for j in range(n))
+        for j, weight in targets:
+            _same_end(basis, frame, plus, minus, result, j, weight)
+            _cross_ends(basis, frame, plus, minus, result, j, weight)
+    ri = None
+    if tda is None or tda.alpha:
+        from .kernel_ri_hessian import ri_hessian
+        ri = _ri_products(basis, frame.w, screening, hessians=True)
+        ri_hessian(basis, frame, plus, minus, result, ri, reduction)
+    comm = g.comm if tda is not None else screening.comm
+    if comm.size > 1:
+        from mpi4py import MPI
+        comm.Allreduce(MPI.IN_PLACE, result)
+    if reduction:
+        result = reduction.restore_hessian(result, plus)
+    if return_first:
+        return _first_derivative(basis, plus, reduction, frame.w, screening, ri), result
+    return result

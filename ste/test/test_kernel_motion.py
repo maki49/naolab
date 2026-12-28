@@ -14,9 +14,10 @@ from lr.bse import Excitations, GWScreening
 from lr.excitons import ExcitonBasis, ExcitonSector
 from lr.finite_q import FiniteQTDA
 from lr.kernel_motion import _direct, kernel_basis_response
+from lr.kernel_hessian import kernel_basis_hessian
 from lr.periodic_orbitals import PeriodicOrbitals
 from periodic.images import image_displacements
-from ri.integrals import fit_periodic
+from ri.integrals import ri_tables
 
 
 class Supercell:
@@ -45,7 +46,10 @@ class Supercell:
 
     def displaced(self, step):
         sites = self.sites.copy()
-        sites[0, 0] += step
+        if np.ndim(step):
+            sites += step
+        else:
+            sites[0, 0] += step
         # Polar alignment from cross-geometry overlaps, no AO derivatives.
         s = self.overlap(sites, sites)
         y = self.overlap(sites, self.sites) @ self.c
@@ -70,10 +74,14 @@ class Supercell:
             result += g.dv*slab.reshape(len(rho), -1).conj() @ np.array(field).T
         return g.domain.sum(result)
 
-    def ri(self, sites, c, options, *, alpha=1., gw=None, factor=0):
+    def setup_ri(self, test, options, screened=False):
         g = self.g
-        cs, vs, _, _ = fit_periodic(self.lattice, sites, g.species*3, g.orbital_files,
-                                     np.ones(3, int), options, None)
+        self.tables_ri = test.enterContext(ri_tables(self.lattice, g.species*3, g.orbital_files, options))
+        if screened:
+            self.cross = test.enterContext(ri_tables(self.lattice, g.species*6, g.orbital_files, options))
+
+    def ri(self, sites, c, *, alpha=1., gw=None, factor=0):
+        cs, vs, _, _ = self.tables_ri.compute(sites, derivatives=False)
         v = np.zeros((6, 6))
         b = np.zeros((6, 6, 6))
         for (i, j, _), block in vs.items():
@@ -87,10 +95,13 @@ class Supercell:
             def unfold(a):
                 return np.einsum("rk,kij,tk->ritj", self.phase, a, self.phase.conj()).reshape(6, 6)
             v0, w0 = unfold(gw.vq), unfold(gw.wq)
-            # Only auxiliary 0 moves. Its cross overlap with itself is
-            # even, so using the on-site value is exact to first order.
-            cross = v0.copy()
-            cross[0] = v[0]
+            # Cross metric between all moving and equilibrium auxiliaries,
+            # including on-site terms which start at second order.
+            _, vs, _, _ = self.cross.compute(np.vstack([sites, self.sites]), derivatives=False)
+            cross = np.zeros_like(v)
+            for (i, j, _), block in vs.items():
+                if i < 6 <= j:
+                    cross[i, j-6] += block.item()
             project = cross @ np.linalg.inv(v0)
             w = v + project @ (w0-v0) @ project.conj().T
         direct = np.einsum("pij,pq,qab->iajb", b[:, ::2, ::2].conj(), w, b[:, 1::2, 1::2])
@@ -108,6 +119,30 @@ class Supercell:
                 j = np.argmin(np.linalg.norm(d-np.rint(d), axis=1))
                 actual[self.basis.slices[j], self.basis.slices[i]] = dk[iq, 0, i]/3
         np.testing.assert_allclose(actual, ref, atol=3.e-7, rtol=0.)
+        return dk
+
+    def check_hessian(self, evaluate, first_order, screening=None, *, step=.002, atol=5.e-6):
+        # A mixed derivative containing both coincident and distinct
+        # coordinates, different cells and longitudinal/transverse motion.
+        u, v = np.zeros((2, 6, 3))
+        u[0, 0], u[3, 0], u[4, 1] = .6, .2, .4
+        v[0, 0], v[2, 0], v[5, 1] = .55, -.8, -.43
+        ref = sum(a*b*evaluate(*self.displaced(step*(a*u+b*v)))
+                  for a, b in ((1, 1), (-1, -1), (1, -1), (-1, 1)))/(4*step**2)
+        linear, dk = kernel_basis_hessian(self.basis, screening=screening, return_first=True)
+        np.testing.assert_allclose(linear, first_order, atol=1.e-11, rtol=0.)
+        np.testing.assert_allclose(dk, dk.transpose(1, 0, 3, 2, 4, 5, 6), atol=2.e-12)
+        phase = np.exp(-2j*np.pi*np.outer(self.basis.q[:, 0], np.arange(3)))/3
+        first, second = phase @ u.reshape(3, 6), phase @ v.reshape(3, 6)
+        blocks = np.einsum("qi,pj,qpijkmn->qpkmn", first, second, dk)
+        actual = np.zeros_like(ref)
+        for q, p, i in np.ndindex(3, 3, 3):
+            points = self.basis.q
+            diff = points-points[i]-points[q]-points[p]
+            j = np.argmin(np.linalg.norm(diff-np.rint(diff), axis=1))
+            actual[self.basis.slices[j], self.basis.slices[i]] += blocks[q, p, i]
+        np.testing.assert_allclose(actual, actual.conj().T, atol=2.e-12)
+        np.testing.assert_allclose(actual, ref, atol=atol, rtol=0.)
         return dk
 
 
@@ -129,7 +164,8 @@ class KernelTest(unittest.TestCase):
         state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
         g = PeriodicOrbitals.from_scf(state)
         sc = Supercell([FiniteQTDA(g, q).solve(3) for q in g.k[::-1]])
-        sc.check(sc.local)
+        dk = sc.check(sc.local)
+        sc.check_hessian(sc.local, dk, step=.0004, atol=1.e-7)
 
     def test_collinear_singlet(self):
         state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
@@ -143,7 +179,8 @@ class KernelTest(unittest.TestCase):
                      occupations=double(g.occupations)/2, spin_density=double(state["density"])/2)
         sector = FiniteQTDA.from_scf(split, np.zeros(3), kernel="rpa")
         collinear = replace(scalar, sector=sector, x=np.vstack([scalar.x, scalar.x])/np.sqrt(2))
-        np.testing.assert_allclose(kernel_basis_response([scalar]), kernel_basis_response([collinear]), atol=1e-12)
+        for response in (kernel_basis_response, kernel_basis_hessian):
+            np.testing.assert_allclose(response([scalar]), response([collinear]), atol=1e-12)
 
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
     def test_ddh(self):
@@ -152,10 +189,18 @@ class KernelTest(unittest.TestCase):
         roots = [FiniteQTDA(g, q).solve(3) for q in g.k]
         sc = Supercell(roots)
         alpha = roots[0].sector.alpha
-        dk = sc.check(lambda sites, c: sc.local(sites, c) + sc.ri(sites, c, g.exchange.options, alpha=alpha))
+        sc.setup_ri(self, g.exchange.options)
+
+        def evaluate(sites, c):
+            return sc.local(sites, c) + sc.ri(sites, c, alpha=alpha)
+
+        dk = sc.check(evaluate)
+        dd = sc.check_hessian(evaluate, dk)
         if find_spec("stateid") and find_spec("spglib"):
             reduced = kernel_basis_response(roots, symmetry=True)
             np.testing.assert_allclose(reduced, dk, atol=2.e-10, rtol=0)
+            reduced2 = kernel_basis_hessian(roots, symmetry=True)
+            np.testing.assert_allclose(reduced2, dd, atol=1.e-8, rtol=0.)
             # Deliberately retain different states at symmetry-related Q.
             broken = [replace(r, energies_ry=r.energies_ry[:1], x=r.x[:, :1]) for r in roots]
             broken[2] = replace(broken[2], energies_ry=roots[2].energies_ry[1:2], x=roots[2].x[:, 1:2])
@@ -184,5 +229,14 @@ class KernelTest(unittest.TestCase):
                 z = np.einsum("kn,st->kstn", x, channel).reshape(12, 3)
                 spinors.append(ExcitonSector.from_bse(doubled.g, replace(s, x=z, y=z*0, spin="spinor"), 3))
             sc = Supercell([ExcitonSector.from_bse(gw.g, s, 3) for s in states])
-            dk = sc.check(lambda sites, c: sc.ri(sites, c, gw.ri_options, gw=gw, factor=factor), gw)
+            sc.setup_ri(self, gw.ri_options, screened=True)
+
+            def evaluate(sites, c):
+                return sc.ri(sites, c, gw=gw, factor=factor)
+
+            dk = sc.check(evaluate, gw)
+            # At much smaller steps radial interpolation noise in the
+            # cross metric is amplified by the second difference.
+            dd = sc.check_hessian(evaluate, dk, gw, step=.005)
+            np.testing.assert_allclose(kernel_basis_hessian(spinors, screening=doubled), dd, atol=2e-12)
             np.testing.assert_allclose(kernel_basis_response(spinors, screening=doubled), dk, atol=2e-12)

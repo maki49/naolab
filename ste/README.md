@@ -63,7 +63,7 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 |---|---|---|---|
 | 0 | `g_Ry` | `fixed` | 固定平衡 AO 和核 |
 | 1 | `g_pulay_Ry` | `transport` 或 `corrected` | 在移动表象中冻结核矩阵 |
-| 2 | `g_pulay_Ry` | 暂不支持 | 冻结实空间核，保留其两侧的 AO 移动响应 |
+| 2 | `g_pulay_Ry` | `transport` 或 `corrected` | 冻结实空间核，保留其两侧的 AO 移动响应 |
 
 二阶模型保留同一 `level` 的一阶项。程序检查二阶数据的 `vertex` 与 `level` 是否匹配。缺少 `vertex` 标记的旧文件按 `fixed` 处理。
 
@@ -95,7 +95,7 @@ responses = (calculate(ground, q) for q in g.k)
 model = from_dfpt(roots, responses, level=2, screening=gw, skip_imaginary=True)
 ```
 
-Level 2 支持 `FiniteQTDA` 的标量、共线自旋通道及闭壳层杂化核，也支持 `ExcitonSector.from_bse` 的单重态、三重态或旋量通道。BSE 要求所有根使用同一自旋通道和同一网格上的内部 RI 拟合。外部 `integrals=` 和粗网格 `screened=` 缺少对应的移动基导数信息。BSE 仍用 DFT 的电声顶角，未求 GW 自能的位移导数。Level 2 目前只实现了核矩阵对位移的一阶导数。
+Level 2 支持 `FiniteQTDA` 的标量、共线自旋通道及闭壳层杂化核，也支持 `ExcitonSector.from_bse` 的单重态、三重态或旋量通道。BSE 要求所有根使用同一自旋通道和同一网格上的内部 RI 拟合。外部 `integrals=` 和粗网格 `screened=` 缺少对应的移动基导数信息。BSE 仍用 DFT 的电声顶角，未求 GW 自能的位移导数。二阶模型还需满足单粒子 Pulay 路径的限制，当前 `FiniteDisplacements` 只为标量绝缘体生成这两种二阶单粒子顶角。
 
 ### 核导数与投影
 
@@ -140,7 +140,7 @@ $$
 
 ## 二阶激子–声子耦合
 
-沿用上面的有限 $Q$ TDA 或 GW–BSE 输入和 `roots`。二阶模型在两个阶次都冻结平衡态的电子–空穴相互作用矩阵，单粒子势保留基态电子自洽屏蔽。只需要激子耦合时，将 `FiniteDisplacements` 直接传给 `from_dfpt`，一阶响应可用生成器逐个提供。
+沿用上面的有限 $Q$ TDA 或 GW–BSE 输入和 `roots`。二阶模型的单粒子势保留基态电子自洽屏蔽。Level 0 和 1 冻结电子–空穴核矩阵，Level 2 只冻结实空间相互作用，保留核矩阵的一阶和二阶导数。只需要激子耦合时，将 `FiniteDisplacements` 直接传给 `from_dfpt`，一阶响应可用生成器逐个提供。
 
 ```python
 from dfpt.second_order import FiniteDisplacements
@@ -158,6 +158,13 @@ print(fd.scf_count, s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
 fd = FiniteDisplacements(ground, g.k, step=.003, vertex="corrected", cache_dir="fd-cache")
 responses = (calculate(ground, q, save_fields=True) for q in g.k)
 model = from_dfpt(roots, responses, order=2, level=1, second_order=fd, skip_imaginary=True)
+```
+
+Level 2 仍然使用相同的位移对象和缓存。需要带 AO 分块 Hessian 的新版 `pyabacus-int`，杂化核和 BSE 还需编译 RI 模块。下面的例子沿用上面的标量 LR-TDA 根，BSE 另传 `screening=gw`。
+
+```python
+responses = (calculate(ground, q, save_fields=True) for q in g.k)
+model = from_dfpt(roots, responses, order=2, level=2, second_order=fd, skip_imaginary=True)
 ```
 
 旧的一阶数据若只有 `g_Ry`，传入位移对象时可从平衡态积分恢复一阶单粒子 Pulay 差值。传入已保存的二阶结果时，需要先用 `dfpt.pulay.pulay_modes(ground, response)` 恢复 `g_pulay_Ry` 或使用新版一阶结果。
@@ -179,7 +186,16 @@ $$
 
 对固定 $t=[q+p]$，上式关于电子矩阵元是线性的。[直接投影](src/projection.py)对每组 $(R,I,J)$ 先调用 `ExcitonBasis.scattering`，把携带 $t$ 的二阶势导数投影到 $Q\to[Q+t]$，再累加 $e^{2\pi i q\cdot R}$ 和交换两条声子腿的贡献。最后按 $(q,p)$ 分块，原位将两个笛卡尔指标变换到声子模。这样只保留当前位移的电子导数和激子空间的二阶张量，没有全网格电子 Hessian。相同子空间下两种投影顺序等价。
 
-空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。Level 1 已包含单粒子哈密顿量中 Fock 交换的端点修正。电子–空穴核 $K$ 的二阶矩阵导数 $\partial_a\partial_b(T^\dagger K T)$ 尚未加入，即使实空间核冻结，这一项也可以非零。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
+空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。Level 1 已包含单粒子哈密顿量中 Fock 交换的端点修正。Level 2 在这个结果上另加电子–空穴核的直接二阶导数。沿用上面的 $T$ 表示输运的电子–空穴基，$\hat K$ 为冻结的实空间核。对两个实位移，
+
+$$
+K_{\rm eh}^{IJ}=\mathcal S\left(T_0^\dagger\hat K T^{IJ}+(T^I)^\dagger\hat K T^J\right),
+\qquad \mathcal S(A)=A+A^\dagger .
+$$
+
+同端的 $T^{IJ}$ 包含电子和空穴各求一次导数的两项。局域核的跨端项在中间动量 $[Q+p]$ 或 $[Q+q]$ 作用于一阶跃迁密度。杂化交换和 BSE 还对 [RI 拟合系数与辅助基度量](../ri/curvature.py)求二阶导数。BSE 沿用一阶的冻结屏蔽延拓，包含移动与平衡辅助函数的交叉度量曲率。以上均不对 XC 核或介电函数本身求导。
+
+[`kernel_basis_hessian(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_hessian.py) 返回投影到激子态的笛卡尔导数，轴为 `[q,p,I,J,Q,final,initial]`，单位 $\mathrm{Ry}/\mathrm{Bohr}^2$。`return_first=True` 同时返回一阶和二阶结果，复用平衡 RI 拟合。`kernel_symmetry=True` 时，在初末激子之外还要分别还原两条位移腿。`from_dfpt` 做双声子投影后将修正加到 `model.quadratic_ry`，无需额外的位移 SCF。由一阶顶角引起的激子混合仍通过对角化处理。若激发态晶格 Hessian 非正定，二次模型可能没有稳定极小值。
 
 ## 直接输入模型
 
@@ -269,7 +285,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 [解析模型](test/test_solver.py)检查归一化、平移、简并模和复耦合。[投影测试](test/test_projection.py)将双自旋密度与显式双粒子波函数比较。[H₂ 测试](test/test_h2.py)从 SCF 开始，将重建的位移代入力常数核对畸变能。含 GW 的测试需要可选的 `pylri.mbpt`。
 
-[移动核测试](test/test_kernel_motion.py)在三原胞 H₂ 超胞中位移一个 H，用跨构型重叠做极分解对齐，差分冻结核的整个 $9\times9$ 矩阵。覆盖 LDA、固定比例 DDH、BSE 单重态与三重态，另检验共线自旋和旋量极限。RI 验证需要启用 `pyabacus.ModuleRI`。
+[移动核测试](test/test_kernel_motion.py)在三原胞 H₂ 超胞中分别施加单原子位移和跨原胞的混合位移，用跨构型重叠做极分解对齐，差分冻结核的整个 $9\times9$ 矩阵。覆盖 LDA、固定比例 DDH、BSE 单重态与三重态，另检验共线自旋和旋量极限。RI 验证需要启用 `pyabacus.ModuleRI`。
 
 [二阶测试](test/test_quadratic.py)覆盖解析局域解、两条方程的独立残差、复简并模和不稳定曲率。运行 `.venv/bin/python -m ste.test.verify_quadratic_h2` 可从头执行 [GW–BSE 全流程验收](test/verify_quadratic_h2.py)。直接投影和完整电子矩阵元路线各做 217 次超胞 SCF，对比二阶激子耦合和自洽能量。此脚本还用笛卡尔导数在完整电子–空穴基中独立计算随机实畸变和自洽畸变下的九个能级。
 

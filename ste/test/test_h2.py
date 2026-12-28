@@ -131,14 +131,25 @@ class HydrogenTest(unittest.TestCase):
                 from_dfpt(roots, [response], level=1, second_order=fixed)
             fixed.populate_cache()
             fd = FiniteDisplacements(ground, q, vertex="corrected", cache_dir=cache, **opts)
-            with self.assertRaisesRegex(ValueError, "electron-hole kernel"):
-                from_dfpt(roots, [response], order=2, level=2, second_order=fd)
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
                 direct = from_dfpt(roots, [without], level=1, second_order=fd, skip_imaginary=True)
+                moving = from_dfpt(roots, [without], order=2, level=2, second_order=fd, skip_imaginary=True)
             self.assertEqual(fd.scf_count, 0)
         linear = from_dfpt(roots, [response], level=1, skip_imaginary=True)
         np.testing.assert_allclose(direct.coupling_ry, linear.coupling_ry, atol=1e-11)
         np.testing.assert_allclose(direct.coupling_ry, ref.coupling_ry, atol=1e-11)
+        archived = from_dfpt(roots, [response], level=2, second_order=full, skip_imaginary=True)
+        first = from_dfpt(roots, [response], level=2, skip_imaginary=True)
+        np.testing.assert_allclose(moving.coupling_ry, first.coupling_ry, atol=1.e-11)
+        np.testing.assert_allclose(archived.quadratic_ry, moving.quadratic_ry, atol=1.e-7, rtol=0.)
+        from dfpt.phonons import zero_point_displacements
+        from lr.kernel_hessian import kernel_basis_hessian
+        z = zero_point_displacements(response["masses_u"], response["omega2_au"][None],
+                                     response["eigenvectors"][None], response["valid_mode"][None])[0]
+        correction = .5*np.einsum("ia,jb,ijmn->abmn", z, z, kernel_basis_hessian(roots)[0, 0, :, :, 0])
+        self.assertGreater(np.max(abs(correction)), 1.e-6)
+        np.testing.assert_allclose((moving.quadratic_ry-direct.quadratic_ry)[0, 0, :, :, 0],
+                                   correction, atol=1.e-11)
         self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-6)
         np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-7, rtol=0)
 
@@ -205,7 +216,7 @@ class HydrogenTest(unittest.TestCase):
             from_dfpt(self.roots, self.data, level=3)
         with self.assertRaisesRegex(ValueError, "level"):
             from_dfpt(self.roots, self.data, kernel_symmetry=True)
-        with self.assertRaisesRegex(ValueError, "first-order"):
+        with self.assertRaisesRegex(ValueError, "requires STE level 0"):
             from_dfpt(self.roots, self.data, level=2, second_order={})
         with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):
             old = {k: v for k, v in self.data[0].items() if k != "g_pulay_Ry"}

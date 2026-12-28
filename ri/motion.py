@@ -13,12 +13,13 @@ class MovingProducts:
     They are needed both at finite q and for one-sided auxiliary motion.
     """
     def __init__(self, g, connection, counts, comm, options, *, thresholds=None, grad_thresholds=None,
-                 screening=None):
+                 screening=None, hessians=False):
         self.connection = connection
         self.c = g.c if g.nspin == 4 else g.c[:, None]
         mesh = bvk_mesh(g.k, g.weights)
-        cs, vs, self.dc, self.dv = fit_periodic(
-            g.lattice, g.sites, g.species, g.orbital_files, mesh, options, comm, derivatives=True)
+        cs, vs, self.dc, self.dv, *self.second = fit_periodic(
+            g.lattice, g.sites, g.species, g.orbital_files, mesh, options, comm, derivatives=True,
+            hessians=hessians)
         self.base = PairProducts.from_blocks(mesh, g.k, counts, None, cs, vs, np.inf,
                                              thresholds=thresholds, comm=comm)
         self.comm, self.counts = comm, counts
@@ -37,11 +38,17 @@ class MovingProducts:
                 # on the *equilibrium* auxiliary functions on each side.
                 self.screened[key] = w, np.linalg.solve(v, w).conj().T
 
+    def derivative_products(self, axis, *, second=False):
+        dc, dv = self.second if second else (self.dc, self.dv)
+        # First-derivative screening thresholds are in different units.
+        thresholds = None if second else self.grad_thresholds
+        return PairProducts(self.base.mesh, self.base.k, self.counts, self.aux_counts,
+                            None, dc[axis], dv[axis], thresholds, self.comm)
+
     def directions(self):
         """Keep only one axis of the Fourier-transformed gradient at a time."""
         for axis in range(3):
-            grad = PairProducts(self.base.mesh, self.base.k, self.counts, self.aux_counts,
-                                None, self.dc[axis], self.dv[axis], self.grad_thresholds, self.comm)
+            grad = self.derivative_products(axis)
             yield PairDerivative(self, grad, self.connection[:, axis])
 
 

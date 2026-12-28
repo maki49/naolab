@@ -61,3 +61,64 @@ def transported_projection(grid, field, partner, connection):
         ket = bra[:, reverse[partner]].swapaxes(-1, -2)
     shape = (*batch, *connection.shape)
     return bra.reshape(shape), ket.reshape(shape)
+
+
+class PolarTransport:
+    """Derivatives of the reference polar frame, resolved by Bloch momentum.
+
+    Derivative matrices contain all moving columns. For a wave at k and
+    perturbations (i,q),(j,p), take intermediate legs at k+q and k+p and
+    the output at k+q+p. Conjugate legs use the opposite transfers.
+    """
+    component = ((0, 1, 2), (1, 3, 4), (2, 4, 5))
+
+    def __init__(self, basis, lattice, sites, species, k):
+        self.k = k
+        self.offsets = np.cumsum([0, *(len(basis.orbital_indices(t)) for t in species)])
+        self.ao = [slice(i, j) for i, j in zip(self.offsets, self.offsets[1:])]
+        s, ds, dds = overlap_matrices(basis, lattice, sites, species, k, hessians=True)
+        self.inverse = np.linalg.inv(s)
+        self.w = self.inverse[:, None] @ ds
+        self.w2 = self.inverse[:, None] @ dds
+        # <Xi_i|Xi_j>. The bare mixed overlap is minus the ket Hessian.
+        self.gram = -dds[:, self.component]
+        self.gram -= ds.conj().transpose(0, 1, 3, 2)[:, :, None] @ self.w[:, None]
+
+    def coefficients(self, c, out, indices, intermediate):
+        """One or two derivatives of C_PT. c can include a leading spinor axis."""
+        i, x = divmod(indices[0], 3)
+        u = self.ao[i]
+        if len(indices) == 1:
+            return -self.w[out, x, :, u] @ c[..., u, :]
+        j, y = divmod(indices[1], 3)
+        v = self.ao[j]
+        kq, kp = intermediate
+        a, b = c[..., u, :], c[..., v, :]
+        value = self.w[out, x, :, u] @ (self.w[kp, y, u, v] @ b)
+        value += self.w[out, y, :, v] @ (self.w[kq, x, v, u] @ a)
+        if i == j:
+            value -= self.w2[out, self.component[x][y], :, u] @ a
+        # -1/2 S^{-1} (Xi_i^H Xi_j + Xi_j^H Xi_i) C_0, in the full AO span.
+        value -= .5*self.inverse[out, :, u] @ (self.gram[kp, x, y, u, v] @ b)
+        value -= .5*self.inverse[out, :, v] @ (self.gram[kq, y, x, v, u] @ a)
+        return value
+
+    def tiles(self, grid, *, second):
+        """Yield Phi, Xi_i and optionally Q_0 Phi_ij on a primitive grid tile."""
+        nk, nao = len(self.k), self.offsets[-1]
+        width = max(1, min(1024, (32 << 20)//(16*10*nk*nao)))
+        for part, images in grid.integrator.tiles(width, hessians=True):
+            shape = (part.stop-part.start, nao)
+            phi = np.zeros((nk, *shape), complex)
+            z = np.zeros((nk, 3, *shape), complex)
+            zz = np.zeros((nk, 6, *shape), complex) if second else None
+            for im in images:
+                phase = np.exp(2j*np.pi*(self.k @ im.translation))[:, None, None]
+                phi[..., im.orbitals] += phase*im.values
+                z[..., im.orbitals] -= phase[:, None]*im.gradients
+                if second:
+                    zz[..., im.orbitals] += phase[:, None]*im.hessians
+            z -= phi[:, None] @ self.w
+            if second:
+                zz -= phi[:, None] @ self.w2
+            yield part, phi, z, zz

@@ -43,14 +43,7 @@ def _local_motion(basis, connection, result, symmetry):
                         result[i, j, :, :, n, rows] += block.conj()
 
 
-def kernel_basis_response(roots, *, screening=None, symmetry=False):
-    """Return dK[q,3*atom+axis,Q,final,initial] in Ry/Bohr for a closed Q mesh.
-
-    Supply FiniteQTDA roots or ExcitonSector.from_bse roots and their
-    GWScreening. Only the AO space moves. Band rotations, f_xc and the
-    real-space screened interaction are held fixed. Spatial reduction
-    requires scalar TDA roots closed under the mesh-preserving group.
-    """
+def _kernel_setup(roots, screening, symmetry):
     basis = roots if isinstance(roots, ExcitonBasis) else ExcitonBasis(roots)
     g, sectors = basis.g, basis.roots
     ns = len(sectors[0].energies_ry)
@@ -77,12 +70,33 @@ def kernel_basis_response(roots, *, screening=None, symmetry=False):
     if symmetry:
         from .kernel_symmetry import KernelSymmetry
         reduction = KernelSymmetry(basis)
+    return basis, plus, reduction
+
+
+def kernel_basis_response(roots, *, screening=None, symmetry=False):
+    """Return dK[q,3*atom+axis,Q,final,initial] in Ry/Bohr for a closed Q mesh.
+
+    Supply FiniteQTDA roots or ExcitonSector.from_bse roots and their
+    GWScreening. Only the AO space moves. Band rotations, f_xc and the
+    real-space screened interaction are held fixed. Spatial reduction
+    requires scalar TDA roots closed under the mesh-preserving group.
+    """
+    basis, plus, reduction = _kernel_setup(roots, screening, symmetry)
+    g = basis.g
     connection = ao_connection(load_orbitals(g.orbital_files), g.lattice, g.sites, g.species, g.k)
+    return _first_derivative(basis, plus, reduction, connection, screening)
+
+
+def _first_derivative(basis, plus, reduction, connection, screening, ri=None):
+    g, sectors = basis.g, basis.roots
+    n, ns, tda = len(sectors), len(sectors[0].energies_ry), sectors[0].tda
     result = np.zeros((n, n, len(g.sites), 3, ns, ns), complex)
     if tda is not None:
         _local_motion(basis, connection, result, reduction)
     if tda is None or tda.alpha:
-        _ri_motion(basis, connection, result, screening, reduction)
+        if ri is None:
+            ri = _ri_products(basis, connection, screening)
+        _ri_motion(basis, ri, result, reduction)
     comm = g.comm if tda is not None else screening.comm
     if comm.size > 1:
         from mpi4py import MPI
@@ -126,28 +140,35 @@ def _bare_exchange(derivative, source, target, plus, minus, occ, virt):
     return bra.conj().T @ ket
 
 
-def _ri_motion(basis, connection, result, screening, symmetry):
-    """Hybrid exchange and the direct and exchange terms of resonant BSE."""
-    from ri.low_rank import matrix_pairs
+def _ri_products(basis, connection, screening, *, hessians=False):
     from ri.motion import MovingProducts
 
     g = basis.g
     first = basis.roots[0]
-    _, occ, virt, _ = first.channels[0]
     if screening is None:
         ex = first.tda.exchange
         thresholds = dict(c_threshold=ex.ct, v_threshold=ex.vt)
         gradients = dict(c_threshold=float(g.input.get("exx_c_grad_threshold", ex.ct)),
                          v_threshold=float(g.input.get("exx_v_grad_threshold", ex.vt)))
         products = MovingProducts(g, connection, ex.counts, g.comm, ex.options,
-                                  thresholds=thresholds, grad_thresholds=gradients)
+                                  thresholds=thresholds, grad_thresholds=gradients, hessians=hessians)
         alpha, factor = first.tda.alpha, 0
     else:
         products = MovingProducts(g, connection, screening.data["ao"], screening.comm, screening.ri_options,
-                                  screening=(screening.vq, screening.wq))
+                                  screening=(screening.vq, screening.wq), hessians=hessians)
         alpha = 1.
         factor = {"singlet": 2, "triplet": 0, "spinor": 1}[first.bse_spin]
 
+    return products, alpha, factor
+
+
+def _ri_motion(basis, ri, result, symmetry):
+    """Hybrid exchange and the direct and exchange terms of resonant BSE."""
+    from ri.low_rank import matrix_pairs
+
+    g = basis.g
+    _, occ, virt, _ = basis.roots[0].channels[0]
+    products, alpha, factor = ri
     nk = len(g.k)
     reduced = symmetry.pairs(products.comm) if symmetry else None
     scale = 2./nk  # Ha to Ry and uniform k-pair weight
@@ -163,7 +184,7 @@ def _ri_motion(basis, connection, result, screening, symmetry):
                 for k, l, weight in work:
                     K, L = target.partner[k], source.partner[l]
                     pairs = derivative.direct_pairs(k, l, K, L, occ, virt, plus, minus,
-                                                    screened=screening is not None)
+                                                    screened=bool(products.screened))
                     direct = scale*alpha*weight*_direct(*pairs, y[:, k], x[:, l])
                     del pairs
                     block -= direct

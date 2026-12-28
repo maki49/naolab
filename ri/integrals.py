@@ -27,13 +27,14 @@ def ri_tables(lattice, species, files, options, comm=None):
     return RIIntegrator(lattice, species, files, comm=shared, **options)
 
 
-def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False,
+def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False, hessians=False,
                  rows=None, period=None, return_auxiliary=False):
     """Fit and fold one first-atom row at a time, before any screening.
 
     repeat sets the Spencer volume. The contraction period defaults to repeat
     and doubles on half-shifted axes. Derivatives are for relative atomic
     displacements, not strain (which needs the original image vectors).
+    hessians appends the packed relative C and V Hessians before any labels.
     return_auxiliary appends the labels of each primitive atom or None
     for builds without the RI auxiliary index interface.
     """
@@ -44,13 +45,22 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
     cells = np.indices(fit).reshape(3, -1).T
     images = ((cells @ lattice)[:, None, :] + sites).reshape(-1, 3)
     cs, vs, dc, dv = {}, {}, tuple({} for _ in range(3)), tuple({} for _ in range(3))
+    result = cs, vs, dc, dv
+    kwargs = {}
+    if hessians:
+        ddc, ddv = tuple({} for _ in range(6)), tuple({} for _ in range(6))
+        result += ddc, ddv
+        kwargs["hessians"] = True
     same_period = np.array_equal(fit, period)
 
     def add_row(ri, i):
         # Release all unmerged images before computing the next row. Native
         # tensors are read-only and can be shared if a residue has one source.
-        c, v, d1, d2 = ri.compute(images, derivatives=derivatives, partition=(i, len(images)))
-        for out, part in zip((cs, vs, *dc, *dv), (c, v, *d1, *d2)):
+        row = ri.compute(images, derivatives=derivatives, partition=(i, len(images)), **kwargs)
+        blocks = list(zip(result[:2], row[:2]))
+        for destination, tensors in zip(result[2:], row[2:]):
+            blocks.extend(zip(destination, tensors))
+        for out, part in blocks:
             for (a, b, r), value in part.items():
                 cell, j = divmod(b, len(sites))
                 residue = cells[cell] if same_period else (cells[cell]+fit*r) % period
@@ -65,8 +75,8 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
             if hasattr(ri, "auxiliary_indices"):
                 by_type = {it: ri.auxiliary_indices(it) for it in set(species)}
                 labels = tuple(by_type[it] for it in species)
-            return cs, vs, dc, dv, labels
-    return cs, vs, dc, dv
+            return (*result, labels)
+    return result
 
 
 def density_blocks(p, k, period, offsets, rows):

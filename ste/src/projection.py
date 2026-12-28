@@ -83,7 +83,7 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
     order 2 when second_order is supplied and order 1 otherwise.
     Level 0 uses fixed-AO vertices (the default). Level 1 includes
     one-body Pulay terms. Level 2 also transports both sides of the frozen
-    electron-hole kernel and is available only for the linear model.
+    electron-hole kernel through the selected order.
     Pass screening=gw for level 2 BSE roots.
     Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
@@ -94,7 +94,7 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
     For order 2 supply fixed vertices at level 0 and transport or corrected
-    vertices at level 1. The data never override the selected level.
+    vertices at levels 1 and 2. The data never override the selected level.
     """
     if order is None:
         order = 1 if second_order is None else 2
@@ -102,9 +102,6 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         raise ValueError("Select STE order 1 or 2")
     if level not in (0, 1, 2):
         raise ValueError("Select STE level 0, 1 or 2")
-    if level == 2 and order == 2:
-        raise ValueError("Level 2 supports only first-order STE. The electron-hole kernel "
-                         "has no second-order AO response yet.")
     if order == 2 and second_order is None:
         raise ValueError("STE order 2 requires second_order data")
     if order == 1 and second_order is not None:
@@ -136,8 +133,8 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         vertex = fd.vertex if fd is not None else str(second_order.get("vertex", "fixed"))
         if vertex not in ("fixed", "transport", "corrected"):
             raise ValueError(f"Unknown second-order vertex {vertex}")
-        required = 0 if vertex == "fixed" else 1
-        if level != required:
+        if (vertex == "fixed") != (level == 0):
+            required = "0" if vertex == "fixed" else "1 or 2"
             raise ValueError(f"Second-order vertex {vertex!r} requires STE level {required}")
     vertex_key = "g_pulay_Ry" if level else "g_Ry"
     nm = 3*len(g.sites)
@@ -166,7 +163,7 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         valid = np.asarray(d["valid_mode"], bool)
         if vertex_key in d:
             vertices = np.asarray(d[vertex_key])
-        elif fd is not None and level == 1 and "g_Ry" in d:
+        elif fd is not None and level and "g_Ry" in d:
             # Archives predating D_pulay retain only fixed-endpoint modes.
             # The live displacement object provides their checked ground state.
             from dfpt.pulay import pulay_modes
@@ -193,7 +190,12 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         from dfpt.phonons import zero_point_displacements
         from lr.kernel_motion import kernel_basis_response
         z = zero_point_displacements(masses, omega2, e, w > 0)
-        derivative = kernel_basis_response(basis, screening=screening, symmetry=kernel_symmetry)
+        if order == 2:
+            from lr.kernel_hessian import kernel_basis_hessian
+            derivative, dk2 = kernel_basis_hessian(basis, screening=screening, symmetry=kernel_symmetry,
+                                                   return_first=True)
+        else:
+            derivative = kernel_basis_response(basis, screening=screening, symmetry=kernel_symmetry)
         for i in range(N):
             G[i] += np.tensordot(z[i].T, derivative[i], axes=1)
     G2 = None
@@ -201,4 +203,10 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0)
     elif order == 2:
         G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0)
+    if level == 2 and order == 2:
+        from dfpt.second_order import project_modes
+        # Both one-body input routes already contain their own endpoint
+        # terms. The frozen real-space interaction is separate and uses
+        # exactly the same two positive-phase zero-point displacements.
+        G2 += project_modes(dk2, masses, omega2, e, w > 0, inplace=True)
     return STEModel(basis.q, E, w, G, quadratic_ry=G2, eigenvectors=e, masses_u=masses)

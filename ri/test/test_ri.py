@@ -39,6 +39,56 @@ class RITables(unittest.TestCase):
         self.cell = 14*np.eye(3)
         self.pos = np.array([[0., 0., 0.], [1.6, .2, 0.]])
 
+    def test_polar_pair_curvature(self):
+        # Mixed x/y derivative of V b for unequal s and sp centres, complex
+        # bands, a rectangular band window and a truncated auxiliary metric.
+        from abacus_io import load_orbitals
+        from ao.transport import PolarTransport
+        from ao.two_center import overlap_matrices
+        from linalg.parallel import get_comm
+        from ri.curvature import curvatures
+        from ri.motion import MovingProducts
+        from ri.products import PairProducts
+
+        files = [self.files[0].with_name("Si_dojo_6au_sz.orb"), *self.files]
+        cell, sites = 20*np.eye(3), np.array([[4., 5., 6.], [6., 5.3, 6.2]])
+        species, counts = [0, 1], [4, 1]
+        k, mesh = np.zeros((1, 3)), np.ones(3, int)
+        opts = dict(self.options, cs_inv_thr=.2)
+        rng = np.random.default_rng(52)
+
+        def invsqrt(m):
+            e, u = np.linalg.eigh(m)
+            return (u/np.sqrt(e)) @ u.conj().T
+
+        def overlap(pos):
+            return overlap_matrices(load_orbitals(files), cell, pos, species*(len(pos)//2), k)[0]
+
+        c = invsqrt(overlap(sites)) @ np.linalg.qr(rng.normal(size=(5, 5))+1j*rng.normal(size=(5, 5)))[0]
+        g = SimpleNamespace(k=k, nspin=1, weights=np.ones(1), c=c[None], lattice=cell,
+                            sites=sites, species=species, orbital_files=files)
+        frame = PolarTransport(load_orbitals(files), cell, sites, species, k)
+        products = MovingProducts(g, frame.w, counts, get_comm(), opts, hessians=True)
+        axes = curvatures(products, frame, np.zeros((1, 1), int), np.zeros(1, int))
+        derivative = next(d for xy, d in axes if xy == (0, 1))
+        left, right = slice(0, 2), slice(2, 5)
+        vertex = derivative.vertex_function(left, right)
+        out = derivative.weighted(lambda legs: vertex(0, 0, legs), (0, 0, 0), ((0, 0), (0, 4)), screened=False)
+
+        def displaced(change):
+            moved = sites+change
+            s = overlap(np.vstack([moved, sites]))
+            a = np.linalg.solve(s[:5, :5], s[:5, 5:] @ c)
+            b = a @ invsqrt(a.conj().T @ s[:5, :5] @ a)
+            cs, vs, _, _ = fit_periodic(cell, moved, species, files, mesh, opts, None)
+            fit = PairProducts.from_blocks(mesh, k, counts, b[None], cs, vs, np.inf)
+            return (fit.vq[0, 0, 0] @ fit.vertex(0, 0, left, right)).reshape(out.shape)
+
+        h = .002
+        ref = sum(x*y*displaced(h*np.array([[x, 0, 0], [0, y, 0]]))
+                  for x in (1, -1) for y in (1, -1))/(4*h*h)
+        np.testing.assert_allclose(out, ref, atol=5.e-6, rtol=0.)
+
     def test_private_without_mpi_comm(self):
         for comm in (None, SimpleNamespace(size=1, rank=0)):
             with ri_tables(self.cell, [0, 0], self.files, self.options, comm) as ri:

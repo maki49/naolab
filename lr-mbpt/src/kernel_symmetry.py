@@ -80,3 +80,18 @@ class KernelSymmetry:
                 out = result[p[j], p[i]]
                 out += (d[q].conj() @ moved.reshape(len(moved), -1)).reshape(out.shape)
         return result/len(self.targets)
+
+    def restore_hessian(self, weighted, plus):
+        """Restore both dual displacement indices in the original root gauge."""
+        result = np.zeros_like(weighted)
+        n = len(self.transfer)
+        for q, p, i in np.ndindex(n, n, n):
+            block = weighted[q, p, :, :, i]
+            if not block.any():
+                continue
+            j = plus[plus[i, q], p]
+            for op, r, d in zip(self.targets, self.rotations, self.moves):
+                moved = r[j] @ block @ r[i].conj().T
+                moved = np.einsum("ai,bj,ijmn->abmn", d[q].conj(), d[p].conj(), moved, optimize=True)
+                result[op[q], op[p], :, :, op[i]] += moved
+        return result/len(self.targets)

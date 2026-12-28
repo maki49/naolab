@@ -408,10 +408,12 @@ class FiniteDisplacements:
         return second
 
 
-def project_modes(second, masses, omega2, eigenvectors, valid):
+def project_modes(second, masses, omega2, eigenvectors, valid, *, inplace=False):
     """Contract both Cartesian indices with zero-point displacements, including 1/2."""
     z = zero_point_displacements(masses, omega2, eigenvectors, valid)
-    return _contract(second, z)
+    if inplace and not np.can_cast(np.result_type(second, z), second.dtype):
+        raise ValueError("In-place mode projection requires a compatible Cartesian array dtype")
+    return _contract(second, z, inplace=inplace)
 
 
 def _contract(second, z, *, inplace=False):

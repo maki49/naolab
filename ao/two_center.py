@@ -153,9 +153,10 @@ def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices, *, ran
             yield slices[i], slices[j], (bra, ket, r, phase)
 
 
-def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_derivative=False):
+def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_derivative=False, hessians=False):
     """Return S(k), optionally paired with <mu,k|d/d(tau_nu) nu,k> of shape (nk,3,nao,nao).
 
+    With hessians=True return S, dS and the six ket Hessians in xx,xy,xz,yy,yz,zz order.
     The bra is fixed, including for two orbitals on the same atom. The corresponding
     spatial gradient carries the opposite sign. Only the overlap is tabulated. Supply
     a separate radial collection if Gint still needs to initialize its orbital mesh.
@@ -166,12 +167,19 @@ def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_deri
     slices = _atom_slices(np.cumsum([0, *map(len, channels)]))
     nk, nao = len(kpoints), slices[-1].stop
     overlap = np.empty((nk, nao, nao), complex)
+    ket_center_derivative = ket_center_derivative or hessians
     derivative = np.empty((nk, 3, nao, nao), complex) if ket_center_derivative else None
+    if hessians:
+        second = np.empty((nk, 6, nao, nao), complex)
     for u, v, args in _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices):
-        values, centre = bloch_block(table, *args, gradients=ket_center_derivative)
-        overlap[:, u, v] = values
+        data = bloch_block(table, *args, gradients=ket_center_derivative, hessians=hessians)
+        overlap[:, u, v] = data[0]
         if ket_center_derivative:
-            derivative[:, :, u, v] = centre
+            derivative[:, :, u, v] = data[1]
+        if hessians:
+            second[:, :, u, v] = data[2]
+    if hessians:
+        return overlap, derivative, second
     return (overlap, derivative) if ket_center_derivative else overlap
 
 
