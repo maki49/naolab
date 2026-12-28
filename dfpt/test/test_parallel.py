@@ -29,13 +29,14 @@ class DistributedStars(unittest.TestCase):
     def test_star_ownership(self):
         from mpi4py import MPI
         with patch.object(run, "_solve", wraps=run._solve) as solve:
-            result = list(run.calculate_many(self.g, self.points, symmetry=True))
+            result = list(run.calculate_many(self.g, self.points, symmetry=True, save_fields=True))
         counts = self.comm.allgather(solve.call_count)
         self.assertEqual(counts, [1, 1]+[0]*(self.comm.size-2))
-        reference = run.calculate_many(self.g, self.points, symmetry=True, comm=MPI.COMM_SELF)
+        reference = run.calculate_many(self.g, self.points, symmetry=True, save_fields=True, comm=MPI.COMM_SELF)
         self.assertEqual(len(result), 3)
         for actual, expected in zip(result, reference):
-            for key in ("q", "representative_q", "D_Ry_per_bohr", "phi_raw_Ry_per_bohr2", "g_Ry"):
+            for key in ("q", "representative_q", "D_Ry_per_bohr", "phi_raw_Ry_per_bohr2", "g_Ry",
+                        "g_pulay_Ry", "field_Ry_per_bohr"):
                 np.testing.assert_allclose(actual[key], expected[key], atol=1e-10)
 
     def test_worker_failure(self):

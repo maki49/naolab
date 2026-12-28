@@ -20,8 +20,10 @@ from .displacement_cache import DisplacementCache
 from .displacements import DisplacementPlan
 from .ground import GroundState
 from .phonons import Supercell, zero_point_displacements
+from .pulay import FoldedFrame, AnalyticCorrection, cross_overlap
 
 
+VERTICES = ("fixed", "transport", "corrected")
 DEFAULT_STEP = .02 * angstrom / physical_constants["Bohr radius"][0]
 
 
@@ -30,7 +32,7 @@ def _rows(x):
 
 
 class FiniteDisplacements:
-    """SCF in a diagonal supercell, projections on the equilibrium KS orbitals.
+    """SCF in a diagonal supercell, in the equilibrium KS gauge.
 
     q is the complete Gamma-centred phonon mesh in any order. The electronic
     mesh may be finer. step is a Cartesian displacement in Bohr.
@@ -38,12 +40,23 @@ class FiniteDisplacements:
     that reduction and spans the Hessian with rotated Cartesian derivatives.
     scf_symmetry finds the residual space group of each actual supercell.
     cache_dir checkpoints each representative's signed sums in the KS basis.
+    vertex="fixed" uses fixed endpoints. "transport" aligns the complete
+    moving eigensystem. "corrected" reuses fixed caches and evaluates
+    analytic endpoint derivatives using the first-order DFPT local fields.
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
                  mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False, scf_symmetry=False,
-                 cache_dir=None):
+                 cache_dir=None, vertex="fixed"):
         self.g = g = ground
+        if vertex not in VERTICES:
+            raise ValueError(f"Expected vertex in {VERTICES}")
+        if vertex != "fixed" and (g.nspin != 1 or getattr(g, "metallic", False)):
+            raise ValueError("Second-order Pulay vertices require an insulating nspin=1 ground state")
+        if vertex == "corrected" and not hasattr(g.grid.integrator, "cal_gint_ddvlocal"):
+            raise RuntimeError("Analytic Pulay correction requires AO Hessians. Rebuild pyabacus-int "
+                               "from the matching submodule before running corrected vertices.")
+        self.vertex = vertex
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
                 or not np.isfinite(q).all()):
@@ -63,8 +76,11 @@ class FiniteDisplacements:
         self.partner = np.array([k_partners(g.k, g.weights, t) for t in q])
         self.sc = Supercell(g, rep)
         self.plan = DisplacementPlan(self.sc, q, self.partner, symmetry, directions=symmetry_directions)
+        self.frame = FoldedFrame(self.sc, self.partner) if vertex == "transport" else None
         self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
+        self.correction = (AnalyticCorrection(self.sc, self.partner, self.phase)
+                           if vertex == "corrected" else None)
         self.sites = self.sc.sites.reshape(n, -1, 3)
         self.step = float(step)
         if scf_symmetry and g.nspin != 1:
@@ -88,6 +104,8 @@ class FiniteDisplacements:
                         symmetry=1 if scf_symmetry else -1,
                         smearing_method="fixed", nbands=max(g.counts)*n, ecutrho=g.cutoff,
                         pseudo_rcut=g.rcut, scf_thr=scf_tol, scf_nmax=maxiter, mixing_beta=mixing)
+        if self.frame is not None:
+            controls["nbands"] = g.c.shape[-1]*n
         controls.update(zip(("nx", "ny", "nz"), rep*g.mesh))
         if g.functional == "pbe0":
             controls["exx_fock_alpha"] = g.alpha
@@ -107,6 +125,11 @@ class FiniteDisplacements:
         self.inputs = "INPUT_PARAMETERS\n"+"".join(f"{k} {v}\n" for k, v in controls.items())
         # STRU groups atoms by species. Keep cell-major indices externally.
         self.groups = [np.flatnonzero(np.asarray(g.species) == it) for it in range(len(g.upf))]
+        if g.alpha or self.frame is not None:
+            nao = len(g.ints.atoms)
+            self.ao_order = np.argsort(np.concatenate([cell*nao+np.flatnonzero(g.ints.atoms == a)
+                                                       for atoms in self.groups for cell in range(n)
+                                                       for a in atoms]))
         self.header = "ATOMIC_SPECIES\n"
         for atoms, path in zip(self.groups, g.upf):
             a = atoms[0]
@@ -118,7 +141,8 @@ class FiniteDisplacements:
         self.header += "ATOMIC_POSITIONS\nCartesian\n"
         self.cached_samples = 0
         self.cache = (None if cache_dir is None else
-                      DisplacementCache(cache_dir, self.plan, self.step, controls))
+                      DisplacementCache(cache_dir, self.plan, self.step, controls,
+                                        transport=self.frame is not None))
 
     def _potentials(self, u):
         g = self.g
@@ -134,7 +158,8 @@ class FiniteDisplacements:
             # translations. Keep the search tolerance below the displacement.
             amplitude = np.max(abs(u))
             tol = min(1.e-6, .01*(amplitude or self.step))
-            state = run_scf(case, libxc=g.libxc, initial_density=self.initial, return_potential=True,
+            state = run_scf(case, libxc=g.libxc, initial_density=self.initial,
+                            return_potential=self.frame is None,
                             low_rank_exchange=g.low_rank_exchange, symmetry_tol=tol)
         self.scf_count += 1
         if self.scf_symmetry:
@@ -146,6 +171,8 @@ class FiniteDisplacements:
                                f"residual {state['residual']:.3g}")
         if g.spinor and np.max(abs(state["magnetization_density"])) > 1e-8:
             raise ValueError("Displacement broke the nonmagnetic spinor condition")
+        if self.frame is not None:
+            return self.frame.transported(state, (self.sites+u).reshape(-1, 3), self.ao_order), None
         v = state["local_potential_Ry"][:g.nchannels]
         # Interleaved (cell x, grid x, cell y, grid y, cell z, grid z).
         shape = np.column_stack((self.repeat, g.mesh)).ravel()
@@ -155,33 +182,14 @@ class FiniteDisplacements:
 
     def _fixed_exchange(self, state, u):
         """Project the displaced AO operator via S(u,u)^-1 S(u,0)."""
-        g, sc = self.g, self.sc
-        # The SCF groups atoms by species. Bloch folding uses cell-major order.
-        nao = len(g.ints.atoms)
-        order = np.argsort(np.concatenate([cell*nao+np.flatnonzero(g.ints.atoms == a)
-                                           for atoms in self.groups for cell in range(len(self.cells))
-                                           for a in atoms]))
+        order = self.ao_order
         f = state["exchange_potential_Ry"][:, order][:, :, order]
         if not u.any():
             return f
         s = state["overlap"][:, order][:, :, order]
         # For a stationary ket the mixed overlap equals S(u,u) exactly.
-        # Only the displaced columns require two-center integrals and solves.
-        t = g.tables
-        offsets = np.cumsum([0]+[len(t.orbitals[it]) for it in sc.species])
         moved = np.flatnonzero(np.any(u.reshape(-1, 3) != 0, axis=1))
-        cols = np.concatenate([np.arange(offsets[j], offsets[j+1]) for j in moved])
-        cross = np.empty((len(s), s.shape[1], len(cols)), complex)
-        start = 0
-        for j in moved:
-            jt = sc.species[j]
-            stop = start+len(t.orbitals[jt])
-            for i, (it, site) in enumerate(zip(sc.species, (self.sites+u).reshape(-1, 3))):
-                reach = t.basis.rcut_max(it)+t.basis.rcut_max(jt)
-                r, phase = image_phases(sc.lattice, sc.sites[j]-site, reach, sc.super_k)
-                block, _ = bloch_block(t.s, t.orbitals[it], t.orbitals[jt], r, phase, gradients=False)
-                cross[:, offsets[i]:offsets[i+1], start:stop] = block
-            start = stop
+        cols, cross = cross_overlap(self.sc, (self.sites+u).reshape(-1, 3), moved)
         change = np.linalg.solve(s, cross)
         # Apply the nontrivial columns of the change of basis on both sides.
         result = f.astype(complex, copy=True)
@@ -202,10 +210,12 @@ class FiniteDisplacements:
         return g.ints.lift(np.concatenate(blocks, axis=1))
 
     def potential_change(self, u):
-        """Return N <m,k+t|V(u)-V(0)|n,k>_sc for every t on the phonon mesh.
+        """Return the electronic SCF difference in the equilibrium gauge at each transfer.
 
-        u[cell,atom,axis] is real, in Bohr. The factor N cancels the BvK
-        normalization of the two unit-cell orbitals in Eqs. (6) and (9).
+        u[cell,atom,axis] is real, in Bohr. Includes N to cancel the BvK
+        normalization. For transport use the full aligned Hamiltonian.
+        For corrected retain the fixed potential here, applying the separate
+        endpoint derivative in derivative() after reading the signed SCF sums.
         """
         g = self.g
         u = np.asarray(u)
@@ -220,6 +230,8 @@ class FiniteDisplacements:
             self._undistorted = reference
         local0, fock0 = self._undistorted
         local, fock = self._potentials(u)
+        if self.frame is not None:
+            return local-local0  # Already in normalized KS transfer blocks.
         local = local-local0
         local = np.einsum("tr,rsp->tsp", self.phase.conj(), local)
         # NC nonlocal terms are additive in the individual displaced centres.
@@ -280,19 +292,30 @@ class FiniteDisplacements:
             self._signed_sums(stencil)
 
     def _evaluate(self, stencil):
+        if self.correction is not None:
+            self.correction.check_fields()
         second, first = self._signed_sums(stencil)
         if first is not None:
-            return second/self.step**2, first/(2*self.step)
-        return second/(4*self.step**2), None
+            second, first = second/self.step**2, first/(2*self.step)
+        else:
+            second = second/(4*self.step**2)
+        if self.correction is not None:
+            # Apply after normalization, before symmetry, Fourier and mode projection.
+            # Keep the signed sums in the original fixed cache unchanged.
+            d2, d1 = self.correction.derivative(*stencil.pair)
+            second += d2
+            if first is not None:
+                first += d1
+        return second, first
 
     def _signed_sums(self, stencil):
         """Accumulate all signs for one independent Cartesian derivative."""
         cell, i, j = stencil.pair
         diagonal = cell == 0 and i == j
-        h = self.step
+        h, cache = self.step, self.cache
         done, second, first = 0, None, None
-        if self.cache is not None:
-            saved = self.cache.load_group(stencil)
+        if cache is not None:
+            saved = cache.load_group(stencil)
             if saved is not None:
                 done, second, first = saved
                 self.cached_samples += done
@@ -315,12 +338,12 @@ class FiniteDisplacements:
             # Publish only after a converged SCF and all its symmetry images.
             # Keep sums unscaled so a restart uses the same arithmetic order.
             done += 1
-            if self.cache is not None:
-                self.cache.save_group(stencil, done, second, first)
+            if cache is not None:
+                cache.save_group(stencil, done, second, first)
         return second, first
 
     def check_response(self, i, d):
-        """Require the same equilibrium state and k partners for the two phonon legs."""
+        """Validate each response and retain its optional local field for post-correction."""
         g = self.g
         if (str(d.get("functional", g.functional)) != g.functional
                 or float(d.get("exx_alpha", 0.)) != g.alpha):
@@ -331,6 +354,11 @@ class FiniteDisplacements:
                            ("lattice_bohr", g.lattice), ("positions_bohr", g.sites), ("masses_u", g.masses)):
             if np.shape(d[key]) != np.shape(value) or not np.allclose(d[key], value, atol=1e-8, rtol=0):
                 raise ValueError(f"Inconsistent {key} for second-order response")
+
+        if self.correction is not None and "field_Ry_per_bohr" in d:
+            if not np.array_equal(d.get("fft_mesh"), g.mesh):
+                raise ValueError("Inconsistent FFT mesh for Pulay correction")
+            self.correction.set_field(i, d["field_Ry_per_bohr"])
 
     def cartesian(self):
         """Return D2[q,q',i,j,...] and D_fd[q,i,...] in Ry/Bohr² and Ry/Bohr."""
@@ -353,6 +381,8 @@ class FiniteDisplacements:
         return _contract(second, z, inplace=True)
 
     def _accumulate(self, tail, *, first=None, project=None):
+        if self.correction is not None:
+            self.correction.check_fields()
         n, m = len(self.q), 3*len(self.g.sites)
         second = np.zeros((n, n, m, m, *tail), complex)
         for stencil in self.plan:
@@ -402,6 +432,8 @@ def _prepare(ground, responses, options):
     # Keep phonon modes and provenance, never the first-order electronic tensors.
     keys = ("q", "k", "k_weights", "band_energy_Ry", "lattice_bohr", "positions_bohr", "masses_u",
             "functional", "exx_alpha", "nspin", "k_plus_q", "eigenvectors", "omega2_au", "valid_mode")
+    if options.get("vertex") == "corrected":
+        keys += ("field_Ry_per_bohr", "fft_mesh")
     data = [{key: d[key] for key in keys if key in d} for d in responses]
     fd = FiniteDisplacements(ground, [d["q"] for d in data], **options)
     for i, d in enumerate(data):
@@ -427,6 +459,7 @@ def calculate(ground, responses, **options):
                 nspin=g.nspin, functional=g.functional, exx_alpha=g.alpha,
                 band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
+                vertex=fd.vertex,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
                 supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count, cached_samples=fd.cached_samples,
                 symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions,
@@ -442,6 +475,8 @@ def main():
     parser.add_argument("--cache-dir", type=Path,
                         help="Resume electronic displacement groups here. Omit --output to only fill the cache")
     parser.add_argument("--step", type=float, default=DEFAULT_STEP, help="Displacement in Bohr")
+    parser.add_argument("--vertex", choices=VERTICES, default="fixed",
+                        help="Fixed endpoints, polar transport, or a corrected fixed cache (needs DFPT fields)")
     parser.add_argument("--scf-tol", type=float, default=1e-11)
     parser.add_argument("--scf-nmax", type=int, default=100, help="Maximum iterations per displaced SCF")
     parser.add_argument("--max-cells", type=int, default=64)
@@ -466,7 +501,7 @@ def main():
     options = dict(step=args.step, scf_tol=args.scf_tol, maxiter=args.scf_nmax,
                    max_cells=args.max_cells, symmetry=args.symmetry,
                    symmetry_directions=args.symmetry_directions, scf_symmetry=args.scf_symmetry,
-                   cache_dir=args.cache_dir)
+                   cache_dir=args.cache_dir, vertex=args.vertex)
     comm = get_comm()
     if args.output is None:
         fd, _ = _prepare(ground, responses(), options)

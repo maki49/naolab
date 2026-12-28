@@ -251,7 +251,14 @@ def phonon_modes(phi, masses, vertices, frequency_floor=1e-6):
     omega2[abs(omega2) <= roundoff] = 0.
     omega = np.sign(omega2)*np.sqrt(abs(omega2))
     valid = omega > frequency_floor
+    coupling = project_vertices(masses, vertices, omega, modes, valid)
+    return dynamical, omega2, omega, modes, valid, coupling
+
+
+def project_vertices(masses, vertices, omega, modes, valid):
+    """Project Cartesian vertices using an already chosen phonon eigenvector gauge."""
+    inv = inverse_sqrt_mass(masses)
     coupling = np.full((len(omega), *vertices.shape[1:]), np.nan + 0j)
     displacement = (modes[:, valid] * inv[:, None]) / np.sqrt(2*omega[valid])
     coupling[valid] = np.tensordot(displacement.T, vertices, axes=1)
-    return dynamical, omega2, omega, modes, valid, coupling
+    return coupling

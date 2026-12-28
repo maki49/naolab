@@ -2,6 +2,7 @@
 from io import BytesIO
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -56,7 +57,7 @@ class HydrogenTest(unittest.TestCase):
         from lr.kernel_motion import kernel_basis_response
         from scipy.constants import atomic_mass, electron_mass
 
-        pulay = from_dfpt(self.roots, self.data, level=1, skip_imaginary=True)
+        pulay = from_dfpt(self.roots, self.data, order=1, level=1, skip_imaginary=True)
         manual = [dict(d, g_Ry=d["g_pulay_Ry"]) for d in self.data]
         fixed = from_dfpt(self.roots, manual, skip_imaginary=True)
         np.testing.assert_array_equal(pulay.coupling_ry, fixed.coupling_ry)
@@ -66,7 +67,7 @@ class HydrogenTest(unittest.TestCase):
         phase = np.exp(1j*np.random.default_rng(54).normal(size=pulay.phonon_ry.shape))
         data = [dict(d, eigenvectors=d["eigenvectors"]*p, g_pulay_Ry=d["g_pulay_Ry"]*p[:, None, None, None])
                 for p, d in zip(phase, self.data)]
-        model = from_dfpt(self.roots, reversed(data), level=2, skip_imaginary=True)
+        model = from_dfpt(self.roots, reversed(data), order=1, level=2, skip_imaginary=True)
         if find_spec("stateid") and find_spec("spglib"):
             reduced = from_dfpt(self.roots, data, level=2, kernel_symmetry=True, skip_imaginary=True)
             np.testing.assert_allclose(reduced.coupling_ry, model.coupling_ry, atol=1.e-11, rtol=0)
@@ -109,6 +110,38 @@ class HydrogenTest(unittest.TestCase):
             np.testing.assert_allclose(electron[j], (abs(e)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
             np.testing.assert_allclose(hole[j], (abs(h)**2).sum(axis=1)/len(roots), atol=1e-12, rtol=0)
 
+    @unittest.skipUnless(find_spec("spglib"), "requires spglib for displaced symmetry")
+    def test_pulay_projection(self):
+        ground = self.ground
+        roots = self.roots[:1]
+        q = self.g.k[:1]
+        response = calculate(ground, q[0], save_fields=True)
+        opts = dict(step=.0005, scf_tol=1e-13, symmetry_directions=True, scf_symmetry=True)
+        with TemporaryDirectory() as cache:
+            full = two_phonon(ground, [response], vertex="transport", **opts)
+            ref = from_dfpt(roots, [response], order=2, level=1, second_order=full, skip_imaginary=True)
+            with self.assertRaisesRegex(ValueError, "requires STE level 1"):
+                from_dfpt(roots, [response], second_order=full)
+            without = dict(response)
+            del without["g_pulay_Ry"], without["D_pulay_Ry_per_bohr"]
+            with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):
+                from_dfpt(roots, [without], level=1, second_order=full, skip_imaginary=True)
+            fixed = FiniteDisplacements(ground, q, cache_dir=cache, **opts)
+            with self.assertRaisesRegex(ValueError, "requires STE level 0"):
+                from_dfpt(roots, [response], level=1, second_order=fixed)
+            fixed.populate_cache()
+            fd = FiniteDisplacements(ground, q, vertex="corrected", cache_dir=cache, **opts)
+            with self.assertRaisesRegex(ValueError, "electron-hole kernel"):
+                from_dfpt(roots, [response], order=2, level=2, second_order=fd)
+            with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
+                direct = from_dfpt(roots, [without], level=1, second_order=fd, skip_imaginary=True)
+            self.assertEqual(fd.scf_count, 0)
+        linear = from_dfpt(roots, [response], level=1, skip_imaginary=True)
+        np.testing.assert_allclose(direct.coupling_ry, linear.coupling_ry, atol=1e-11)
+        np.testing.assert_allclose(direct.coupling_ry, ref.coupling_ry, atol=1e-11)
+        self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-6)
+        np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-7, rtol=0)
+
     def test_project_before_fourier(self):
         # A real potential with a mixed derivative between adjacent cells.
         # Keep the two bands distinct so the electron and hole do not cancel.
@@ -127,7 +160,8 @@ class HydrogenTest(unittest.TestCase):
         fd = FiniteDisplacements(self.ground, self.g.k[[1, 2, 0]])
         with patch.object(FiniteDisplacements, "potential_change", potential):
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
-                direct = from_dfpt(self.roots, reversed(data), second_order=fd, skip_imaginary=True)
+                direct = from_dfpt(self.roots, reversed(data), order=2, level=0, second_order=fd,
+                                   skip_imaginary=True)
             full = two_phonon(self.ground, [data[2], data[0], data[1]])
         with BytesIO() as buffer:
             np.savez(buffer, **full)
@@ -161,6 +195,12 @@ class HydrogenTest(unittest.TestCase):
             from_dfpt(roots, self.data, level=2, skip_imaginary=True)
 
     def test_invalid_inputs(self):
+        with self.assertRaisesRegex(ValueError, "order 1 or 2"):
+            from_dfpt(self.roots, self.data, order=3)
+        with self.assertRaisesRegex(ValueError, "requires second_order"):
+            from_dfpt(self.roots, self.data, order=2, level=1)
+        with self.assertRaisesRegex(ValueError, "cannot use second_order"):
+            from_dfpt(self.roots, self.data, order=1, second_order={})
         with self.assertRaisesRegex(ValueError, "level"):
             from_dfpt(self.roots, self.data, level=3)
         with self.assertRaisesRegex(ValueError, "level"):

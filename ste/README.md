@@ -55,15 +55,19 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 
 对保持时间反演的非磁绝缘体，可将上例的输入换成 [Si SOC 全带算例](../dfpt/examples/si-soc)，让 GW–BSE 和 [DFPT](../dfpt/README.md#非磁-soc) 共用同一次 SCF 的旋量波函数。每个 $q$ 的 [`calculate`](../dfpt/src/run.py) 结果保留 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。每个矩阵元已经包含两个旋量分量，无需额外的自旋轴或简并因子。该算例的粗网格会产生负的 BSE 激发能，仅用于检验投影与自洽接口。
 
+## 展开阶数与 AO 移动响应
+
+`from_dfpt` 用 `order` 选择对静态位移的展开阶数，用 `level` 选择保留哪些 AO 移动项。两者独立指定。`level` 默认为 0。`second_order` 提供二阶数据，接受位移对象或已算好的二阶结果。省略 `order` 时，沿用已有脚本的约定，有 `second_order` 数据就取 2，否则取 1。显式指定 `order` 时，只有二阶模型需要且接受这些数据。
+
+| `level` | `order=1` 的单粒子顶角 | `order=2` 额外需要的 `vertex` | 电子–空穴相互作用 |
+|---|---|---|---|
+| 0 | `g_Ry` | `fixed` | 固定平衡 AO 和核 |
+| 1 | `g_pulay_Ry` | `transport` 或 `corrected` | 在移动表象中冻结核矩阵 |
+| 2 | `g_pulay_Ry` | 暂不支持 | 冻结实空间核，保留其两侧的 AO 移动响应 |
+
+二阶模型保留同一 `level` 的一阶项。程序检查二阶数据的 `vertex` 与 `level` 是否匹配。缺少 `vertex` 标记的旧文件按 `fixed` 处理。
+
 ## 一阶模型的 AO 移动响应
-
-`from_dfpt` 用 `level` 选择一阶模型。各级沿用同一份 DFPT 自洽屏蔽响应、裸激子和谐振声子。已有脚本默认取 Level 0。
-
-| `level` | 单粒子顶角 | 电子–空穴相互作用 |
-|---|---|---|
-| 0 | `g_Ry` | 固定平衡 AO 和核 |
-| 1 | `g_pulay_Ry` | 在移动表象中冻结核矩阵 |
-| 2 | `g_pulay_Ry` | 冻结实空间核，保留其两侧的 AO 移动响应 |
 
 在上面的 LR-TDA 例子中，改用下面的投影即可。固定比例 DDH 也使用这个入口，保持 `FiniteQTDA` 与 DFPT 的 PBE0 混合比例一致。
 
@@ -91,7 +95,7 @@ responses = (calculate(ground, q) for q in g.k)
 model = from_dfpt(roots, responses, level=2, screening=gw, skip_imaginary=True)
 ```
 
-Level 2 支持 `FiniteQTDA` 的标量、共线自旋通道及闭壳层杂化核，也支持 `ExcitonSector.from_bse` 的单重态、三重态或旋量通道。BSE 要求所有根使用同一自旋通道和同一网格上的内部 RI 拟合。外部 `integrals=` 和粗网格 `screened=` 缺少对应的移动基导数信息。BSE 仍用 DFT 的电声顶角，未求 GW 自能的位移导数。Level 1 和 2 仅用于一阶模型，不能与本分支固定端点的 `second_order` 混用。
+Level 2 支持 `FiniteQTDA` 的标量、共线自旋通道及闭壳层杂化核，也支持 `ExcitonSector.from_bse` 的单重态、三重态或旋量通道。BSE 要求所有根使用同一自旋通道和同一网格上的内部 RI 拟合。外部 `integrals=` 和粗网格 `screened=` 缺少对应的移动基导数信息。BSE 仍用 DFT 的电声顶角，未求 GW 自能的位移导数。Level 2 目前只实现了核矩阵对位移的一阶导数。
 
 ### 核导数与投影
 
@@ -136,17 +140,27 @@ $$
 
 ## 二阶激子–声子耦合
 
-沿用上面的有限 $Q$ TDA 或 GW–BSE 输入和 `roots`。在两个阶次都固定平衡态的电子–空穴相互作用核，单粒子势保留基态电子自洽屏蔽。省略 `second_order` 即为一阶模型。只需要激子耦合时，将 `FiniteDisplacements` 直接传给 `from_dfpt`，一阶响应可用生成器逐个提供。
+沿用上面的有限 $Q$ TDA 或 GW–BSE 输入和 `roots`。二阶模型在两个阶次都冻结平衡态的电子–空穴相互作用矩阵，单粒子势保留基态电子自洽屏蔽。只需要激子耦合时，将 `FiniteDisplacements` 直接传给 `from_dfpt`，一阶响应可用生成器逐个提供。
 
 ```python
 from dfpt.second_order import FiniteDisplacements
 
 fd = FiniteDisplacements(ground, g.k, step=.003)  # Bohr, H₂ 验收步长
 responses = (calculate(ground, q) for q in g.k)
-model = from_dfpt(roots, responses, second_order=fd, skip_imaginary=True)
+model = from_dfpt(roots, responses, order=2, level=0, second_order=fd, skip_imaginary=True)
 s = model.solve(tol=1e-11)
 print(fd.scf_count, s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
 ```
+
+要计算 Level 1 的[二阶单粒子 Pulay 顶角](../dfpt/README.md#pulay-顶角与旧缓存)，可用 `vertex="transport"` 对全带哈密顿量做平行输运差分，或用 `vertex="corrected"` 解析补齐固定端点结果。后者另需一阶屏蔽场，允许复用同一设置下的固定端点 SCF 缓存。
+
+```python
+fd = FiniteDisplacements(ground, g.k, step=.003, vertex="corrected", cache_dir="fd-cache")
+responses = (calculate(ground, q, save_fields=True) for q in g.k)
+model = from_dfpt(roots, responses, order=2, level=1, second_order=fd, skip_imaginary=True)
+```
+
+旧的一阶数据若只有 `g_Ry`，传入位移对象时可从平衡态积分恢复一阶单粒子 Pulay 差值。传入已保存的二阶结果时，需要先用 `dfpt.pulay.pulay_modes(ground, response)` 恢复 `g_pulay_Ry` 或使用新版一阶结果。
 
 标量闭壳层可在构造 `FiniteDisplacements` 时传入 `symmetry=True` 合并等价构型，或使用 `symmetry_directions=True` 进一步约化方向对。先读取 `fd.planned_scf_count` 可以估算代价。两者都在平衡 KS 规范中恢复电子矩阵元，再投影到给定的激子态，无需对激子根构造表示。混合方向的步长误差见[二阶差分约定](../dfpt/README.md#有限位移的对称性)。
 
@@ -165,7 +179,7 @@ $$
 
 对固定 $t=[q+p]$，上式关于电子矩阵元是线性的。[直接投影](src/projection.py)对每组 $(R,I,J)$ 先调用 `ExcitonBasis.scattering`，把携带 $t$ 的二阶势导数投影到 $Q\to[Q+t]$，再累加 $e^{2\pi i q\cdot R}$ 和交换两条声子腿的贡献。最后按 $(q,p)$ 分块，原位将两个笛卡尔指标变换到声子模。这样只保留当前位移的电子导数和激子空间的二阶张量，没有全网格电子 Hessian。相同子空间下两种投影顺序等价。
 
-空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。只需投影固定轨道上的二阶势导数。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
+空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。Level 1 已包含单粒子哈密顿量中 Fock 交换的端点修正。电子–空穴核 $K$ 的二阶矩阵导数 $\partial_a\partial_b(T^\dagger K T)$ 尚未加入，即使实空间核冻结，这一项也可以非零。一阶顶角导致的激子态混合已由激子哈密顿量的对角化处理。
 
 ## 直接输入模型
 

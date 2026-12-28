@@ -119,8 +119,17 @@ class TwoCenter:
         return PositionIntegrals(self)
 
 
-def bloch_block(table, bra, ket, displacements, phases, *, gradients=True):
+def bloch_block(table, bra, ket, displacements, phases, *, gradients=True, hessians=False):
     """Fold a native atom pair. The derivative acts on the ket centre at fixed bra."""
+    if hessians:
+        values, grad, hess = table.calculate_batch(bra, ket, displacements, cal_hess=True)
+        # Same symmetric component order as the native Gint ket Hessian.
+        hess = hess[..., (0, 0, 0, 1, 1, 2), (0, 1, 2, 1, 2, 2)]
+        if phases is None:
+            phases = np.ones((1, len(displacements)))
+        return (np.einsum("kr,rij->kij", phases, values),
+                np.einsum("kr,rija->kaij", phases, grad),
+                np.einsum("kr,rija->kaij", phases, hess))
     values, grad = table.calculate_batch(bra, ket, displacements, cal_grad=gradients)
     if phases is None:
         return (values.sum(axis=0, keepdims=True),
@@ -166,43 +175,52 @@ def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_deri
     return (overlap, derivative) if ket_center_derivative else overlap
 
 
-def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *, gradients=True):
+def _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, *, gradients=True,
+                      projector_sites=None, hessians=False):
     """Yield B=<AO|beta>, its projector-centre derivative and coupling for each atom.
 
     selected maps each atom's requested channels onto the AO axis of B. At real Gamma
     only the union of this rank's rows and columns is needed, even for long-range KB blocks.
     """
     sites = np.asarray(sites)
+    centres = sites if projector_sites is None else np.asarray(projector_sites)
     nk, dtype = (1, float) if kpoints is None else (len(kpoints), complex)
     for j, jt in enumerate(species):
         data = tables.info[jt]
         nch = len(tables.projector_channels[jt])
         b = np.zeros((nk, nao, nch), dtype)
         db = np.zeros((nk, 3, nao, nch), dtype) if gradients else None
+        if hessians:
+            ddb = np.zeros((nk, 6, nao, nch), dtype)
         for i, (u, bra) in enumerate(selected):
             if not len(bra) or not nch:
                 continue
             reach = tables.basis.rcut_max(species[i]) + tables.beta.rcut_max(jt)
-            r, phase = image_phases(lattice, sites[j] - sites[i], reach, kpoints)
-            b[:, u], grad = bloch_block(tables.b, bra, tables.projector_channels[jt], r, phase, gradients=gradients)
+            r, phase = image_phases(lattice, centres[j] - sites[i], reach, kpoints)
+            blocks = bloch_block(tables.b, bra, tables.projector_channels[jt], r, phase,
+                                 gradients=gradients, hessians=hessians)
+            b[:, u], grad = blocks[:2]
+            if hessians:
+                ddb[:, :, u] = blocks[2]
             if gradients:
                 db[:, :, u] = grad
-        yield b, db, np.asarray(data.coupling)
+        entry = b, db, np.asarray(data.coupling)
+        yield (*entry, ddb) if hessians else entry
 
 
 def _kb_matrix(b, coupling):
     return b @ coupling @ b.conj().swapaxes(-2, -1)
 
 
-def nonlocal_matrices(tables, lattice, sites, species, kpoints):
-    """Build Vnl(k) in Ry from just AO–beta overlaps, streaming one projector centre at a time."""
+def nonlocal_matrices(tables, lattice, sites, species, kpoints, *, projector_sites=None):
+    """Build Vnl(k) in Ry. The projector centres can move independently of the AOs."""
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     selected = list(zip(_atom_slices(offsets), channels))
     dim = offsets[-1]*(2 if tables.spinor else 1)
     matrix = np.zeros((len(kpoints), dim, dim), complex)
     for b, _, coupling in _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1],
-                                           gradients=False):
+                                           gradients=False, projector_sites=projector_sites):
         matrix += _kb_matrix(spin_diagonal(b) if tables.spinor else b, coupling)
     return matrix
 
@@ -267,7 +285,7 @@ class BlochIntegrals:
     For spinors the AO labels, gradients and projector overlaps stay spatial.
     S, T and the returned operators have spin-major rows and columns.
     """
-    def __init__(self, tables, lattice, sites, species, kpoints):
+    def __init__(self, tables, lattice, sites, species, kpoints, *, hessians=False):
         self.spinor = tables.spinor
         channels = [tables.orbitals[it] for it in species]
         self.offsets = np.cumsum([0, *map(len, channels)])
@@ -278,12 +296,25 @@ class BlochIntegrals:
         self.t = np.empty_like(self.s)
         self.ds = np.empty((nk, 3, nao, nao), complex)
         self.dt = np.empty_like(self.ds)
+        if hessians:
+            self.dds = np.empty((nk, 6, nao, nao), complex)
+            self.ddt = np.empty_like(self.dds)
         for u, v, args in _ao_blocks(tables.basis, lattice, sites, species, kpoints, channels, self.slices):
-            self.s[:, u, v], self.ds[:, :, u, v] = bloch_block(tables.s, *args)
-            self.t[:, u, v], self.dt[:, :, u, v] = bloch_block(tables.t, *args)
+            for table, val, grad, hess in ((tables.s, self.s, self.ds, self.dds if hessians else None),
+                                           (tables.t, self.t, self.dt, self.ddt if hessians else None)):
+                data = bloch_block(table, *args, hessians=hessians)
+                val[:, u, v], grad[:, :, u, v] = data[:2]
+                if hessians:
+                    hess[:, :, u, v] = data[2]
         self.s, self.t = self.lift(self.s), self.lift(self.t)
         selected = list(zip(self.slices, channels))
-        self.projectors = list(_projector_blocks(tables, lattice, sites, species, kpoints, selected, nao))
+        self.projectors = []
+        if hessians:
+            self.ddb = []
+        for data in _projector_blocks(tables, lattice, sites, species, kpoints, selected, nao, hessians=hessians):
+            self.projectors.append(data[:3])
+            if hessians:
+                self.ddb.append(data[3])
 
     def lift(self, matrix):
         """Represent a spin-independent matrix in the same basis as S and T."""

@@ -13,27 +13,30 @@ from periodic.mesh import k_partners, reduced_coordinate
 from ri.options import add_low_rank_argument
 from symbasis.options import add_integral_arguments
 from .ground import GroundState
-from .phonons import ForceResponse, force_repeat, phonon_modes
+from .phonons import ForceResponse, force_repeat, phonon_modes, project_vertices
 from .response import WaveVector
-from .symmetry import restore, stars
+from .symmetry import restore, restore_fields, stars
 
 
-def _solve(ground, q, star, tol, force_step, max_cells, options):
+def _solve(ground, q, star, tol, force_step, max_cells, options, save_fields):
     wave = WaveVector(ground, q, little_group=star.little, **options)
     force = ForceResponse(wave, max_cells)
     columns, vertices, pulay, dmus, residuals = [], [], [], [], []
+    fields = []
     directions = [divmod(int(j), 3) for j in star.seeds]
     for (atom, axis), response in zip(directions, wave.solve_many(directions, tol)):
         columns.append(force.column(atom, axis, response, force_step))
         vertices.append(response.D)
         pulay.append(response.D_pulay)
+        if save_fields:
+            fields.append(response.field)
         dmus.append(np.real_if_close(response.dmu))
         residuals.append((response.iterations, response.sternheimer_residual, response.dm_residual,
                           response.density_residual))
     if wave.symmetry_derivatives and ground.alpha and wave.exchange.operations:
         wave.symmetry_info["derivative_k_pairs"] = np.array([wave.exchange.pair_counts[d] for d in directions])
     return (np.stack(columns, axis=1), np.asarray(vertices), np.asarray(pulay),
-            np.asarray(dmus, complex), np.asarray(residuals), wave.symmetry_info)
+            np.asarray(dmus, complex), np.asarray(residuals), wave.symmetry_info, np.asarray(fields))
 
 
 def calculate(ground, q, **options):
@@ -44,13 +47,16 @@ def calculate(ground, q, **options):
 def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, frequency_floor=1e-6,
                    gamma_asr=True, symmetry=False, real_gmres=True, symmetry_basis=False,
                    symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, low_rank_exchange=None,
-                   symmetry_derivatives=False, comm=None):
+                   symmetry_derivatives=False, save_fields=False, comm=None):
     """Collectively yield complete results in input order on every rank.
 
     The default communicator is MPI.COMM_WORLD when mpi4py is available.
     Use MPI.COMM_SELF for independent, rank-local calls.
+    save_fields includes local screened perturbations for Pulay post-correction.
     """
     comm = get_comm(comm)
+    if save_fields and ground.nspin != 1:
+        raise ValueError("Saving scalar Pulay fields requires nspin=1")
     symmetry = symmetry or symmetry_basis or symmetry_derivatives or symmetry_grid != "ao" or symmetry_exchange != "ao"
     options = dict(real_gmres=real_gmres, symmetry_basis=symmetry_basis, symmetry_grid=symmetry_grid,
                    symmetry_exchange=symmetry_exchange, symmetry_memory_mib=symmetry_memory_mib,
@@ -69,7 +75,7 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
 
     def assemble(i, star):
         j, q = star.source, points[i]
-        columns, vertices, pulay, dmus, diagnostics, info = saved[j]
+        columns, vertices, pulay, dmus, diagnostics, info, fields = saved[j]
         iterations = np.zeros(3*len(ground.sites), int)
         if i == j:
             iterations[star.seeds] = diagnostics[:, 0]
@@ -84,6 +90,10 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
         result = _assemble(ground, q, partners[i], phi, vertices, pulay, dmus, iterations, errors,
                            points[j], star.seeds, repeats[j], tol, force_step, frequency_floor, gamma_asr)
         result.update(info)
+        if save_fields:
+            if symmetry:
+                fields = restore_fields(ground.mesh, points[j], star.seeds, star.images[i], fields)
+            result["field_Ry_per_bohr"] = fields.reshape(len(ground.sites), 3, -1)
         return result
 
     for start in range(0, len(plan), comm.size):
@@ -93,7 +103,7 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
             star = batch[comm.rank]
             j = star.source
             try:
-                saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, options)
+                saved[j] = _solve(ground, points[j], star, tol, force_step, max_cells, options, save_fields)
             except Exception as exc:
                 if comm.size == 1:
                     raise
@@ -127,7 +137,7 @@ def _assemble(ground, q, partner, phi, vertices, pulay, dmus, iterations, errors
         projector = np.eye(3*nat) - translation @ translation.T/nat
         phi_used = projector @ phi_used @ projector
     dyn, omega2, omega, modes, valid, coupling = phonon_modes(phi_used, ground.masses, vertices, frequency_floor)
-    _, _, _, _, _, coupling_pulay = phonon_modes(phi_used, ground.masses, pulay, frequency_floor)
+    coupling_pulay = project_vertices(ground.masses, pulay, omega, modes, valid)
     dmu_cart = np.real_if_close(dmus)
     inv = np.repeat(ground.masses, 3) * (
         physical_constants["atomic mass constant"][0] / physical_constants["electron mass"][0])
@@ -172,6 +182,8 @@ def main():
     momenta.add_argument("--q-file", type=Path, help="JSON list of q triplets, in desired output order")
     parser.add_argument("--output", type=Path, required=True, help="NPZ for --q or directory for --q-file")
     parser.add_argument("--symmetry", action="store_true", help="Reduce scalar DFPT by crystal symmetry")
+    parser.add_argument("--save-fields", action="store_true",
+                        help="Save local screened fields for second-order Pulay correction")
     parser.add_argument("--symmetry-basis", action="store_true",
                         help="Solve scalar screening in displacement irreps of the q little group")
     parser.add_argument("--symmetry-derivatives", action="store_true",
@@ -201,7 +213,7 @@ def main():
                              symmetry=args.symmetry, symmetry_basis=args.symmetry_basis,
                              symmetry_grid=args.symmetry_grid, symmetry_exchange=args.symmetry_exchange,
                              symmetry_memory_mib=args.symmetry_memory_mib, symmetry_derivatives=args.symmetry_derivatives,
-                             real_gmres=not args.complex_gmres, comm=comm)
+                             real_gmres=not args.complex_gmres, save_fields=args.save_fields, comm=comm)
     for i, result in enumerate(results):
         path = args.output/f"q{i}.npz" if args.q_file else args.output
         root_call(comm, lambda: save_result(path, result))

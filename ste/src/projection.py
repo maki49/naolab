@@ -75,12 +75,15 @@ def _quadratic(basis, d, masses, e, w2, valid):
     return G2
 
 
-def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=False,
+def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_symmetry=False,
               second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
-    At level 0 use fixed-AO vertices. Level 1 uses the Pulay vertices.
-    Level 2 also transports both sides of the frozen interaction kernel.
+    Select the displacement expansion with order=1 or 2. If omitted, use
+    order 2 when second_order is supplied and order 1 otherwise.
+    Level 0 uses fixed-AO vertices (the default). Level 1 includes
+    one-body Pulay terms. Level 2 also transports both sides of the frozen
+    electron-hole kernel and is available only for the linear model.
     Pass screening=gw for level 2 BSE roots.
     Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
@@ -90,16 +93,26 @@ def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=Fals
     Its ordered pairs may use another momentum order with the same mode gauges.
     Use the same SCF wavefunctions throughout. Energies alone cannot check the
     Bloch gauge. Imaginary modes are rejected unless explicitly omitted.
+    For order 2 supply fixed vertices at level 0 and transport or corrected
+    vertices at level 1. The data never override the selected level.
     """
+    if order is None:
+        order = 1 if second_order is None else 2
+    if order not in (1, 2):
+        raise ValueError("Select STE order 1 or 2")
     if level not in (0, 1, 2):
         raise ValueError("Select STE level 0, 1 or 2")
-    if level and second_order is not None:
-        raise ValueError("Moving-AO levels 1 and 2 require a first-order STE model")
+    if level == 2 and order == 2:
+        raise ValueError("Level 2 supports only first-order STE. The electron-hole kernel "
+                         "has no second-order AO response yet.")
+    if order == 2 and second_order is None:
+        raise ValueError("STE order 2 requires second_order data")
+    if order == 1 and second_order is not None:
+        raise ValueError("STE order 1 cannot use second_order data")
     if screening is not None and level != 2:
         raise ValueError("BSE screening is only used at level 2")
     if kernel_symmetry and level != 2:
         raise ValueError("Kernel symmetry is only used at level 2")
-    vertex_key = "g_pulay_Ry" if level else "g_Ry"
     basis = ExcitonBasis(roots)
     g = basis.g
     if len({len(r.energies_ry) for r in basis.roots}) != 1:
@@ -107,18 +120,26 @@ def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=Fals
     E = np.stack([r.energies_ry for r in basis.roots])
     N, ns = E.shape
     fd = None
-    if second_order is not None and not isinstance(second_order, Mapping):
+    if order == 2 and not isinstance(second_order, Mapping):
         from dfpt.second_order import FiniteDisplacements
         if not isinstance(second_order, FiniteDisplacements):
             raise TypeError("second_order requires FiniteDisplacements or a two-phonon result")
         fd = second_order
-        order = _momentum_order(basis, fd.q)
-        inverse = np.argsort(order)
+        q_order = _momentum_order(basis, fd.q)
+        inverse = np.argsort(q_order)
         # DFPT flattens the two spinor AO components into a single row axis.
         if hasattr(g, "c"):
             c = g.c.reshape(len(g.k), -1, g.c.shape[-1]) if g.nspin == 4 else g.c
             if c.shape != fd.g.c.shape or not np.allclose(c, fd.g.c, rtol=0, atol=1e-8):
                 raise ValueError("Displacements and excitons must use the same KS wavefunctions")
+    if order == 2:
+        vertex = fd.vertex if fd is not None else str(second_order.get("vertex", "fixed"))
+        if vertex not in ("fixed", "transport", "corrected"):
+            raise ValueError(f"Unknown second-order vertex {vertex}")
+        required = 0 if vertex == "fixed" else 1
+        if level != required:
+            raise ValueError(f"Second-order vertex {vertex!r} requires STE level {required}")
+    vertex_key = "g_pulay_Ry" if level else "g_Ry"
     nm = 3*len(g.sites)
     w = np.zeros((N, nm))
     omega2 = np.empty_like(w)
@@ -143,9 +164,15 @@ def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=Fals
             raise ValueError("Incorrect DFPT k_plus_q")
         w2 = np.asarray(d["omega2_au"])
         valid = np.asarray(d["valid_mode"], bool)
-        if vertex_key not in d:
+        if vertex_key in d:
+            vertices = np.asarray(d[vertex_key])
+        elif fd is not None and level == 1 and "g_Ry" in d:
+            # Archives predating D_pulay retain only fixed-endpoint modes.
+            # The live displacement object provides their checked ground state.
+            from dfpt.pulay import pulay_modes
+            vertices = pulay_modes(fd.g, d)
+        else:
             raise ValueError(f"Missing first-order DFPT vertex {vertex_key}")
-        vertices = np.asarray(d[vertex_key])
         if (w2.shape != (nm,) or valid.shape != (nm,) or np.iscomplexobj(w2) or not np.isfinite(w2).all()
                 or np.any(w2[valid] <= 0) or np.shape(d["eigenvectors"]) != (nm, nm)
                 or vertices.shape != (nm, *g.e.shape, g.e.shape[-1])):
@@ -171,7 +198,7 @@ def from_dfpt(roots, responses, *, level=0, screening=None, kernel_symmetry=Fals
             G[i] += np.tensordot(z[i].T, derivative[i], axes=1)
     G2 = None
     if fd is not None:
-        G2 = _displaced_quadratic(basis, fd, order, e, omega2, w > 0)
-    elif second_order is not None:
+        G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0)
+    elif order == 2:
         G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0)
     return STEModel(basis.q, E, w, G, quadratic_ry=G2, eigenvectors=e, masses_u=masses)

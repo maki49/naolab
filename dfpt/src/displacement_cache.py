@@ -1,4 +1,4 @@
-"""Checkpoints of fixed-KS finite differences, before phonon or exciton projection."""
+"""Checkpoints of electronic finite differences, before phonon or exciton projection."""
 import hashlib
 from pathlib import Path
 import warnings
@@ -42,13 +42,19 @@ def _fingerprint(plan, step, controls):
 
 class DisplacementCache:
     """Only rank zero touches the files. A hit or miss is collective like the SCF."""
-    def __init__(self, directory, plan, step, controls):
+    def __init__(self, directory, plan, step, controls, *, transport=False):
         self.comm = get_comm()
         self.q = plan.q
         cell, g = plan.cell, plan.cell.g
         self.shape = (len(self.q), *g.e.shape, g.e.shape[-1])
-        self.reference = {"local": (len(self.q), g.nchannels, int(np.prod(g.mesh)))}
-        if g.alpha:
+        if transport:
+            # The folded matrix already contains Fock exchange. Keep fixed
+            # cache fingerprints unchanged, including for post-correction.
+            controls = dict(controls, vertex="transport-v1")
+            self.reference = {"transport": self.shape}
+        else:
+            self.reference = {"local": (len(self.q), g.nchannels, int(np.prod(g.mesh)))}
+        if g.alpha and not transport:
             n = len(self.q)*len(g.ints.atoms)
             self.reference["exchange"] = (len(cell.super_k), n, n)
 
@@ -93,11 +99,20 @@ class DisplacementCache:
             for key, a in values.items():
                 if a.shape != self.reference[key] or a.dtype.kind not in "fc" or not np.isfinite(a).all():
                     raise ValueError(f"invalid equilibrium {key}")
+            # Transported references already carry a total transfer axis.
+            if "transport" in values:
+                match = same_q(self.q[:, None], data["q"], tol=1.e-12)
+                if not np.all(match.sum(axis=1) == 1):
+                    raise ValueError("wrong momentum mesh")
+                return values["transport"][match.argmax(axis=1)], None
             return values["local"], values.get("exchange")
 
         return self._read("equilibrium.npz", decode)
 
     def save_reference(self, local, exchange):
+        if "transport" in self.reference:
+            self._write("equilibrium.npz", transport=local, q=self.q)
+            return
         values = dict(local=local)
         if exchange is not None:
             values["exchange"] = exchange

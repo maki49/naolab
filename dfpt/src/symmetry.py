@@ -123,9 +123,7 @@ def stars(g, points, repeats, symmetry):
     return result
 
 
-def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
-            pulay_vertices=None, dmu_seeds=None):
-    """Expand force columns and electron-phonon vertices into one target q."""
+def _expansion(q, seeds, ops):
     # Each rotated seed is a linear combination of target Cartesian directions.
     # A right inverse both resolves the components and averages redundant images.
     maps = [displacement(op, q) for op in ops]
@@ -134,12 +132,43 @@ def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
     n = len(basis)
     if not np.allclose(basis @ weights, np.eye(n), atol=1e-8):
         raise ValueError("Incomplete symmetry expansion of DFPT displacements")
+    return zip(ops, maps, np.split(weights, len(ops)))
+
+
+def restore_fields(mesh, q, seeds, ops, fields):
+    """Rotate full quasi-periodic scalar fields from one star's seed perturbations."""
+    from symbasis.grid import grid_action
+
+    mesh = np.asarray(mesh)
+    size = int(np.prod(mesh))
+    fields = np.asarray(fields)
+    if fields.shape != (len(seeds), size) or not np.isfinite(fields).all():
+        raise ValueError("Expected one local perturbation per seed on the full FFT grid")
+    xyz = np.indices(mesh).reshape(3, -1)
+    result = np.zeros((3*len(ops[0].perm), size), complex)
+    for op, _, weights in _expansion(q, seeds, ops):
+        linear, shift = grid_action(mesh, op)
+        raw = linear @ xyz + shift[:, None]
+        target = np.ravel_multi_index(tuple(raw % mesh[:, None]), mesh)
+        # g x = target + R. The field at target carries exp(-i q' R).
+        phase = np.exp(-2j*np.pi*(image_q(op, q) @ (raw // mesh[:, None])))
+        for field, row in zip(fields, weights):
+            rotated = phase*field
+            for j in np.flatnonzero(abs(row) > 1e-12):
+                result[j, target] += row[j]*rotated
+    return result
+
+
+def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
+            pulay_vertices=None, dmu_seeds=None):
+    """Expand force columns and electron-phonon vertices into one target q."""
+    n = 3*len(g.sites)
     phi = np.zeros((n, n), complex)
     D = np.zeros((n, *vertices.shape[1:]), complex)
     D_pulay = np.zeros_like(D) if pulay_vertices is not None else None
     dmu = np.zeros((n, *np.shape(dmu_seeds)[1:]), complex) if dmu_seeds is not None else None
     errors = np.zeros((n, 3))
-    for op, d, coeff in zip(ops, maps, np.split(weights, len(ops))):
+    for op, d, coeff in _expansion(q, seeds, ops):
         phi += d @ columns @ coeff
         if dmu is not None:
             # Chemical potential is crystal-invariant; only q=0 A_1g components survive.

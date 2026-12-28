@@ -67,7 +67,15 @@ class PeriodicGrid:
         out = self.integrator.cal_gint_basis_density_q(packed, q, atoms)
         return out.reshape(*out.shape[:-3], self.npoints)
 
-    def ket_derivative(self, field):
+    def ket_derivative(self, field, *, hermite=False):
         """Return <mu,k|V|-grad nu,k> for a periodic real field."""
-        data = self.integrator.cal_gint_dvlocal(np.asarray(field).reshape(self.shape))
+        kwargs = {"hermite": True} if hermite else {}
+        data = self.integrator.cal_gint_dvlocal(np.asarray(field).reshape(self.shape), **kwargs)
         return -np.stack([self.blocks.fold(axis) for axis in data], axis=1)
+
+    def second_derivatives(self, field):
+        """Return ket Hessians (xx,xy,xz,yy,yz,zz) and ordered bra/ket gradients."""
+        ket, mixed = self.integrator.cal_gint_ddvlocal(np.asarray(field).reshape(self.shape))
+        dd = np.stack([self.blocks.fold(a) for a in ket], axis=1)
+        cross = np.stack([self.blocks.fold(a) for row in mixed for a in row], axis=1)
+        return dd, cross.reshape(len(self.k), 3, 3, *dd.shape[-2:])
