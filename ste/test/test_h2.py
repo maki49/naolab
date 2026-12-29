@@ -67,7 +67,8 @@ class HydrogenTest(unittest.TestCase):
         phase = np.exp(1j*np.random.default_rng(54).normal(size=pulay.phonon_ry.shape))
         data = [dict(d, eigenvectors=d["eigenvectors"]*p, g_pulay_Ry=d["g_pulay_Ry"]*p[:, None, None, None])
                 for p, d in zip(phase, self.data)]
-        model = from_dfpt(self.roots, reversed(data), order=1, level=2, skip_imaginary=True)
+        model = from_dfpt(self.roots, reversed(data), order=1, level=2, interband_mixing=True,
+                          skip_imaginary=True)
         if find_spec("stateid") and find_spec("spglib"):
             reduced = from_dfpt(self.roots, data, level=2, kernel_symmetry=True, skip_imaginary=True)
             np.testing.assert_allclose(reduced.coupling_ry, model.coupling_ry, atol=1.e-11, rtol=0)
@@ -78,7 +79,11 @@ class HydrogenTest(unittest.TestCase):
             u = pulay.eigenvectors[i, :, nu]/np.sqrt(mass*pulay.phonon_ry[i, nu])
             expected[i, nu] += np.einsum("a,aqmn->qmn", u, dk[i])
         self.assertGreater(np.max(abs(expected-pulay.coupling_ry)), 1.e-5)
-        np.testing.assert_allclose(model.coupling_ry, expected*phase[:, :, None, None, None], atol=1e-12)
+        bare = from_dfpt(self.roots, self.data, level=2, interband_mixing=False, skip_imaginary=True)
+        np.testing.assert_allclose(bare.coupling_ry, expected, atol=1.e-12)
+        full = from_dfpt(self.roots, self.data, level=2, skip_imaginary=True)
+        self.assertGreater(np.max(abs(full.coupling_ry-expected)), 1.e-5)
+        np.testing.assert_allclose(model.coupling_ry, full.coupling_ry*phase[:, :, None, None, None], atol=1e-12)
         self.assertAlmostEqual(model.solve().energy_ry, self.check_solution(self.roots, level=2).energy_ry,
                                delta=1e-9)
 
@@ -134,11 +139,17 @@ class HydrogenTest(unittest.TestCase):
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
                 direct = from_dfpt(roots, [without], level=1, second_order=fd, skip_imaginary=True)
                 moving = from_dfpt(roots, [without], order=2, level=2, second_order=fd, skip_imaginary=True)
+                disabled = from_dfpt(roots, [without], level=2, second_order=fd, interband_mixing=False,
+                                     skip_imaginary=True)
             self.assertEqual(fd.scf_count, 0)
         linear = from_dfpt(roots, [response], level=1, skip_imaginary=True)
         np.testing.assert_allclose(direct.coupling_ry, linear.coupling_ry, atol=1e-11)
         np.testing.assert_allclose(direct.coupling_ry, ref.coupling_ry, atol=1e-11)
         archived = from_dfpt(roots, [response], level=2, second_order=full, skip_imaginary=True)
+        if find_spec("stateid"):
+            reduced = from_dfpt(roots, [response], level=2, second_order=full,
+                                kernel_symmetry=True, skip_imaginary=True)
+            np.testing.assert_allclose(reduced.quadratic_ry, archived.quadratic_ry, atol=1.e-10, rtol=0.)
         first = from_dfpt(roots, [response], level=2, skip_imaginary=True)
         np.testing.assert_allclose(moving.coupling_ry, first.coupling_ry, atol=1.e-11)
         np.testing.assert_allclose(archived.quadratic_ry, moving.quadratic_ry, atol=1.e-7, rtol=0.)
@@ -148,10 +159,58 @@ class HydrogenTest(unittest.TestCase):
                                      response["eigenvectors"][None], response["valid_mode"][None])[0]
         correction = .5*np.einsum("ia,jb,ijmn->abmn", z, z, kernel_basis_hessian(roots)[0, 0, :, :, 0])
         self.assertGreater(np.max(abs(correction)), 1.e-6)
-        np.testing.assert_allclose((moving.quadratic_ry-direct.quadratic_ry)[0, 0, :, :, 0],
+        bare = [from_dfpt(roots, [response], level=level, second_order=full, interband_mixing=False,
+                          skip_imaginary=True)
+                for level in (1, 2)]
+        np.testing.assert_allclose(disabled.coupling_ry, bare[1].coupling_ry, atol=1.e-11)
+        np.testing.assert_allclose(disabled.quadratic_ry, bare[1].quadratic_ry, atol=1.e-7, rtol=0.)
+        np.testing.assert_allclose((bare[1].quadratic_ry-bare[0].quadratic_ry)[0, 0, :, :, 0],
                                    correction, atol=1.e-11)
+        changed = (moving.quadratic_ry-direct.quadratic_ry)[0, 0, :, :, 0]
+        self.assertGreater(np.max(abs(changed-correction)), 1.e-7)
         self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-6)
         np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-7, rtol=0)
+
+    def test_separate_transport(self):
+        """Rediagonalized, displaced SCFs. No analytic rotation in the reference."""
+        from scipy.linalg import polar
+        from dfpt.pulay import cross_overlap
+        from lr.excitons import ExcitonBasis
+        from ste.src.interband import Interband
+
+        fd = FiniteDisplacements(self.ground, self.g.k, step=.0005, scf_tol=1.e-13, vertex="transport")
+        frame = fd.frame
+        full = frame.transported
+        separate = []
+
+        def compare(state, sites, order):
+            _, cross = cross_overlap(fd.sc, sites, range(len(sites)))
+            overlap = state["coefficients"][:, order].conj().swapaxes(1, 2) @ cross @ frame.c
+            op = np.zeros_like(overlap)
+            # Displaced bands ordered by energy, equilibrium columns by (k,band).
+            for s, rows in enumerate((slice(0, 3), slice(3, 6))):
+                w = polar(overlap[0, rows, s::2])[0]
+                energy = state["eigenvalues_Ry"][0, rows]
+                op[0, s::2, s::2] = w.conj().T @ (energy[:, None]*w)
+            separate.append(frame.blocks(op))
+            return full(state, sites, order)
+
+        # Move only atom 0 in cell 0, a coherent sum over all three q.
+        with patch.object(frame, "transported", side_effect=compare):
+            h, _ = fd.derivative(0, 0, 0)
+        ref = (separate[1]+separate[2]-2*separate[0])/fd.step**2
+        mixing = Interband(ExcitonBasis(self.roots))
+        for i, d in enumerate(self.data):
+            mixing.add(i, d["D_pulay_Ry_per_bohr"][0, 0][None]/3, [True])
+        correction = np.zeros((3, 3, 1, 1, 3, 3, 3), complex)
+        mixing.accumulate(correction)
+        self.assertGreater(np.max(abs(correction)), 1.e-5)
+        for t in range(3):
+            # frame.blocks carries a factor N. The Taylor coefficient is half
+            # the curvature. All pairs with q+p=t contribute to this block.
+            block = correction[mixing.plus == t].sum(axis=0)[0, 0]
+            expected = mixing.project(t, (ref[t]-h[t])/6)
+            np.testing.assert_allclose(block, expected, atol=2.e-7, rtol=0)
 
     def test_project_before_fourier(self):
         # A real potential with a mixed derivative between adjacent cells.
@@ -173,12 +232,20 @@ class HydrogenTest(unittest.TestCase):
             with patch.object(fd, "cartesian", side_effect=AssertionError("Full electronic Hessian")):
                 direct = from_dfpt(self.roots, reversed(data), order=2, level=0, second_order=fd,
                                    skip_imaginary=True)
+                disabled = from_dfpt(self.roots, data, second_order=fd, interband_mixing=False,
+                                     skip_imaginary=True)
             full = two_phonon(self.ground, [data[2], data[0], data[1]])
         with BytesIO() as buffer:
             np.savez(buffer, **full)
             buffer.seek(0)
             with np.load(buffer) as saved:
                 ref = from_dfpt(self.roots, data, second_order=saved, skip_imaginary=True)
+                # One band in each sector. Removing the two off-diagonal
+                # elements of D1 independently suppresses the mixing term.
+                diagonal = [dict(d, g_Ry=d["g_Ry"]*np.eye(2)) for d in data]
+                bare = from_dfpt(self.roots, diagonal, second_order=saved, skip_imaginary=True)
+        np.testing.assert_allclose(disabled.quadratic_ry, bare.quadratic_ry, atol=1e-13, rtol=0)
+        self.assertGreater(np.max(abs(direct.quadratic_ry-disabled.quadratic_ry)), 1e-7)
         self.assertGreater(np.max(abs(ref.quadratic_ry)), 1e-5)
         np.testing.assert_allclose(direct.quadratic_ry, ref.quadratic_ry, atol=1e-13, rtol=0)
         with self.assertRaisesRegex(ValueError, "exchange fraction"):

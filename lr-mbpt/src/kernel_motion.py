@@ -73,21 +73,23 @@ def _kernel_setup(roots, screening, symmetry):
     return basis, plus, reduction
 
 
-def kernel_basis_response(roots, *, screening=None, symmetry=False):
+def kernel_basis_response(roots, *, screening=None, symmetry=False, return_rotation=False):
     """Return dK[q,3*atom+axis,Q,final,initial] in Ry/Bohr for a closed Q mesh.
 
     Supply FiniteQTDA roots or ExcitonSector.from_bse roots and their
     GWScreening. Only the AO space moves. Band rotations, f_xc and the
     real-space screened interaction are held fixed. Spatial reduction
     requires scalar TDA roots closed under the mesh-preserving group.
+    With return_rotation also return the linear map from an interband
+    rotation to the change of the kernel, sharing the equilibrium RI fit.
     """
     basis, plus, reduction = _kernel_setup(roots, screening, symmetry)
     g = basis.g
     connection = ao_connection(load_orbitals(g.orbital_files), g.lattice, g.sites, g.species, g.k)
-    return _first_derivative(basis, plus, reduction, connection, screening)
+    return _first_derivative(basis, plus, reduction, connection, screening, return_rotation=return_rotation)
 
 
-def _first_derivative(basis, plus, reduction, connection, screening, ri=None):
+def _first_derivative(basis, plus, reduction, connection, screening, ri=None, *, return_rotation=False):
     g, sectors = basis.g, basis.roots
     n, ns, tda = len(sectors), len(sectors[0].energies_ry), sectors[0].tda
     result = np.zeros((n, n, len(g.sites), 3, ns, ns), complex)
@@ -104,7 +106,11 @@ def _first_derivative(basis, plus, reduction, connection, screening, ri=None):
     if reduction:
         result = reduction.restore(result)
     blocks = result[plus, np.arange(n)].reshape(n, n, -1, ns, ns)
-    return blocks.swapaxes(1, 2)
+    derivative = blocks.swapaxes(1, 2)
+    if return_rotation:
+        from .kernel_rotation import KernelRotation
+        return derivative, KernelRotation(basis, plus, ri)
+    return derivative
 
 
 def _direct(h, dh, e, de, y, x):

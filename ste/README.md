@@ -55,7 +55,7 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 
 对保持时间反演的非磁绝缘体，可将上例的输入换成 [Si SOC 全带算例](../dfpt/examples/si-soc)，让 GW–BSE 和 [DFPT](../dfpt/README.md#非磁-soc) 共用同一次 SCF 的旋量波函数。每个 $q$ 的 [`calculate`](../dfpt/src/run.py) 结果保留 `nspin=4`，`g_Ry` 的轴为 `(mode, k, bra, ket)`。每个矩阵元已经包含两个旋量分量，无需额外的自旋轴或简并因子。该算例的粗网格会产生负的 BSE 激发能，仅用于检验投影与自洽接口。
 
-## 展开阶数与 AO 移动响应
+## 展开阶数、AO 移动响应与价导带混合
 
 `from_dfpt` 用 `order` 选择对静态位移的展开阶数，用 `level` 选择保留哪些 AO 移动项。两者独立指定。`level` 默认为 0。`second_order` 提供二阶数据，接受位移对象或已算好的二阶结果。省略 `order` 时，沿用已有脚本的约定，有 `second_order` 数据就取 2，否则取 1。显式指定 `order` 时，只有二阶模型需要且接受这些数据。
 
@@ -63,7 +63,13 @@ roots = [ExcitonSector.from_bse(g, states, 3)
 |---|---|---|---|
 | 0 | `g_Ry` | `fixed` | 固定平衡 AO 和核 |
 | 1 | `g_pulay_Ry` | `transport` 或 `corrected` | 在移动表象中冻结核矩阵 |
-| 2 | `g_pulay_Ry` | `transport` 或 `corrected` | 冻结实空间核，保留其两侧的 AO 移动响应 |
+| 2 | `g_pulay_Ry` | `transport` 或 `corrected` | 冻结实空间核，保留两侧的 AO 移动响应 |
+
+`interband_mixing=True` 默认开启，独立于 `level` 和 `order`。`from_dfpt` 解析计算分别输运价带和导带子空间引起的修正。它改变所有级别的单粒子二阶顶角，以及 Level 2 的一、二阶核导数。一阶 Level 0 和 1 的结果与开关无关。
+
+设为 `interband_mixing=False` 时，保留所选 `level` 的全部 AO 移动响应，去掉价导带转动及其与 AO 导数的交叉项。可对同一组输入分别投影，比较 `coupling_ry` 和 `quadratic_ry`。两次投影可复用位移 SCF 缓存或完整的二阶电子矩阵元。若 `responses` 是一次性迭代器，每次调用前需重新创建。
+
+两种设置均使用全带 DFPT 顶角。开启混合时，价带与导带之间须有正能隙。不要把分别输运后的差分或能级曲率直接作为 `g2_Ry`，以免重复计算。
 
 二阶模型保留同一 `level` 的一阶项。程序检查二阶数据的 `vertex` 与 `level` 是否匹配。缺少 `vertex` 标记的旧文件按 `fixed` 处理。
 
@@ -99,13 +105,15 @@ Level 2 支持 `FiniteQTDA` 的标量、共线自旋通道及闭壳层杂化核�
 
 ### 核导数与投影
 
-令 $I$ 指定原子和笛卡尔方向，$P_k=\Phi_k S_k^{-1}\Phi_k^\dagger$ 是全 AO 空间的正交投影。对 $k\to k+q$ 的位移扰动，单轨道平行输运的切向量为
+令 $I$ 指定原子和笛卡尔方向，$P_k=\Phi_k S_k^{-1}\Phi_k^\dagger$ 是全 AO 空间的正交投影。对 $k\to k+q$ 的位移扰动，分块平行输运的轨道导数为
 
 $$
-Z_{nk}^{qI}=(1-P_{k+q})\,\delta_{qI}\Phi_k\, C_{nk}.
+Z_{nk}^{qI}=(1-P_{k+q})\,\delta_{qI}\Phi_k\, C_{nk}
++\sum_{r\in\bar s}\psi_{r,k+q}
+\frac{D^{qI}_{rn}(k)}{\epsilon_{nk}-\epsilon_{r,k+q}} .
 $$
 
-[AO 层](../ao/transport.py)用单侧重叠导数消去原空间内的分量。即使 LR 只保留部分能带，求解也使用全 AO 度量。对电子–空穴基 $T_Q=|c,k+Q\rangle\otimes|v,k\rangle^*$，右侧导数分别把电子换成 $Z_c^{qI}$、把空穴换成 $(Z_v^{-qI})^*$。记 $Q'=[Q+q]$，则
+第一项是 [AO 层](../ao/transport.py)用单侧重叠导数得到的几何响应。第二项中 $n$ 属于价带或导带扇区 $s$，$\bar s$ 是相反扇区。$D$ 为所选级别的全带单粒子导数。即使 LR 只保留部分能带，求和也遍历整个相反扇区。对电子–空穴基 $T_Q=|c,k+Q\rangle\otimes|v,k\rangle^*$，右侧导数分别把电子换成 $Z_c^{qI}$、把空穴换成 $(Z_v^{-qI})^*$。记 $Q'=[Q+q]$，则
 
 $$
 D^K_{qI}(Q',Q)=X_{Q'}^\dagger\left[
@@ -114,17 +122,19 @@ D^K_{qI}(Q',Q)=X_{Q'}^\dagger\left[
 \right]X_Q.
 $$
 
-[`kernel_basis_response(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_motion.py) 单独返回这个量，轴为 `[q, 3*atom+axis, Q, final, initial]`，单位 Ry/Bohr。局域项沿用各个 $Q$ 的 LR 跃迁势。杂化交换和 BSE 则求 [RI 带对积分](../ri/motion.py) 的导数。令 $F$ 为平衡辅助基，$V=F^\dagger v F$，$W$ 为同一基上的屏蔽矩阵。对于移动后的辅助基 $F_u$，取 $V_{u0}=F_u^\dagger vF$，把冻结的屏蔽修正按库仑度量投影到两侧，
+[`kernel_basis_response(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_motion.py) 默认返回只含几何响应的部分，轴为 `[q, 3*atom+axis, Q, final, initial]`，单位 Ry/Bohr。`return_rotation=True` 额外返回[核对价导带转动的线性映射](../lr-mbpt/src/kernel_rotation.py)。开启价导带混合时，`from_dfpt` 使用两部分的和。局域项沿用各个 $Q$ 的 LR 跃迁势。杂化交换和 BSE 则求 [RI 带对积分](../ri/motion.py) 的导数。令 $F$ 为平衡辅助基，$V=F^\dagger v F$，$W$ 为同一基上的屏蔽矩阵。对于移动后的辅助基 $F_u$，取 $V_{u0}=F_u^\dagger vF$，把冻结的屏蔽修正按库仑度量投影到两侧，
 
 $$
 W_{uu}=V_{uu}+V_{u0}V^{-1}(W-V)V^{-1}V_{0u}.
 $$
 
-这项延拓要求 $V$ 可逆。程序解析求导 RI 拟合系数、辅助基两端和轨道输运系数，保留裸库仑项的完整中心导数。未对介电函数、XC 核或占据与空带子空间之间的旋转求导。RI 路径按电子动量对做 MPI 分工，各进程保留原胞的 RI 半变换和动量度量。大带窗时，单个带对导数块的内存随原子数、辅助基数和两条带窗宽度的乘积增长。
+这项延拓要求 $V$ 可逆。程序解析求导 RI 拟合系数、辅助基两端和轨道输运系数，保留裸库仑项的完整中心导数。实空间的介电屏蔽和 XC 核本身保持固定。RI 路径按电子动量对做 MPI 分工，各进程保留原胞的 RI 半变换和动量度量。大带窗时，单个带对导数块的内存随原子数、辅助基数和两条带窗宽度的乘积增长。
 
 最终将 $D^K$ 与 DFPT 相同的零点位移收缩，加到 Level 1 的激子顶角上。复声子本征矢取正相位，排除的模保持零耦合。电子方程和晶格方程共用这一份 `model.coupling_ry`，无需再给力添加修正。
 
 ### Li₂O₂ 一阶模型对照
+
+下表记录引入价导带混合前的历史结果，对应 `interband_mixing=False`。表中 Level 2 仅含核的 AO 几何响应。
 
 六方 Li₂O₂ 的 DDH 算例使用 $\alpha=0.32$、SG15 DZP、$4\times4\times2$ 电子网格、18 条占据带和 62 条空带。$Q,q$ 共用 $2\times2\times1$ 网格，对应 32 原子的畸变周期。每个 $Q$ 取最低 16 个单重 TDA 根，共用 93 个正频声子模式。两个代表 $q$ 各计算六个独立扰动。24 个空间群操作与厄米关系把交换核的 16,384 组动量对约化为 833 组。
 
@@ -175,16 +185,24 @@ model = from_dfpt(roots, responses, order=2, level=2, second_order=fd, skip_imag
 
 若需要完整电子矩阵元，仍可单独调用 [`dfpt.second_order.calculate`](../dfpt/README.md#二阶电子声子矩阵元)，再把其返回字典或 `with np.load("second.npz") as second:` 内的 `second` 传给 `second_order`。两条路线可共用同一 `cache_dir`。两次响应中的 $q$ 点可以各自排序，须保留同一组声子本征矢和电子波函数。直接投影沿用一阶响应的声子模，已有电子结果还会检查两阶声子规范、频率、模式筛选及电子动量伙伴。`skip_imaginary=True` 仅用于这个测试晶胞，例子中的虚频不参与任一阶的投影。
 
-令 $\lambda=(q,\nu)$，$\eta=(p,\mu)$。`g2_Ry` 将电子从 $k$ 散射至 $[k+q+p]$。以 $X_Q$ 表示 TDA 振幅矩阵，每列为一个裸激子，在包含所有电子动量的电子–空穴基上有
+令 $\lambda=(q,\nu)$，$\eta=(p,\mu)$。`g2_Ry` 将电子从 $k$ 散射至 $[k+q+p]$。给定含零点位移的一阶电子矩阵 $g_\lambda$，令跨扇区矩阵 $(A_\lambda)_{ir}=(g_\lambda)_{ir}/(\epsilon_r-\epsilon_i)$，同一扇区内部取零。投影前 [Interband](src/interband.py) 将全带二阶系数的对角块修正为
 
 $$
-G^{(2)}_{\lambda\eta}([Q+q+p],Q)
+\widetilde g^{(2)}_{s,\lambda\eta}
+=g^{(2)}_{s,\lambda\eta}
++\tfrac14\big([g_\lambda,A_\eta]+[g_\eta,A_\lambda]\big)_{ss},\qquad s=v,c.
+$$
+
+每个乘积先作用右侧矩阵，再按其动量转移选取左侧矩阵的输入动量。以 $X_Q$ 表示 TDA 振幅矩阵，每列为一个裸激子，在包含所有电子动量的电子–空穴基上有
+
+$$
+G^{(2),\rm sp}_{\lambda\eta}([Q+q+p],Q)
 =X_{[Q+q+p]}^\dagger
-\left[g^{(2)}_{c,\lambda\eta}\otimes 1_v
--1_c\otimes(g^{(2)}_{v,\lambda\eta})^{T}\right] X_Q .
+\left[\widetilde g^{(2)}_{c,\lambda\eta}\otimes 1_v
+-1_c\otimes(\widetilde g^{(2)}_{v,\lambda\eta})^{T}\right] X_Q .
 $$
 
-对固定 $t=[q+p]$，上式关于电子矩阵元是线性的。[直接投影](src/projection.py)对每组 $(R,I,J)$ 先调用 `ExcitonBasis.scattering`，把携带 $t$ 的二阶势导数投影到 $Q\to[Q+t]$，再累加 $e^{2\pi i q\cdot R}$ 和交换两条声子腿的贡献。最后按 $(q,p)$ 分块，原位将两个笛卡尔指标变换到声子模。这样只保留当前位移的电子导数和激子空间的二阶张量，没有全网格电子 Hessian。相同子空间下两种投影顺序等价。
+对固定 $t=[q+p]$，上式关于输入的二阶电子矩阵元是线性的。[直接投影](src/projection.py)对每组 $(R,I,J)$ 先调用 `ExcitonBasis.scattering`，把携带 $t$ 的二阶势导数投影到 $Q\to[Q+t]$，再累加 $e^{2\pi i q\cdot R}$ 和交换两条声子腿的贡献。最后按 $(q,p)$ 分块，原位将两个笛卡尔指标变换到声子模。程序按模对另加一阶矩阵的双线性项。Level 0 和 1 只留存一阶跨带块，二阶 Level 2 还需留存一阶带内块。直接路径不保存全网格电子 Hessian。相同子空间下两种投影顺序等价。
 
 空穴项交换价带指标并取负号。$g^{(2)}$ 和 $G^{(2)}$ **均已含两个零点振幅和泰勒系数 $1/2$**，与 [Dai 和 Giustino 式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3) 的约定相同。Level 1 已包含单粒子哈密顿量中 Fock 交换的端点修正。Level 2 在这个结果上另加电子–空穴核的直接二阶导数。沿用上面的 $T$ 表示输运的电子–空穴基，$\hat K$ 为冻结的实空间核。对两个实位移，
 
@@ -195,7 +213,7 @@ $$
 
 同端的 $T^{IJ}$ 包含电子和空穴各求一次导数的两项。局域核的跨端项在中间动量 $[Q+p]$ 或 $[Q+q]$ 作用于一阶跃迁密度。杂化交换和 BSE 还对 [RI 拟合系数与辅助基度量](../ri/curvature.py)求二阶导数。BSE 沿用一阶的冻结屏蔽延拓，包含移动与平衡辅助函数的交叉度量曲率。以上均不对 XC 核或介电函数本身求导。
 
-[`kernel_basis_hessian(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_hessian.py) 返回投影到激子态的笛卡尔导数，轴为 `[q,p,I,J,Q,final,initial]`，单位 $\mathrm{Ry}/\mathrm{Bohr}^2$。`return_first=True` 同时返回一阶和二阶结果，复用平衡 RI 拟合。`kernel_symmetry=True` 时，在初末激子之外还要分别还原两条位移腿。`from_dfpt` 做双声子投影后将修正加到 `model.quadratic_ry`，无需额外的位移 SCF。由一阶顶角引起的激子混合仍通过对角化处理。若激发态晶格 Hessian 非正定，二次模型可能没有稳定极小值。
+[`kernel_basis_hessian(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_hessian.py) 默认返回纯 AO 几何项投影到激子态的笛卡尔导数，轴为 `[q,p,I,J,Q,final,initial]`，单位 $\mathrm{Ry}/\mathrm{Bohr}^2$。`return_first=True` 同时返回一阶和二阶结果，复用平衡 RI 拟合。开启价导带混合时，`from_dfpt` 还传入 `rotations`，得到 AO 一阶导数、含一阶转动及其乘积的二阶导数和核的线性映射。该映射分别作用于一阶和二阶转动生成元，后者还需要 `g2_Ry` 的跨带块。`kernel_symmetry=True` 时，在初末激子之外还要分别还原两条位移腿。`from_dfpt` 做双声子投影后将修正加到 `model.quadratic_ry`，无需额外的位移 SCF。由一阶顶角引起的激子混合仍通过对角化处理。若激发态晶格 Hessian 非正定，二次模型可能没有稳定极小值。
 
 ## 直接输入模型
 
@@ -285,8 +303,8 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 [解析模型](test/test_solver.py)检查归一化、平移、简并模和复耦合。[投影测试](test/test_projection.py)将双自旋密度与显式双粒子波函数比较。[H₂ 测试](test/test_h2.py)从 SCF 开始，将重建的位移代入力常数核对畸变能。含 GW 的测试需要可选的 `pylri.mbpt`。
 
-[移动核测试](test/test_kernel_motion.py)在三原胞 H₂ 超胞中分别施加单原子位移和跨原胞的混合位移，用跨构型重叠做极分解对齐，差分冻结核的整个 $9\times9$ 矩阵。覆盖 LDA、固定比例 DDH、BSE 单重态与三重态，另检验共线自旋和旋量极限。RI 验证需要启用 `pyabacus.ModuleRI`。
+[移动核测试](test/test_kernel_motion.py)在三原胞 H₂ 超胞中分别施加单原子位移和跨原胞的混合位移，用跨构型重叠做极分解对齐，差分冻结核的整个 $9\times9$ 矩阵。覆盖 LDA、固定比例 DDH、BSE 单重态与三重态，另检验共线自旋和旋量极限。另用[独立分块输运](test/interband_reference.py)对六带哈密顿量施加带有复相位的一阶和二阶扰动，分别对齐价带、导带并差分完整矩阵。[真实位移 SCF](test/test_h2.py)覆盖由三个 $q$ 组成的单原子扰动。RI 验证需要启用 `pyabacus.ModuleRI`。
 
 [二阶测试](test/test_quadratic.py)覆盖解析局域解、两条方程的独立残差、复简并模和不稳定曲率。运行 `.venv/bin/python -m ste.test.verify_quadratic_h2` 可从头执行 [GW–BSE 全流程验收](test/verify_quadratic_h2.py)。直接投影和完整电子矩阵元路线各做 217 次超胞 SCF，对比二阶激子耦合和自洽能量。此脚本还用笛卡尔导数在完整电子–空穴基中独立计算随机实畸变和自洽畸变下的九个能级。
 
-此测试在 0.003 Bohr 步长下得到 $E_{\rm STE}=1.41220012$ Ry，$E_{\rm dist}=0.04605777$ Ry，$\varepsilon=1.36614236$ Ry。相对 0.006 Bohr 步长的结果，总能变化约 $7.4\times10^{-7}$ Ry。换成前述 LDA-TDA 根时，默认初猜的迭代中出现负曲率，二阶求解停止。该小晶胞有虚频，数值只供回归测试。
+加入价导带混合后，此测试在 0.003 Bohr 步长下得到 $E_{\rm STE}=1.41220540$ Ry，$E_{\rm dist}=0.04604843$ Ry，$\varepsilon=1.36615697$ Ry。该小晶胞有虚频，数值只供回归测试。

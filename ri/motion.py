@@ -38,12 +38,24 @@ class MovingProducts:
                 # on the *equilibrium* auxiliary functions on each side.
                 self.screened[key] = w, np.linalg.solve(v, w).conj().T
 
+    def vertex(self, k, l, bands, other):
+        base, c = self.base, self.c
+        left, right = c[k, :, :, bands], c[l, :, :, other]
+        b = sum(base.vertex(k, l, slice(None), rotations=(x, y)) for x, y in zip(left, right))
+        return b.reshape(base.naux, left.shape[-1], right.shape[-1])
+
     def derivative_products(self, axis, *, second=False):
         dc, dv = self.second if second else (self.dc, self.dv)
         # First-derivative screening thresholds are in different units.
         thresholds = None if second else self.grad_thresholds
-        return PairProducts(self.base.mesh, self.base.k, self.counts, self.aux_counts,
-                            None, dc[axis], dv[axis], thresholds, self.comm)
+        result = PairProducts(self.base.mesh, self.base.k, self.counts, self.aux_counts,
+                              None, dc[axis], dv[axis], thresholds, self.comm)
+        if second:
+            # Two derivatives of V_AB(R) are even under (A,B,R) -> (B,A,-R).
+            # Average the independently interpolated directions after the MPI sum.
+            for v in result.vq.blocks.values():
+                v[:] = .5*(v+v.conj().T)
+        return result
 
     def directions(self):
         """Keep only one axis of the Fourier-transformed gradient at a time."""
@@ -78,10 +90,7 @@ class PairDerivative:
                     out[atom, aux] += part.conj().swapaxes(-1, -2) if conjugate else part
 
     def vertex(self, k, l, bands, other):
-        base, c = self.products.base, self.products.c
-        left, right = c[k, :, :, bands], c[l, :, :, other]
-        b = sum(base.vertex(k, l, slice(None), rotations=(x, y)) for x, y in zip(left, right))
-        return b.reshape(base.naux, left.shape[-1], right.shape[-1])
+        return self.products.vertex(k, l, bands, other)
 
     def _tangent(self, k, l, bands, other, plus, minus):
         base, c = self.products.base, self.products.c

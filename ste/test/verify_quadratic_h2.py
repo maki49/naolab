@@ -20,8 +20,8 @@ def check(roots, data, second, direct):
     print("Iterations, residual (Ry)", s.iterations, s.residual_ry)
     print("Total, formation, distortion, emission (Ry)",
           s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
-    np.testing.assert_allclose(s.energy_ry, 1.41220012, atol=5e-5, rtol=0)
     cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
+    np.testing.assert_allclose(s.energy_ry, 1.41220540, atol=5e-5, rtol=0)
     # Map the two-phonon data to the primitive k grid independently of STE.
     order = [1, 2, 0]
     np.testing.assert_allclose(second["q"][order], model.q, atol=1e-10)
@@ -41,6 +41,7 @@ def check(roots, data, second, direct):
         # One valence and one conduction band. Use the full (hole k, electron K)
         # basis, with no phonon-mode projection in this reference calculation.
         v = np.zeros((3, 3, 2, 2), complex)
+        h = np.zeros_like(v)
         k = np.arange(3)
         pairs = np.zeros((3, 3, 3, 3), complex)
         for i, r in enumerate(roots):
@@ -48,13 +49,30 @@ def check(roots, data, second, direct):
             d1 = data[i]["D_Ry_per_bohr"].reshape(6, 3, 2, 2)
             v[r.partner, k] += np.einsum("a,akmn->kmn", x[i], d1)
             for j in range(3):
-                v[(k+i+j) % 3, k] += .5*np.einsum("a,b,abkmn->kmn", x[i], x[j], d2[i, j])
+                h[(k+i+j) % 3, k] += .5*np.einsum("a,b,abkmn->kmn", x[i], x[j], d2[i, j])
+        # Three occupied and three empty bands of the folded, fixed-AO
+        # Hamiltonian. Differentiate separately aligned spectral subspaces.
+        e = roots[0].g.e
+        def separated(t):
+            a = (t*v+t*t*h).transpose(0, 2, 1, 3).reshape(6, 6)
+            energies, coeff = np.linalg.eigh(np.diag(e.ravel())+a)
+            gates = np.zeros_like(v)
+            for leg, block in enumerate((slice(3), slice(3, 6))):
+                l, _, r = np.linalg.svd(coeff[leg::2, block].conj().T)
+                w = l @ r
+                gates[:, :, leg, leg] = w.conj().T @ (energies[block, None]*w)-np.diag(e[:, leg])
+            return gates
+
+        def second_order(step):
+            return (separated(step)+separated(-step))/(2*step**2)
+
+        v += (4*second_order(.001)-second_order(.002))/3
         op = np.kron(np.eye(3), v[:, :, 1, 1]) - np.kron(v[:, :, 0, 0].T, np.eye(3))
         X = pairs.reshape(9, 9)
         H = np.diag(model.energies_ry.ravel()) + X.conj() @ op @ X.T
         ground, excited = model.energy_surface(b, [1.], nroots=9)
         np.testing.assert_allclose(ground, elastic, atol=1e-10)
-        np.testing.assert_allclose(excited[0], np.linalg.eigvalsh(H)+elastic, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(excited[0], np.linalg.eigvalsh(H)+elastic, atol=1e-8, rtol=0)
 
 
 def main():

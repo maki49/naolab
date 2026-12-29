@@ -19,7 +19,7 @@ class PairCurvature:
     reversing the momentum of each differentiation on that side.
     """
 
-    def __init__(self, products, frame, partner, minus, axes, derivatives, correction):
+    def __init__(self, products, frame, partner, minus, axes, derivatives, correction, rotations=None):
         self.products, self.frame = products, frame
         self.base = base = products.base
         self.kplus, self.minus = partner, minus
@@ -27,6 +27,7 @@ class PairCurvature:
         self.tables = {(): base, (axes[0],): derivatives[0], (axes[1],): derivatives[1],
                        axes: derivatives[-1]}
         self.correction = correction
+        self.rotations = rotations
 
     def _table(self, legs):
         return self.tables[tuple(sorted(i % 3 for _, i in legs))]
@@ -43,8 +44,24 @@ class PairCurvature:
         c = self.products.c[k, :, :, bands]
         if not legs:
             return c
-        return self.frame.coefficients(c, self._shift(k, legs), [i for _, i in legs],
-                                       [self.kplus[q, k] for q, _ in legs])
+        out = self._shift(k, legs)
+        moved = self.frame.coefficients(c, out, [i for _, i in legs],
+                                        [self.kplus[q, k] for q, _ in legs])
+        if self.rotations is None:
+            return moved
+        # C_PT exp(sum u_I T^I). The independent second generator enters
+        # through the linear kernel action, before projecting the electronic Hessian.
+        coeff = self.products.c
+        for a, (q, i) in enumerate(legs):
+            t = self.rotations[q][i, k, :, bands]
+            if len(legs) == 1:
+                moved += coeff[out] @ t
+            else:
+                mid = self.kplus[q, k]
+                p, j = legs[1-a]
+                moved += self.frame.coefficients(coeff[mid] @ t, out, [j], [out])
+                moved += .5*coeff[out] @ (self.rotations[p][j, mid] @ t)
+        return moved
 
     def _translated(self, k, bands, legs):
         """Derivative of sum_jR e^(ikR) C_aj(R) c_j(k) for each anchor a.
@@ -138,7 +155,7 @@ class PairCurvature:
         return out.reshape(b.shape)
 
 
-def curvatures(products, frame, partner, minus):
+def curvatures(products, frame, partner, minus, *, rotations=None):
     """Build H_scr at equilibrium once. Keep at most one RI Hessian component."""
     correction = {}
     for t, (w, _) in products.screened.items():
@@ -149,5 +166,5 @@ def curvatures(products, frame, partner, minus):
         for y in range(x, 3):
             dy = dx if y == x else products.derivative_products(y)
             dxy = products.derivative_products(frame.component[x][y], second=True)
-            yield (x, y), PairCurvature(products, frame, partner, minus, (x, y), (dx, dy, dxy), correction)
+            yield (x, y), PairCurvature(products, frame, partner, minus, (x, y), (dx, dy, dxy), correction, rotations)
             del dy, dxy

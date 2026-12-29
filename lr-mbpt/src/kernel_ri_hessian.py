@@ -78,13 +78,13 @@ def _coordinates(x, y, nq, natom, t, plus, minus):
                 yield (q, i), (p, j)
 
 
-def ri_hessian(basis, frame, plus, minus, result, ri, symmetry):
+def ri_hessian(basis, frame, plus, minus, result, ri, symmetry, *, rotations=None):
     products, alpha, factor = ri
     comm, roots = products.comm, basis.roots
     n, nk = len(roots), len(basis.g.k)
     partner = np.stack([r.partner for r in roots])
     reduced = symmetry.pairs(comm) if symmetry else None
-    for (x, y), derivative in curvatures(products, frame, partner, minus):
+    for (x, y), derivative in curvatures(products, frame, partner, minus, rotations=rotations):
         direct, bare = _pair_terms(basis, derivative, bool(products.screened), factor)
         for j, target in enumerate(roots):
             left = target.channels[0][-1]

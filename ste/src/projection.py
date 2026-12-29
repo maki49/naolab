@@ -5,6 +5,7 @@ import numpy as np
 
 from periodic.mesh import same_q
 from lr.excitons import ExcitonBasis
+from .interband import Interband
 from .solver import STEModel
 
 
@@ -27,14 +28,16 @@ def _momentum_order(basis, q):
     return match.argmax(axis=1)
 
 
-def _displaced_quadratic(basis, fd, order, e, w2, valid):
+def _displaced_quadratic(basis, fd, order, e, w2, valid, mixing):
     """Project at transfer t before forming the ordered pair (q,p) with t=q+p."""
     ns = len(basis.roots[0].energies_ry)
     shape = (len(order), ns, ns)
 
     def project(t, block):
         # On the closed mesh scattering yields exactly one block per source Q.
-        return np.stack([value for _, _, value in basis.scattering(t, block)])
+        if mixing is None:
+            return np.stack([value for _, _, value in basis.scattering(t, block)])
+        return mixing.project(np.flatnonzero(same_q(basis.q, t))[0], block)
 
     result = fd.projected_modes(project, shape, w2[order], e[order], valid[order])
     if np.array_equal(order, np.arange(len(order))):
@@ -43,7 +46,7 @@ def _displaced_quadratic(basis, fd, order, e, w2, valid):
     return result[inverse[:, None], inverse]
 
 
-def _quadratic(basis, d, masses, e, w2, valid):
+def _quadratic(basis, d, masses, e, w2, valid, mixing):
     """Project precomputed full electronic two-phonon vertices."""
     g = basis.g
     _check_ground(d, g, masses)
@@ -70,13 +73,18 @@ def _quadratic(basis, d, masses, e, w2, valid):
             block = vertices[a, b]
             if np.any(block[~valid[i]]) or np.any(block[:, ~valid[j]]):
                 raise ValueError("An excluded mode has nonzero g2_Ry")
-            for _, source, projected in basis.scattering(basis.q[i]+basis.q[j], block):
-                G2[i, j, :, :, source] = projected
+            if mixing is None:
+                for _, source, projected in basis.scattering(basis.q[i]+basis.q[j], block):
+                    G2[i, j, :, :, source] = projected
+                continue
+            transfer = mixing.plus[i, j]
+            for nu, mu in zip(*np.nonzero(valid[i, :, None] & valid[j, None, :])):
+                G2[i, j, nu, mu] = mixing.project(transfer, block[nu, mu])
     return G2
 
 
-def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_symmetry=False,
-              second_order=None, skip_imaginary=False):
+def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, screening=None,
+              kernel_symmetry=False, second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
     Select the displacement expansion with order=1 or 2. If omitted, use
@@ -84,6 +92,11 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
     Level 0 uses fixed-AO vertices (the default). Level 1 includes
     one-body Pulay terms. Level 2 also transports both sides of the frozen
     electron-hole kernel through the selected order.
+    By default, valence-conduction mixing corrects the one-body Hessian
+    at every level and both kernel derivatives at level 2. Set
+    interband_mixing=False to omit these terms while retaining the AO
+    response selected by level. Supply full-band one-body derivatives
+    without the mixing correction.
     Pass screening=gw for level 2 BSE roots.
     Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
@@ -143,6 +156,9 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
     e = np.empty((N, nm, nm), complex)
     G = np.zeros((N, nm, N, ns, ns), complex)
     masses = None
+    mixing = None
+    if interband_mixing and (order == 2 or level == 2):
+        mixing = Interband(basis, keep_diagonal=(level == 2 and order == 2))
     seen = np.zeros(N, bool)
     for d in responses:
         if np.shape(d["q"]) != (3,):
@@ -179,6 +195,8 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         e[i] = d["eigenvectors"]
         omega2[i] = w2
         w[i, valid] = 2*np.sqrt(w2[valid])  # Ha to Ry. g_Ry is already normalized.
+        if mixing is not None:
+            mixing.add(i, vertices, valid)
         if valid.any():
             for _, source, block in basis.scattering(basis.q[i], vertices[valid]):
                 G[i, valid, source] = block
@@ -190,19 +208,32 @@ def from_dfpt(roots, responses, *, order=None, level=0, screening=None, kernel_s
         from dfpt.phonons import zero_point_displacements
         from lr.kernel_motion import kernel_basis_response
         z = zero_point_displacements(masses, omega2, e, w > 0)
+        options = dict(screening=screening, symmetry=kernel_symmetry)
         if order == 2:
             from lr.kernel_hessian import kernel_basis_hessian
-            derivative, dk2 = kernel_basis_hessian(basis, screening=screening, symmetry=kernel_symmetry,
-                                                   return_first=True)
+            if mixing is None:
+                derivative, dk2 = kernel_basis_hessian(basis, return_first=True, **options)
+            else:
+                derivative, dk2, action = kernel_basis_hessian(
+                    basis, return_first=True, rotations=mixing.cartesian(z), **options)
+        elif mixing is None:
+            derivative = kernel_basis_response(basis, **options)
         else:
-            derivative = kernel_basis_response(basis, screening=screening, symmetry=kernel_symmetry)
+            derivative, action = kernel_basis_response(basis, return_rotation=True, **options)
         for i in range(N):
             G[i] += np.tensordot(z[i].T, derivative[i], axes=1)
+        if mixing is not None:
+            mixing.add_linear(G, action)
     G2 = None
+    # Only the kernel rotation uses the off-diagonal blocks of D2.
+    # At levels 0 and 1 keep the same batched projection for both settings.
+    kernel_mixing = mixing if level == 2 else None
     if fd is not None:
-        G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0)
+        G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0, kernel_mixing)
     elif order == 2:
-        G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0)
+        G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0, kernel_mixing)
+    if order == 2 and mixing is not None:
+        mixing.accumulate(G2)
     if level == 2 and order == 2:
         from dfpt.second_order import project_modes
         # Both one-body input routes already contain their own endpoint

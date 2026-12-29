@@ -18,6 +18,7 @@ from lr.kernel_hessian import kernel_basis_hessian
 from lr.periodic_orbitals import PeriodicOrbitals
 from periodic.images import image_displacements
 from ri.integrals import ri_tables
+from ste.test.interband_reference import check_interband
 
 
 class Supercell:
@@ -166,6 +167,7 @@ class KernelTest(unittest.TestCase):
         sc = Supercell([FiniteQTDA(g, q).solve(3) for q in g.k[::-1]])
         dk = sc.check(sc.local)
         sc.check_hessian(sc.local, dk, step=.0004, atol=1.e-7)
+        check_interband(sc, sc.local)
 
     def test_collinear_singlet(self):
         state = run_scf(Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2")
@@ -196,6 +198,7 @@ class KernelTest(unittest.TestCase):
 
         dk = sc.check(evaluate)
         dd = sc.check_hessian(evaluate, dk)
+        check_interband(sc, evaluate)
         if find_spec("stateid") and find_spec("spglib"):
             reduced = kernel_basis_response(roots, symmetry=True)
             np.testing.assert_allclose(reduced, dk, atol=2.e-10, rtol=0)
@@ -238,5 +241,6 @@ class KernelTest(unittest.TestCase):
             # At much smaller steps radial interpolation noise in the
             # cross metric is amplified by the second difference.
             dd = sc.check_hessian(evaluate, dk, gw, step=.005)
+            check_interband(sc, evaluate, gw)
             np.testing.assert_allclose(kernel_basis_hessian(spinors, screening=doubled), dd, atol=2e-12)
             np.testing.assert_allclose(kernel_basis_response(spinors, screening=doubled), dk, atol=2e-12)

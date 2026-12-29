@@ -18,7 +18,7 @@ class ProjectionTest(unittest.TestCase):
         # Two spin channels with different valence and conduction windows.
         self.k = np.arange(3)[:, None]*np.array([[1/3, 0., 0.]])
         coeff = np.linalg.qr(random((2, 3, 4, 3)))[0]
-        g = SimpleNamespace(nspin=2, k=self.k, weights=np.ones(3)/3, c=coeff, e=np.zeros((2, 3, 3)),
+        g = SimpleNamespace(nspin=2, k=self.k, weights=np.ones(3)/3, c=coeff, e=np.tile(np.arange(3.), (2, 3, 1)),
                             grid=SampledGrid(self.k, np.tile(np.eye(4), (3, 1, 1))))
         self.roots = []
         for i, q in enumerate(self.k):
@@ -82,6 +82,38 @@ class ProjectionTest(unittest.TestCase):
                 from_dfpt(self.roots, data, second_order=dict(second, **{key: bad}))
         with self.assertRaisesRegex(ValueError, "mesh"):
             from_dfpt(self.roots, data, second_order=dict(second, q=g.k[[0, 0, 1]]))
+
+    def test_intermediate_bands_outside_lr_window(self):
+        # The retained transition is 1 -> 2. It mixes only via bands 0 and
+        # 4, both outside the LR window. Internal degeneracies are harmless.
+        g = SimpleNamespace(nspin=1, k=self.k[:1], weights=np.ones(1), sites=np.zeros((1, 3)),
+                            lattice=np.eye(3), e=np.array([[-1., -1., 1., 1., 2.]]))
+        x = np.ones((1, 1, 1, 1))
+        root = ExcitonSector(g, g.k[0], np.array([0]), np.ones(1), [(0, slice(1, 2), slice(2, 3), x)])
+        d = np.zeros((3, 1, 5, 5))
+        d[0, 0, 0, 2] = d[0, 0, 2, 0] = 1.
+        d[0, 0, 1, 4] = d[0, 0, 4, 1] = 2.
+        d[2] = np.nan
+        common = dict(k=g.k, k_weights=g.weights, positions_bohr=g.sites, lattice_bohr=g.lattice,
+                      masses_u=[1.], band_energy_Ry=g.e)
+        data = dict(common, q=g.k[0], k_plus_q=root.partner, valid_mode=np.array([True, True, False]),
+                    omega2_au=np.array([1., 1., 0.]), eigenvectors=np.eye(3), g_Ry=d, g_pulay_Ry=2*d)
+        second = dict(common, q=g.k, k_plus_q_qp=np.zeros((1, 1, 1), int),
+                      valid_mode=data["valid_mode"][None], omega2_au=data["omega2_au"][None],
+                      eigenvectors=np.eye(3)[None], g2_Ry=np.zeros((1, 1, 3, 3, 1, 5, 5)))
+        for level, vertex in enumerate(("fixed", "transport")):
+            opts = dict(level=level, second_order=dict(second, vertex=vertex))
+            model = from_dfpt([root], [data], **opts)
+            np.testing.assert_array_equal(model.coupling_ry, 0.)
+            self.assertAlmostEqual(model.quadratic_ry[0, 0, 0, 0, 0, 0, 0].real, (1/2+4/3)*4**level)
+            bare = from_dfpt([root], [data], interband_mixing=False, **opts)
+            np.testing.assert_array_equal(bare.coupling_ry, model.coupling_ry)
+            np.testing.assert_array_equal(bare.quadratic_ry, 0.)
+        g.e[0, 1] = 1.
+        with self.assertRaisesRegex(ValueError, "gap"):
+            from_dfpt([root], [data], second_order=second)
+        bare = from_dfpt([root], [data], second_order=second, interband_mixing=False)
+        np.testing.assert_array_equal(bare.quadratic_ry, 0.)
 
     def test_trace(self):
         cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
@@ -164,14 +196,24 @@ class ProjectionTest(unittest.TestCase):
             X = roots[0].channels[0][-1].reshape(2, -1)
             np.testing.assert_allclose(projected[1:3, 0], X.conj() @ v, atol=1e-13)
             np.testing.assert_allclose(projected, projected.conj().T, atol=1e-13)
+            # Quasi-degenerate second-order sum over the opposite subspace,
+            # without using the commutator or any spin multiplicity.
+            corrected = op.copy()
+            for s, other in ((slice(0, 2), slice(2, 4)), (slice(2, 4), slice(0, 2))):
+                for k in range(3):
+                    a = op[k, s, other]
+                    den = 1/(g.e[k, s, None]-g.e[k, None, other])
+                    t = (den*a) @ a.conj().T
+                    corrected[k, s, s] += (t+t.conj().T)/2
             for i, r in enumerate(roots):
                 x = r.channels[0][-1]
-                ref = np.zeros((2, 2), complex)
-                for k, l in enumerate(r.partner):
-                    change = np.kron(np.eye(2), op[l, 2:, 2:]) - np.kron(op[k, :2, :2].T, np.eye(2))
-                    pairs = x[:, k].reshape(2, 4)
-                    ref += pairs.conj() @ change @ pairs.T
-                np.testing.assert_allclose(model.coupling_ry[0, nu, i], ref, atol=1e-13)
-                np.testing.assert_allclose(model.quadratic_ry[0, 0, nu, nu, i], ref, atol=1e-13)
+                for p1, actual in ((op, model.coupling_ry[0, nu, i]),
+                                   (corrected, model.quadratic_ry[0, 0, nu, nu, i])):
+                    ref = np.zeros((2, 2), complex)
+                    for k, l in enumerate(r.partner):
+                        change = np.kron(np.eye(2), p1[l, 2:, 2:]) - np.kron(p1[k, :2, :2].T, np.eye(2))
+                        pairs = x[:, k].reshape(2, 4)
+                        ref += pairs.conj() @ change @ pairs.T
+                    np.testing.assert_allclose(actual, ref, atol=1e-13)
         with self.assertRaisesRegex(ValueError, "nspin"):
             from_dfpt(roots, [dict(responses[0], nspin=1)])
