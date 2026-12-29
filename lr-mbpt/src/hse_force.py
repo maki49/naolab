@@ -21,7 +21,7 @@ from lr.solvers import SOLVERS, solve_z
 class SemilocalForce:
     """GS orbital Hessian with raw sigma and the floor-aware third derivative of the TDA kernel."""
 
-    def __init__(self, system, rho, libxc):
+    def __init__(self, system, rho, libxc, *, pointwise_floor=False):
         self.system = system
         self.domain = system.domain
         sigma = np.einsum("...i,...i->...", system.grad0, system.grad0)
@@ -32,7 +32,14 @@ class SemilocalForce:
         raw = hse_coefficients(rho, sigma, *args, 2, 1e-14)[1:]
         # KernelXC::Purpose::GroundStateResponse retries using the LR floor only on nonfinite raw coefficients.
         self.used_hessian_floor = bool(self.domain.sum(int(not all(np.isfinite(a).all() for a in raw))))
-        self.gs_fxc = (system.vs, system.rr, system.rs, system.ss) if self.used_hessian_floor else raw
+        floor = (system.vs, system.rr, system.rs, system.ss)
+        if pointwise_floor:
+            # Stationary points of the density can have singular Libxc derivatives.
+            # Retain the raw GS curvature everywhere else on the Bloch grid.
+            finite = (sigma > 1.e-20) & np.logical_and.reduce([np.isfinite(a) for a in raw])
+            self.gs_fxc = tuple(np.where(finite, a, b) for a, b in zip(raw, floor))
+        else:
+            self.gs_fxc = floor if self.used_hessian_floor else raw
         self.kxc = hse_coefficients(rho, np.maximum(sigma, HSE_SIGMA_FLOOR), *args, 3, 1e-14)[5:]
         if self.domain.sum(int(not all(np.isfinite(a).all() for a in self.kxc))):
             raise FloatingPointError('Nonfinite HSE third derivative')

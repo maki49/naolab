@@ -4,14 +4,14 @@ import warnings
 import numpy as np
 
 from lr.gamma_force import GammaForce
-from lr.state_track import Reference, project_reference, select_root
+from lr.state_track import Reference, project_reference, select_group
 from .surface import DFTSurface
 
 
 class LRSurface(DFTSurface):
     def __init__(self, case, *, target, nroots=None, nvirt=None, lr_tol=1e-11,
                  casida_solver="iterative", z_solver="iterative", distributed=False,
-                 symmetry=None, **scf):
+                 symmetry=None, degen_mode="state", degen_thr=1.e-6, **scf):
         super().__init__(case, symmetry=symmetry, **scf)
         g = self.system
         if g.nspin != 1 or g.functional not in ("lda", "hse") or g.nlcc:
@@ -21,33 +21,70 @@ class LRSurface(DFTSurface):
         if nroots is not None and (not isinstance(nroots, (int, np.integer)) or nroots <= target):
             raise ValueError("nroots must include the initial target")
         self.target, self.nroots, self.nvirt = int(target), nroots, nvirt
+        if degen_mode not in ("state", "average") or not 0 <= degen_thr < np.inf:
+            raise ValueError("Choose state or average and a nonnegative degeneracy threshold (Ry)")
+        if self.mode == 1 and degen_mode != "average":
+            if symmetry == 1:
+                raise ValueError("Use average for a symmetry-constrained excited-state relaxation")
+            self.mode = -1
+        self.degen_mode = degen_mode
+        self.degen_thr = 0. if degen_mode == "state" else degen_thr
         self.lr_tol = lr_tol
-        self.response = dict(casida_solver=casida_solver, z_solver=z_solver, distributed=distributed,
-                             libxc=scf.get("libxc"), device=scf.get("device", "cpu"))
-        if g.functional == "hse":
+        self.gamma = len(g.k) == 1 and not np.any(g.k)
+        self.response = dict(casida_solver=casida_solver, z_solver=z_solver, libxc=scf.get("libxc"))
+        if self.gamma:
+            self.response.update(distributed=distributed, device=scf.get("device", "cpu"))
+        if self.gamma and g.functional == "hse":
             self.response.update(exchange_backend=scf.get("exx_backend", "libri"),
                                  low_rank_exchange=scf.get("low_rank_exchange", "off"))
 
-    def _finish(self, point, state):
-        op = GammaForce.from_scf(state, nvirt=self.nvirt, radial=self.radial, comm=self.comm, **self.response)
-        no, nv = op.gaps.shape[-2:]
-        c = state["coefficients"][:, :, :no+nv].real.copy()
-        previous = self.accepted.reference if self.accepted is not None else None
-        projected = None
-        if previous is not None:
-            projected = project_reference(previous, self.system.with_positions(point.sites), c, no, self.radial, self.comm)
+    def _match(self, op, previous, projected):
         count = self.nroots or min(op.gaps.size, max(6, self.target+2))
         if not self.target < count <= op.gaps.size:
             raise ValueError("Target or root count outside the active transition space")
-        roots = op.solve(count, tol=self.lr_tol, initial_guess=projected)
-        target, info = select_root(roots, self.target, previous, projected)
-        if info.get("score", 1.) < .5 and not self.comm.rank:
-            warnings.warn("Low state overlap. Increase nroots or reduce maxstep", RuntimeWarning)
-        result = op.excitation_forces(roots.amplitudes[target])
-        omega = float(roots.energies_ry[target])
-        point.info.update(info, target=target, omega_Ry=omega, nroots=count,
+        guess = projected
+        if previous is not None:
+            count = max(count, previous.x.shape[1])
+        while True:
+            roots = op.solve(count, tol=self.lr_tol, initial_guess=guess)
+            target, group, info = select_group(roots, self.target, self.degen_thr, previous, projected)
+            if not self.degen_thr or count-1 not in group or count == op.gaps.size:
+                break
+            # Request at least one root above the group to certify its upper edge.
+            guess = roots.x
+            count = min(op.gaps.size, count+max(2, len(group)))
+        if not self.comm.rank and info:
+            if info["ambiguous"]:
+                warnings.warn("Ambiguous subspace match. Check the tracking scores", RuntimeWarning)
+            if info["score"] < .5:
+                warnings.warn("Low state overlap. Increase nroots or reduce maxstep", RuntimeWarning)
+            if info["best_root"] not in group:
+                warnings.warn("Matched subspace excludes the largest individual overlap", RuntimeWarning)
+        return roots, target, group, info
+
+    def _finish(self, point, state):
+        operator = GammaForce
+        if not self.gamma:
+            from lr.periodic_force import PeriodicForce
+            operator = PeriodicForce
+        op = operator.from_scf(state, nvirt=self.nvirt, radial=self.radial, comm=self.comm, **self.response)
+        no, nv = op.gaps.shape[-2:]
+        c = state["coefficients"][:, :, :no+nv]
+        c = (c.real if self.gamma else c).copy()
+        previous = self.accepted.reference if self.accepted is not None else None
+        projected = None
+        if previous is not None:
+            g = self.system.with_positions(point.sites)
+            projected = project_reference(previous, g, c, no, self.radial, self.comm)
+        roots, target, group, info = self._match(op, previous, projected)
+        energies = roots.energies_ry[list(group)]
+        result = op.excitation_forces(roots.amplitudes[list(group)])
+        omega = float(energies.mean())
+        mixing = np.eye(len(group))[group.index(target)]
+        point.info.update(info, target=target, group=group, dimension=len(group),
+                          omega_Ry=omega, spread_Ry=float(np.ptp(energies)), nroots=roots.x.shape[1],
                           lr_residual=float(roots.residuals_ry.max()), z_residual=float(result.z_residuals.max()))
-        point.reference = Reference(point.sites, c, roots.x, (target,), np.ones(1))
+        point.reference = Reference(point.sites, c, roots.x, group, mixing)
         point.energy += omega
-        point.forces = point.forces + result.forces[0]
+        point.forces = point.forces + result.forces.mean(axis=0)
         return point

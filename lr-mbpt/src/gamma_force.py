@@ -58,9 +58,34 @@ def gamma_bands(state):
     return GammaOrbitals.from_bands(bands)
 
 
-class GammaForce:
+class TDAForce:
+    """Use the same eigensolver and selected-amplitude interface for real and complex orbitals."""
+
+    def solve(self, nroots, *, tol=1e-12, initial_guess=None):
+        """Return TDAEigenpairs with amplitudes in (root, [k,] occupied, active virtual) order."""
+        values, x, errors = casida_roots(self.tda, self.gaps, nroots, tol, comm=self.comm,
+                                         independent=not self.distributed, solver=self.solver, dtype=self.dtype,
+                                         initial_guess=initial_guess)
+        return TDAEigenpairs(self, values, x, errors)
+
+    def excitation_forces(self, amplitudes):
+        """Evaluate -dOmega/dR for one X or a batch of X, without solving TDA again."""
+        x = np.asarray(amplitudes)
+        if x.shape == self.gaps.shape:
+            x = x[None]
+        if (x.ndim != self.gaps.ndim+1 or x.shape[1:] != self.gaps.shape or not len(x)
+                or x.dtype.kind not in ("fiu" if self.dtype is float else "fiuc") or not np.isfinite(x).all()):
+            raise ValueError(f"Expected finite {self.dtype.__name__} amplitudes with trailing shape {self.gaps.shape}")
+        results = ([self._evaluate(v) for v in x] if self.distributed else
+                   map_tasks(self.comm, len(x), lambda i: self._evaluate(x[i])))
+        terms = {key: np.stack([values[key] for _, values in results]) for key in results[0][1]}
+        return ExcitationForces(terms, np.array([r for r, _ in results]))
+
+
+class GammaForce(TDAForce):
     """One geometry. Share the TDA operator, full orbital Hessian and explicit derivatives."""
     def __init__(self, gaps, tda, evaluate, ground, comm, distributed, solver):
+        self.dtype = float
         self.gaps = gaps
         self.tda = tda
         self._evaluate = evaluate
@@ -97,26 +122,6 @@ class GammaForce:
         else:
             raise ValueError("Expected LDA or HSE for analytic Gamma forces")
         return prepare(bands, **options)
-
-    def solve(self, nroots, *, tol=1e-12, initial_guess=None):
-        """Return TDAEigenpairs with amplitudes in (root, occupied, active virtual) order."""
-        values, x, errors = casida_roots(self.tda, self.gaps, nroots, tol, comm=self.comm,
-                                         independent=not self.distributed, solver=self.solver,
-                                         initial_guess=initial_guess)
-        return TDAEigenpairs(self, values, x, errors)
-
-    def excitation_forces(self, amplitudes):
-        """Evaluate -dOmega/dR for one real X or a batch of X, without solving TDA again."""
-        x = np.asarray(amplitudes)
-        if x.shape == self.gaps.shape:
-            x = x[None]
-        if (x.ndim != self.gaps.ndim+1 or x.shape[1:] != self.gaps.shape or not len(x)
-                or x.dtype.kind not in "fiu" or not np.isfinite(x).all()):
-            raise ValueError(f"Expected real finite amplitudes with trailing shape {self.gaps.shape}")
-        results = ([self._evaluate(v) for v in x] if self.distributed else
-                   map_tasks(self.comm, len(x), lambda i: self._evaluate(x[i])))
-        terms = {key: np.stack([values[key] for _, values in results]) for key in results[0][1]}
-        return ExcitationForces(terms, np.array([r for r, _ in results]))
 
     def legacy_result(self, nroots):
         """Preserve the ABACUS comparison API and its historical eV/Å conversion."""

@@ -152,3 +152,9 @@ H₂O 的 $80^3$ 网格在四个 rank 上的实空间数组各为 $20\times80\ti
 H₂O 的四进程、每进程两线程 CPU 回归中，分布式 LDA 与 HSE 总力对单进程基准的最大绝对差分别为 $1.18\times10^{-12}$ 与 $3.52\times10^{-8}$ eV/Å。Fisherd 作业 2420 的四进程 CUDA Gint 回归核对了有向密度、Γ 折叠矩阵以及保留平移的块。两进程的完整 HSE 力使用 CUDA Gint、CPU 分布式 LibRI，共用一张 RTX 3090，对单进程 CUDA 基准总力最大差为 $1.96\times10^{-8}$ eV/Å。
 
 分块交换和 AO 导数接通后，CPU 四进程、每进程两线程的 H₂O 测试逐项比较了 LDA、HSE 的两个激发态及其力。HF（读文件）和 HSE（内存拟合）的双进程 TDA 矩阵对原生八维矩阵的最大误差分别为 $6.91\times10^{-9}$、$6.09\times10^{-9}$ Ry。pylri 测试覆盖非对称 AO 密度、空 AO 分片、反序子通信器、局部异常和两种交换力密度。[交换回归](../pybind11/test/test_exchange.py) · [力分项对照](test/verify_mpi.py)
+
+### 多 $k$ 点解析力
+
+`lr.periodic_force.PeriodicForce.from_scf(state, nvirt=...)` 接受 SCF 字典、SCFBands 或 NPZ。用 `roots = op.solve(nroots, initial_guess=...)` 求解，再把选中的 `roots.amplitudes` 传给 `op.excitation_forces`。振幅的轴是根、$k$、占据轨道、活性空轨道。方向性跃迁密度采用 FiniteQTDA 的电子行约定。静态 Z 方程按实部和虚部分块求解，力的单位为 Ry/Bohr。仅支持 $q=0$ 闭壳层 LDA 和 HSE，全带，无 NLCC。多 $k$ 点 HSE 使用均匀 Γ 中心网格。基态 HSE 响应在 $|\nabla\rho|^2\le 10^{-20}$ 或 Libxc 原始二阶导非有限的格点局部回退到 LR 系数，其他格点保持原始曲率。实 Γ 专用接口保持原生 ABACUS 的整格回退约定。
+
+[多步结构优化、态投影和简并组平均](../relax/README.md)

@@ -18,8 +18,10 @@ def main():
     parser.add_argument("--nroots", type=int)
     parser.add_argument("--nvirt", type=int)
     parser.add_argument("--lr-tol", type=float)
+    parser.add_argument("--degen-mode", choices=("state", "average"))
+    parser.add_argument("--degen-thr", type=float, help="Maximum group width in Ry")
     args = {k: v for k, v in vars(parser.parse_args()).items() if v is not None}
-    if "target" not in args and {"nroots", "nvirt", "lr_tol"} & args.keys():
+    if "target" not in args and {"nroots", "nvirt", "lr_tol", "degen_mode", "degen_thr"} & args.keys():
         parser.error("LR options require --target")
     result = run_relax(**args, logfile="-")
     if not result.converged:

@@ -43,10 +43,36 @@ def project_reference(reference, system, c, no, radial, comm):
     return root_call(comm, project, buffers=True)
 
 
-def select_root(roots, initial, reference=None, projected=None):
+def energy_groups(energies, threshold):
+    """Bound the entire group width. A chain of near neighbours is insufficient."""
+    groups = []
+    for i in np.argsort(energies, kind="stable"):
+        if not groups or energies[i]-energies[groups[-1][0]] >= threshold:
+            groups.append([])
+        groups[-1].append(int(i))
+    return list(map(tuple, groups))
+
+
+def select_group(roots, initial, threshold, reference=None, projected=None, *, reference_first=False):
+    """Match by subspace overlap, or by the actual JT branch after a distortion."""
+    groups = energy_groups(roots.energies_ry, threshold)
     if reference is None:
-        return initial, {}
-    previous = projected[:, reference.group] @ reference.mixing
-    overlap = np.abs(previous.conj() @ roots.x)
-    target = int(np.argmax(overlap))
-    return target, dict(overlap=float(overlap[target]), score=float(overlap[target]**2))
+        return initial, next(group for group in groups if initial in group), {}
+    matrix = projected[:, reference.group].conj().T @ roots.x
+    branch = np.abs(reference.mixing.conj() @ matrix)
+    d = len(reference.group)
+    weights = np.array([np.sum(abs(matrix[:, group])**2) for group in groups])
+    space = weights / np.maximum(d, list(map(len, groups)))
+    character = np.array([np.sum(branch[list(group)]**2) for group in groups])
+    scores, secondary = (character, space) if reference_first else (space, character)
+    tied = np.flatnonzero(scores.max()-scores <= 1.e-10)
+    best = tied[secondary[tied].argmax()]
+    group = groups[best]
+    target = group[branch[list(group)].argmax()]
+    singular = np.linalg.svd(matrix[:, group], compute_uv=False)
+    return target, group, dict(overlap=float(branch[target]), score=float(scores[best]),
+                               runner_up=float(np.delete(scores, best).max(initial=0.)),
+                               subspace_score=float(space[best]), reference_weight=float(character[best]),
+                               old_coverage=float(weights[best]/d), new_coverage=float(weights[best]/len(group)),
+                               singular_values=singular.tolist(), ambiguous=len(tied) > 1,
+                               best_root=int(branch.argmax()))
