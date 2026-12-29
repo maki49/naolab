@@ -1,4 +1,5 @@
 """ABACUS inputs for neutral LCAO calculations."""
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -63,13 +64,36 @@ def _moment(value):
     return data[0]*np.array([np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)])
 
 
+def read_system(case):
+    """Parse INPUT, STRU and optional KPT, resolving paths relative to case."""
+    case = Path(case).resolve()
+    inp = read_input(case/"INPUT")
+    structure = read_stru(case/inp.get("stru_file", "STRU"))
+    gamma = inp.get("gamma_only", "0").lower() in ("1", "true", "t", ".true.")
+    mesh = None if gamma else read_kpoints(case/inp.get("kpoint_file", "KPT"))
+    return System(inputs=inp, structure=structure, kpoints=mesh, base=case)
+
+
 class System:
-    """Read the geometry, numerical basis, pseudopotentials and SCF controls."""
-    def __init__(self, case):
-        case = Path(case)
-        inp = read_input(case/"INPUT")
-        if inp.get("calculation", "scf").lower() != "scf" or inp.get("basis_type", "lcao").lower() != "lcao":
-            raise ValueError("Expected calculation scf and basis_type lcao")
+    """Full k mesh and fixed-cell LCAO inputs. Geometry in Cartesian Bohr.
+
+    Pass parsed INPUT and STRU dictionaries and (fractional k, weights).
+    With no mesh the in-memory default is Gamma. System(path) is retained
+    for existing callers. Only orbital and UPF data require external files.
+    """
+    def __init__(self, case=None, *, inputs=None, structure=None, kpoints=None, base="."):
+        if case is not None:
+            if inputs is not None or structure is not None or kpoints is not None:
+                raise ValueError("Choose a directory or in-memory inputs")
+            self.__dict__.update(vars(read_system(case)))
+            return
+        if structure is None:
+            raise ValueError("Missing structure")
+        case = Path(base).resolve()
+        inp = {key.lower(): str(value) for key, value in (inputs or {}).items()}
+        stru = structure
+        if inp.get("calculation", "scf").lower() not in ("scf", "relax") or inp.get("basis_type", "lcao").lower() != "lcao":
+            raise ValueError("Expected calculation scf or relax and basis_type lcao")
         off = ("0", "f", "false", ".false.")
         self.cal_force = inp.get("cal_force", "0").lower() not in off
         self.symmetry = int(inp.get("symmetry", -1))
@@ -94,9 +118,16 @@ class System:
         if float(inp.get("kspacing", 0)) != 0:
             raise ValueError("Specify a KPT file instead of kspacing")
 
-        stru = read_stru(case/inp.get("stru_file", "STRU"))
         self.lattice, self.sites, self.species = cell_geometry(stru)
+        if (self.lattice.shape != (3, 3) or not np.isfinite(self.lattice).all()
+                or abs(np.linalg.det(self.lattice)) < 1e-12):
+            raise ValueError("Expected a nonsingular lattice")
+        self.sites = self._positions(self.sites)
         elements = stru["species"]
+        moves = np.array([a.get("m", (1, 1, 1)) for el in elements for a in el["atom"]])
+        if moves.shape != self.sites.shape or not np.isin(moves, [0, 1]).all():
+            raise ValueError("Expected three movement flags (0 or 1) per atom")
+        self.movable = moves.astype(bool)
         self.symbols = [elements[it]["symbol"] for it in self.species]
         self.masses = np.array([elements[it]["mass"] for it in self.species], float)
         self.orbitals = [case/inp.get("orbital_dir", ".")/el["orb_file"] for el in stru["species"]]
@@ -177,10 +208,15 @@ class System:
             self.grad_thresholds = dict(c_threshold=float(inp.get("exx_c_grad_threshold", self.thresholds["c_threshold"])),
                                         v_threshold=float(inp.get("exx_v_grad_threshold", self.thresholds["v_threshold"])))
 
-        if inp.get("gamma_only", "0").lower() in ("1", "true", "t", ".true."):
+        if kpoints is None:
             self.k, self.weights = np.zeros((1, 3)), np.ones(1)
         else:
-            self.k, self.weights = read_kpoints(case/inp.get("kpoint_file", "KPT"))
+            self.k, self.weights = (np.array(x, float, copy=True) for x in kpoints)
+            if (self.weights.ndim != 1 or not self.weights.size or self.k.shape != (len(self.weights), 3)
+                    or not np.isfinite(self.k).all() or not np.isfinite(self.weights).all()
+                    or np.min(self.weights) <= 0):
+                raise ValueError("Expected finite k points and positive weights")
+            self.weights /= self.weights.sum()
         self.cutoff = float(inp.get("ecutrho", 0)) or 4*float(inp.get("ecutwfc", 50))
         self.rcut = float(inp.get("pseudo_rcut", 15))
         self.nbands = int(inp.get("nbands", 0))
@@ -191,3 +227,16 @@ class System:
                 and np.isfinite((self.tol, self.cutoff)).all()):
             raise ValueError("Require positive scf_nmax, scf_thr, cutoff and 0 < mixing_beta <= 1")
         self.mesh = _mesh(inp, self.lattice, self.cutoff)
+
+    def _positions(self, positions):
+        sites = np.asarray(positions)
+        if (sites.shape != (len(self.species), 3) or not len(self.species)
+                or sites.dtype.kind not in "fiu" or not np.isfinite(sites).all()):
+            raise ValueError("Expected finite Cartesian sites[natom,3] in Bohr")
+        return sites.astype(float, copy=True)
+
+    def with_positions(self, positions):
+        """Return a new geometry, sharing the unchanged full mesh and basis data."""
+        system = copy(self)
+        system.sites = self._positions(positions)
+        return system

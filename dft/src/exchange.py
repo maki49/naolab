@@ -33,7 +33,8 @@ class Fock:
             self.stars = ExchangeStars(self.sym, self.period, orbitals.comm, g.nspin)
             options["sectors"] = self.stars.sectors
         cs, vs, dc, dv = fit_periodic(g.lattice, g.sites, g.species, g.orbitals, repeat,
-                                       g.ri, orbitals.comm, derivatives=g.cal_force, period=self.period)
+                                       g.ri, orbitals.comm, derivatives=g.cal_force, period=self.period,
+                                       radial=getattr(orbitals, "radial", None))
         self.gamma = orbitals.gamma
         self.products = self.force_blocks = None
         if low_rank_exchange == "all" or (low_rank_exchange == "force" and g.cal_force):

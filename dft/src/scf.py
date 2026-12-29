@@ -23,7 +23,7 @@ from .adapted import prepare_integrals
 from .density import Density, normalize, total_charge
 from .exchange import Fock, expectation
 from .forces import ground_forces
-from .inputs import System
+from .inputs import System, read_system
 from .occupations import check_gap, fill_bands
 from .symmetry import Symmetry
 
@@ -69,8 +69,9 @@ class _Pulay:
 class _Orbitals:
     """Distributed grid projections and k-parallel generalized diagonalization."""
     def __init__(self, g, domain, comm, device, *, symmetry_basis=False, integrals=Integrals(),
-                 symmetry_tol=1.e-6):
+                 symmetry_tol=1.e-6, radial=None):
         self.g, self.domain, self.comm = g, domain, comm
+        self.radial = radial
         basis = load_orbitals(g.orbitals)
         self.sym = None
         if g.symmetry != -1:
@@ -92,7 +93,7 @@ class _Orbitals:
         self.gamma = not g.spinor and len(g.k) == 1 and np.all(g.k == 0.)
 
         def core():
-            tables = TwoCenter(basis, g.upf, spinor=g.spinor)
+            tables = radial.ao if radial is not None else TwoCenter(basis, g.upf, spinor=g.spinor)
             if g.cal_force:
                 self.tables = tables
             return core_matrices(tables, g.lattice, g.sites, g.species, g.k, derivatives=False)
@@ -168,8 +169,10 @@ class _Orbitals:
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
             exx_backend="libri", low_rank_exchange="off", symmetry=None, exx_symmetry_realspace=None,
             initial_density=None, return_potential=False, symmetry_basis=False,
-            symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, symmetry_tol=1.e-6):
-    """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
+            symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, symmetry_tol=1.e-6, radial=None):
+    """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from a System or input directory.
+
+    radial optionally borrows a RadialTables instance across geometries.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
     All ranks receive the final arrays, including normalized density in e/Bohr^3,
@@ -215,7 +218,10 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     check_mode(low_rank_exchange)
     options = Integrals(symmetry_grid, symmetry_exchange, symmetry_memory_mib)
     symmetry_basis = symmetry_basis or options.enabled
-    g = System(case)
+    # Symmetry selects irreducible k points on a private working copy.
+    g = case.with_positions(case.sites) if isinstance(case, System) else read_system(case)
+    if radial is not None:
+        radial.check(g)
     if low_rank_exchange == "all" and options.exchange not in ("ao", "ri"):
         raise ValueError("Low-rank SCF matrix actions require symmetry_exchange=ao or ri")
     if options.require_exchange and not g.alpha:
@@ -235,7 +241,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
     orbitals = _Orbitals(g, domain, comm, device, symmetry_basis=symmetry_basis, integrals=options,
-                         symmetry_tol=symmetry_tol)
+                         symmetry_tol=symmetry_tol, radial=radial)
     sym = orbitals.sym
     if sym and verbose and not comm.rank:
         print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")

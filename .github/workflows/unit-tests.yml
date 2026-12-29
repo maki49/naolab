@@ -44,7 +44,7 @@ jobs:
             libfftw3-dev libopenblas-dev libscalapack-openmpi-dev libxc-dev \
             libopenmpi-dev openmpi-bin libcereal-dev
           python -m pip install numpy==2.4.6 scipy==1.17.1 mpi4py==4.1.2 \
-            spglib==2.7.0 spgrep==0.7.0 \
+            ase==3.26.0 spglib==2.7.0 spgrep==0.7.0 \
             'stateid[symmetry] @ https://github.com/maki49/stateid/archive/a3d08c481f305d3a5de6b82384ae8400ce1882a4.tar.gz'
 
       - name: Cache native wheels

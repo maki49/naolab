@@ -28,7 +28,7 @@ def ri_tables(lattice, species, files, options, comm=None):
 
 
 def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, derivatives=False, hessians=False,
-                 rows=None, period=None, return_auxiliary=False):
+                 rows=None, period=None, return_auxiliary=False, radial=None):
     """Fit and fold one first-atom row at a time, before any screening.
 
     repeat sets the Spencer volume. The contraction period defaults to repeat
@@ -67,7 +67,8 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
                 key = a, j, tuple(residue)
                 out[key] = out[key]+value if key in out else value
 
-    with ri_tables(fit[:, None]*lattice, list(species)*len(cells), files, options, comm) as ri:
+    tables = ri_tables if radial is None else radial.ri
+    with tables(fit[:, None]*lattice, list(species)*len(cells), files, options, comm) as ri:
         for i in rows:
             add_row(ri, i)
         if return_auxiliary:
