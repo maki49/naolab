@@ -52,7 +52,20 @@ def check_ao_derivatives(out, shape, dt, dvnl, grid, distributed):
         for a, coord in enumerate('xyz'):
             suffix = f'k1{coord}_ia{i + 1}_nao.txt'
             for label, computed in [('dt', dt), ('dvnl', dvnl)]:
-                native = read_complex_matrix(out / (label+suffix), shape)
+                path = out / (label+suffix)
+                if not path.exists():
+                    path = out / f'{label}k{coord}_iat{i+1}_nao.txt'
+                native = read_complex_matrix(path, shape)
                 if distributed:
                     native = native[np.ix_(grid.rows, grid.cols)]
                 np.testing.assert_allclose(computed[i, a], native, atol=2e-7, rtol=1e-7)
+
+def native_excitation_forces(log, nroot, nat):
+    headers = ("Excitation-energy force contributions (-dOmega/dR) of each state: (eV/Angstrom)",
+               "Forces (-gradients) of each excited state: (eV/Angstrom)")
+    for header in headers:
+        if header in log:
+            table = log.split(header, 1)[1].split("TIME STATISTICS")[0]
+            rows = [row.split("force")[-1].split() for row in table.splitlines() if " force " in row]
+            return np.array(rows, float).reshape(nroot, nat, 3)
+    raise ValueError("Missing ABACUS excitation force table")

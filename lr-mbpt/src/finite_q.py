@@ -20,7 +20,7 @@ from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
 from lr.periodic_orbitals import PeriodicOrbitals
-from lr.solvers import SOLVERS, casida_roots
+from lr.solvers import SOLVERS, TDAEigenpairs, casida_roots
 
 
 HYBRIDS = ("hf", "hse", "pbe0")
@@ -28,21 +28,14 @@ KERNELS = ("rpa", "lda", "pbe", *HYBRIDS)
 
 
 @dataclass(frozen=True)
-class TDARoots:
+class TDARoots(TDAEigenpairs):
     sector: "FiniteQTDA"
-    energies_ry: np.ndarray
-    x: np.ndarray                 # (hole k, i, a) flattened in C order, then root
-    residuals_ry: np.ndarray       # residuals in the space used by the eigensolver
     irrep_indices: np.ndarray | None = None
 
     def full_residuals(self):
         """Independently check every physical root with unfiltered exchange."""
         return np.array([np.linalg.norm(self.sector._apply_full(v) - e*v)
                          for v, e in zip(self.x.T, self.energies_ry)])
-
-    @property
-    def amplitudes(self):
-        return self.x.T.reshape(len(self.energies_ry), *self.sector.gaps.shape)
 
     @property
     def spin_amplitudes(self):

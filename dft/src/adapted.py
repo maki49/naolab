@@ -82,7 +82,7 @@ def _exchange(orbitals, options, mapping, frame, partner, required_grid):
     products = PairProducts.fit(g.lattice, g.sites, g.species, g.orbitals, sym.k, sym.weights,
                                 np.diff(orbitals.offsets), frame, g.ri, g.thresholds, comm,
                                 options.limit-size-(required_grid if options.factorized else 0),
-                                grad_thresholds=g.grad_thresholds if g.cal_force and options.factorized else None)
+                                radial=orbitals.radial, grad_thresholds=g.grad_thresholds if g.cal_force and options.factorized else None)
     if products is None:
         if options.require_exchange:
             raise MemoryError("RI half transforms and any cached gradients exceed symmetry_memory_mib")

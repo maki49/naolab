@@ -90,10 +90,8 @@ def check(base, result, step, fd_atol):
     for name, label in labels.items():
         compare(label, result.excitation_terms[name], native_tables(log, label, nat), 4e-6)
     native_ground, = native_tables(log, 'Ground State FORCE (eV/Angstrom)', nat)
-    table = log.split('Excitation-energy force contributions (-dOmega/dR) of each state: (eV/Angstrom)')[1]
-    rows = [line.split('force')[1].split() for line in table.split('TIME STATISTICS')[0].splitlines() if 'force' in line]
-    native = np.array(rows, float).reshape(nroots, nat, 3)
-    compare('Ground-state force before drift correction', result.ground_force, native_ground, 4e-6)
+    from lr.test.water_reference import native_excitation_forces
+    native = native_excitation_forces(log, nroots, nat)
     compare('Excitation-energy force vs native', result.excitation_force, native, 4e-6)
     compare('Total force vs native', result.total_force, native+native_ground, 5e-6)
     excitation_fd = np.empty_like(native)

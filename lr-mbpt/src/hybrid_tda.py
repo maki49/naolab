@@ -7,7 +7,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
-                       read_input, read_stru, require_core_free_pseudo)
+                       read_input, read_stru, read_upf_header, require_core_free_pseudo)
 from ao import density as ao_density, vlocal
 from ao.domain import GammaGridDomain
 from linalg import hermitian_eigenpairs
@@ -15,60 +15,80 @@ from linalg.parallel import configure_device, get_comm, root_call
 from ri.integrals import ri_tables
 from ri.options import add_low_rank_argument, check_mode, ri_options
 from xc import gga_response, hse_derivatives
+from lr.gamma_force import GammaOrbitals
 from lr.gamma_exchange import GammaExchange, transition_field
 from lr.solvers import SOLVERS, casida_roots
+
+
+def load_case(repo, work):
+    suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
+    out = work / f"OUT.{suffix}"
+    inp = read_input(out / "INPUT.info")
+    kernel = inp["dft_functional"].lower()
+    ks = inp["esolver_type"].lower() == "ksdft"
+    if kernel not in ("hf", "hse") or inp["gamma_only"] != "1" or inp["nspin"] != "1":
+        raise ValueError("Expected closed-shell Gamma-point HF or HSE orbitals")
+    if not ks and (inp["xc_kernel"].lower() != kernel or inp["lr_target_spin"] != "singlet"
+                   or int(inp["nocc"]) != -1 or inp["bse_tda"] != "tda" or inp["lr_unrestricted"] != "0"):
+        raise ValueError("The native reference must use a matched, restricted singlet TDA kernel")
+    structure = read_stru(work / "STRU")
+    lattice, positions, species = cell_geometry(structure)
+    elements = structure["species"]
+    auxiliary = tuple(work / el["abfs_file"] for el in elements if "abfs_file" in el)
+    upf = [str(work / inp.get("pseudo_dir", ".") / el["pp_file"]) for el in elements]
+    charges = None
+    if kernel == "hse":
+        for path in upf:
+            require_core_free_pseudo(path)
+        charges = np.array([float(read_upf_header(path)["z_valence"]) for path in upf])[species]
+    orbital_dir = work / inp.get("orbital_dir", (repo / "tests/PP_ORB").resolve())
+    orbitals = [str(orbital_dir / el["orb_file"]) for el in elements]
+    log = (out / "running_scf.log").read_text()
+    if "#SCF IS CONVERGED#" not in log:
+        raise ValueError("A converged ground state is required")
+    mesh = read_charge_mesh(log)
+    c, e, occ = read_gamma_wavefunctions(out / "wf_nao.txt")
+    if ks:
+        inp["nvirt"] = len(e)-np.count_nonzero(occ > 1.)
+    return GammaOrbitals(lattice, positions, species, orbitals, upf, charges, mesh, c, e, occ, inp, auxiliary, out)
 
 
 class WaterTDA:
     """One fixed-geometry, closed-shell singlet HF/HSE Gamma response operator."""
 
-    def __init__(self, repo, work, libxc=None, *, nvirt=None, device="cpu", comm=None, distributed=False,
-                 exchange_device=None, exchange_backend="libri", low_rank_exchange="off"):
+    def __init__(self, repo, work, libxc=None, **options):
+        self._init(load_case(repo, work), libxc, **options)
+
+    @classmethod
+    def from_orbitals(cls, g, libxc=None, **options):
+        system = cls.__new__(cls)
+        system._init(g, libxc, **options)
+        return system
+
+    def _init(self, g, libxc, *, nvirt=None, device="cpu", comm=None, distributed=False,
+              exchange_device=None, exchange_backend="libri", low_rank_exchange="off", radial=None):
         self.comm = get_comm(comm)
         configure_device(self.comm, device)
-        suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
-        self.out = work / f"OUT.{suffix}"
-        inp = read_input(self.out / "INPUT.info")
-        self.input = inp
+        self.out, self.radial = g.out, radial
+        self.input = inp = g.fields
         self.device = device
         self.exchange_backend = exchange_backend
         self.low_rank_exchange = check_mode(low_rank_exchange)
         self.exchange_device = device if exchange_device is None else exchange_device
         self.kernel = inp["dft_functional"].lower()
-        ground_state_only = inp["esolver_type"].lower() == "ksdft"
-        if self.kernel not in ("hf", "hse") or inp["gamma_only"] != "1" or inp["nspin"] != "1":
-            raise ValueError("Expected closed-shell Gamma-point HF or HSE orbitals")
-        if not ground_state_only and (inp["xc_kernel"].lower() != self.kernel
-                or inp["lr_target_spin"] != "singlet" or int(inp["nocc"]) != -1
-                or inp["bse_tda"] != "tda" or inp["lr_unrestricted"] != "0"):
-            raise ValueError("The native reference must use a matched, restricted singlet TDA kernel")
-        structure = read_stru(work / "STRU")
-        if structure["coord_type"] != "Cartesian":
-            raise ValueError("Expected ABACUS Cartesian sites in units of the lattice constant")
-        self.lattice, self.positions, species = cell_geometry(structure)
-        elements = structure["species"]
-        self.auxiliary_files = [work / el["abfs_file"] for el in elements if "abfs_file" in el]
-        if self.kernel == "hse":
-            for el in elements:
-                require_core_free_pseudo(work / inp["pseudo_dir"] / el["pp_file"])
-        orbital_dir = work / inp.get("orbital_dir", (repo / "tests/PP_ORB").resolve())
-        orbitals = [str(orbital_dir / el["orb_file"]) for el in elements]
-        self.species = species
-        self.orbital_files = orbitals
-        basis = load_orbitals(orbitals)
-        self.nao_per_atom = [sum((2*l + 1)*basis.nzeta(it, l) for l in range(basis.lmax(it) + 1)) for it in species]
-        log = (self.out / "running_scf.log").read_text()
-        if "#SCF IS CONVERGED#" not in log:
-            raise ValueError("A converged ground state is required")
-        mesh = read_charge_mesh(log)
+        self.lattice, self.positions, self.species = g.lattice, g.sites, g.species
+        self.auxiliary_files = list(g.auxiliary)
+        self.orbital_files = g.orbital_files
+        basis = load_orbitals(g.orbital_files)
+        self.nao_per_atom = [len(basis.orbital_indices(it)) for it in g.species]
         self.distributed = distributed
-        self.domain = GammaGridDomain(mesh, self.comm if distributed else None)
+        self.domain = GammaGridDomain(g.mesh, self.comm if distributed else None)
         self.block_size = int(inp["nb2d"]) or 8
-        self.grid = self.domain.integrator(self.lattice, self.positions, species, basis, device, block_size=self.block_size)
-        c, eps, occupations = read_gamma_wavefunctions(self.out / "wf_nao.txt")
+        self.grid = self.domain.integrator(self.lattice, self.positions, g.species, basis, device, block_size=self.block_size)
+        c, eps, occupations = g.c, g.e, g.occ
         nocc = np.count_nonzero(occupations > 1.)
         if nvirt is None:
-            nvirt = len(eps) - nocc if ground_state_only else int(inp["nvirt"])
+            nvirt = int(inp["nvirt"])
         if not isinstance(nvirt, (int, np.integer)):
             raise ValueError("nvirt must be a positive integer")
         np.testing.assert_allclose(occupations[:nocc], 2., atol=1e-8)
@@ -115,7 +135,8 @@ class WaterTDA:
                 return cs, vs, None, None
             options = ri_options(inp, self.kernel, self.auxiliary_files)
             comm = self.comm if self.distributed else None
-            with ri_tables(self.lattice, self.species, self.orbital_files, options, comm) as ri:
+            tables = ri_tables if self.radial is None else self.radial.ri
+            with tables(self.lattice, self.species, self.orbital_files, options, comm) as ri:
                 return ri.compute(self.positions, derivatives=derivatives, partition=partition)
 
         partition = (0, 1)

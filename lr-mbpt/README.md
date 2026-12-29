@@ -8,6 +8,23 @@
 
 先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
+## 从 SCF 到指定振幅的解析力
+
+实 Γ 闭壳层单重态 LDA 或 HSE 要求无 NLCC、全带基态和启用 KXC 的 Libxc。以下三个操作可以独立调用。活性窗口只限制 TDA，Z 方程始终使用全带。
+
+```python
+from dft import run_scf
+from lr.gamma_force import GammaForce
+
+state = run_scf("relax/examples/water", forces=True)
+op = GammaForce.from_scf(state, nvirt=2)
+roots = op.solve(nroots=2)
+part = op.excitation_forces(roots.amplitudes[0])
+total = state["forces_Ry_per_bohr"] + part.forces[0]
+```
+
+`from_scf` 也接受 SCF npz 路径、SCFBands 和原生 ABACUS 计算目录。振幅顺序为 (root, occupied, virtual)，可以传单个二维振幅或一批振幅，包括简并态的实线性组合。新接口返回的激发能和残差用 Ry，激发能的力及分项用 Ry/Bohr。原生对照入口 `force_components` 继续返回 eV/Å。
+
 ## Casida 与 Z-vector 的求解方式
 
 LR-TDDFT 目前求解 Casida 方程的共振 TDA 块。默认按需作用算子，求激子态和计算解析力可以分开。求解方法与 MPI 的 `--distributed` 数据布局独立。
@@ -135,3 +152,9 @@ H₂O 的 $80^3$ 网格在四个 rank 上的实空间数组各为 $20\times80\ti
 H₂O 的四进程、每进程两线程 CPU 回归中，分布式 LDA 与 HSE 总力对单进程基准的最大绝对差分别为 $1.18\times10^{-12}$ 与 $3.52\times10^{-8}$ eV/Å。Fisherd 作业 2420 的四进程 CUDA Gint 回归核对了有向密度、Γ 折叠矩阵以及保留平移的块。两进程的完整 HSE 力使用 CUDA Gint、CPU 分布式 LibRI，共用一张 RTX 3090，对单进程 CUDA 基准总力最大差为 $1.96\times10^{-8}$ eV/Å。
 
 分块交换和 AO 导数接通后，CPU 四进程、每进程两线程的 H₂O 测试逐项比较了 LDA、HSE 的两个激发态及其力。HF（读文件）和 HSE（内存拟合）的双进程 TDA 矩阵对原生八维矩阵的最大误差分别为 $6.91\times10^{-9}$、$6.09\times10^{-9}$ Ry。pylri 测试覆盖非对称 AO 密度、空 AO 分片、反序子通信器、局部异常和两种交换力密度。[交换回归](../pybind11/test/test_exchange.py) · [力分项对照](test/verify_mpi.py)
+
+### 多 $k$ 点解析力
+
+`lr.periodic_force.PeriodicForce.from_scf(state, nvirt=...)` 接受 SCF 字典、SCFBands 或 NPZ。用 `roots = op.solve(nroots, initial_guess=...)` 求解，再把选中的 `roots.amplitudes` 传给 `op.excitation_forces`。振幅的轴是根、$k$、占据轨道、活性空轨道。方向性跃迁密度采用 FiniteQTDA 的电子行约定。静态 Z 方程按实部和虚部分块求解，力的单位为 Ry/Bohr。仅支持 $q=0$ 闭壳层 LDA 和 HSE，全带，无 NLCC。多 $k$ 点 HSE 使用均匀 Γ 中心网格。基态 HSE 响应在 $|\nabla\rho|^2\le 10^{-20}$ 或 Libxc 原始二阶导非有限的格点局部回退到 LR 系数，其他格点保持原始曲率。实 Γ 专用接口保持原生 ABACUS 的整格回退约定。
+
+[多步结构优化、态投影和简并组平均](../relax/README.md)

@@ -9,8 +9,8 @@ from pyabacus.ModuleGint import GridIntegrator
 from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
                        read_input, read_k_mesh, read_k_wavefunctions, read_stru)
 from abacus_io.scf import SCFBands
-from ao import PeriodicGrid, TwoCenter, overlap_matrices
-from linalg.parallel import get_comm
+from ao import PeriodicGrid, TwoCenter, cross_overlap, overlap_matrices
+from linalg.parallel import get_comm, root_call
 from periodic.domain import GridDomain
 
 
@@ -82,7 +82,7 @@ class ScalarOrbitals:
 
 class PeriodicOrbitals(ScalarOrbitals):
     """KS data and primitive grid shared by calculations at different q."""
-    def __init__(self, case, *, comm=None):
+    def __init__(self, case, *, comm=None, radial=None):
         if isinstance(case, SCFBands):
             self._from_memory(case, comm)
         else:
@@ -90,7 +90,7 @@ class PeriodicOrbitals(ScalarOrbitals):
             self.nspin = 1
             self._check_occupations()
         self.dv = abs(np.linalg.det(self.lattice))/np.prod(self.mesh)
-        self._check_metric()
+        self._check_metric(radial)
 
     @classmethod
     def from_scf(cls, state, *, comm=None):
@@ -133,9 +133,13 @@ class PeriodicOrbitals(ScalarOrbitals):
                 or np.min(self.e[:, self.no:]) <= np.max(self.e[:, :self.no])):
             raise ValueError("Save occupied and empty bands of a gapped, integer-occupied ground state")
 
-    def _check_metric(self):
+    def _check_metric(self, radial=None):
         # Keep self.basis on its original mesh for later Gint calls.
-        self.s = overlap_matrices(load_orbitals(self.orbital_files), self.lattice, self.sites, self.species, self.k)
+        if radial is None:
+            self.s = overlap_matrices(load_orbitals(self.orbital_files), self.lattice, self.sites, self.species, self.k)
+        else:
+            self.s = root_call(self.comm, lambda: cross_overlap(radial.ao, self.lattice, self.sites,
+                                                                self.sites, self.species, self.k), buffers=True)
         s = self.s[:, None] if self.nspin == 4 else self.s
         overlap = self.c.conj().swapaxes(-1, -2) @ s @ self.c
         if self.nspin == 4:

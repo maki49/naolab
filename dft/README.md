@@ -29,6 +29,8 @@ print(state["energy_Ry"], state["eigenvalues_Ry"])
 
 ## 内存接口
 
+`dft.read_system(case)` 读取一次 INPUT、STRU 和 KPT。已有解析好的字典时也可用 `System(inputs=inp, structure=stru, kpoints=(k, weights), base=directory)`，输入结构采用 `abacus_io.read_stru` 的格式，路径相对 base 解析，省略 kpoints 时取单个 Γ 点。传入完整 $k$ 网格。用 `run_scf(system.with_positions(sites), forces=True)` 在新的笛卡尔坐标（Bohr）求解，保留原始结构和完整采样。[结构优化](../relax/README.md)在此基础上管理电子初猜和径向表。
+
 `run_scf(..., return_potential=True)` 返回 `local_potential_Ry`。含精确交换时另有已乘杂化比例的 AO 矩阵 `exchange_potential_Ry` 和同一组 $k$ 点上的重叠矩阵 `overlap`。它们供[二阶电子–声子有限位移](../dfpt/README.md#二阶电子声子矩阵元)在位移前后的 AO 基之间投影交换算符。计算投影前先确认 `converged`。
 
 [GW 和 BSE](../lr-mbpt/BSE.md) 用 `run_scf(case, project_vxc=True)` 额外计算 `vxc_Ry`。它是最终 KS 轨道上的交换关联势对角元，包含空带，与 `eigenvalues_Ry` 的轴序相同。
@@ -60,7 +62,7 @@ print(phonons["signed_frequency_THz"])
 
 ## 输入与范围
 
-- `INPUT` 使用 `calculation scf`、`basis_type lcao`、`nspin 1`、`2` 或 `4`。支持 `dft_functional lda`（PZ81）、`pbe`、`hf`、`pbe0` 和 `hse`（或 `hse06`），缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和模守恒 UPF 2。支持含 `PP_NLCC` 的赝势。
+- 每次 `run_scf` 只求一个几何，`INPUT` 接受 `calculation scf` 或 `relax`、`basis_type lcao`、`nspin 1`、`2` 或 `4`。支持 `dft_functional lda`（PZ81）、`pbe`、`hf`、`pbe0` 和 `hse`（或 `hse06`），缺省读取 UPF 头。`pseudo_dir` 和 `orbital_dir` 相对算例目录解析。`STRU` 指向数值原子轨道和模守恒 UPF 2。支持含 `PP_NLCC` 的赝势。
 - `KPT` 支持 Gamma 和 MP 网格（含偏移）或带正权重的 Direct 点列，`gamma_only 1` 直接取 $\Gamma$。手工点列须给出实际采样点，**不能用仅含不可约点和星权重的点列替代完整采样**。[对称性](SYMMETRY.md)由 `symmetry` 控制，缺省 -1 关闭，0 只检查时间反演，1 通过 spglib 约化。输出恢复为输入的完整网格。
 - 电荷截断用 `ecutrho`（Ry），默认 $4\,\mathrm{ecutwfc}$。可显式给出 `nx ny nz`，省略时按倒空间截断选取 FFT 友好的尺寸。与 ABACUS 逐点比较时应指定相同的网格。
 - `nbands` 默认取 AO 数，旋量计算时取其两倍。默认 `smearing_method fixed`，标量每点前 $N_e/2$ 条带双占据，共线时每条自旋带满占据为 1。基组有空带时，收敛后检查间接带隙，即使只请求占据带也会多求一条用于检查。没有空带时无法验证带隙。这个检查只覆盖给定的 $k$ 点。

@@ -16,7 +16,8 @@ from xc import derivatives_lda
 from ao.domain import GammaGridDomain, grid_derivatives
 from linalg.parallel import get_comm, map_tasks, root_call
 from lr.force_symmetry import GammaDerivatives
-from lr.solvers import SOLVERS, casida_roots, solve_z
+from lr.gamma_force import GammaForce, GammaOrbitals
+from lr.solvers import SOLVERS, solve_z
 
 # Use the output units of the source calculation (source_base/constants.h).
 RY_EV = 13.605698
@@ -39,16 +40,15 @@ class ForceResult:
         return self.ground_force + self.excitation_force
 
 
-def load_case(repo, work, check_two_center=False, *, comm=None, distributed=False, with_geometry=False):
-    comm = get_comm(comm)
+def load_case(repo, work):
     inp = read_input(work / 'INPUT')
     out = work / ('OUT.' + inp.get('suffix', 'ABACUS'))
     fields = read_input(out / 'INPUT.info')
-    if (fields['gamma_only'], fields['nspin'], fields['lr_target_spin'], fields['xc_kernel'],
-            fields['dft_functional'].lower()) != ('1', '1', 'singlet', 'lda', 'lda'):
-        raise ValueError('Expected a Gamma closed-shell singlet with KS and response Slater/PZ LDA')
-    if fields['bse_tda'] != 'tda':
-        raise ValueError('A TDA ground-state fixture is required')
+    if (fields['gamma_only'], fields['nspin'], fields['dft_functional'].lower()) != ('1', '1', 'lda'):
+        raise ValueError('Expected a Gamma closed-shell LDA calculation')
+    ks = fields['esolver_type'].lower() == 'ksdft'
+    if not ks and (fields['lr_target_spin'], fields['xc_kernel'], fields['bse_tda']) != ('singlet', 'lda', 'tda'):
+        raise ValueError('Expected a singlet LDA TDA calculation')
     stru = read_stru(work / 'STRU')
     if stru['coord_type'] != 'Cartesian':
         raise ValueError('This driver expects Cartesian positions in units of LATTICE_CONSTANT')
@@ -61,48 +61,58 @@ def load_case(repo, work, check_two_center=False, *, comm=None, distributed=Fals
         if head.get('core_correction', '').upper() != 'F' or head.get('pseudo_type') != 'NC':
             raise ValueError('This driver requires norm-conserving UPF2 potentials without NLCC')
         valence.append(float(head['z_valence']))
-    basis = load_orbitals(orbitals)
     lattice, sites, species = cell_geometry(stru)
     mesh = read_charge_mesh((out / 'running_scf.log').read_text())
-    domain = GammaGridDomain(mesh, comm if distributed else None)
-    grid = domain.integrator(lattice, sites, species, basis, block_size=int(fields["nb2d"]) or 8)
     c, eps, occ = read_gamma_wavefunctions(out / 'wf_nao.txt')
-    nocc = np.count_nonzero(occ > 1.)
-    if (c.shape != (grid.nao, grid.nao) or not 0 < int(fields['nvirt']) <= grid.nao - nocc
-            or int(fields['nocc']) not in (-1, nocc)):
-        raise ValueError('Save all MOs with nbands=nao, use all occupied states, and select 0 < nvirt <= nao-nocc')
-    np.testing.assert_allclose(occ[:nocc], 2., rtol=0., atol=1e-9)
-    np.testing.assert_allclose(occ[nocc:], 0., rtol=0., atol=1e-9)
     projectors = [str(pp_dir / el['pp_file']) for el in stru['species']]
-    s, ds, dt, dvnl, offsets = grid_derivatives(
-        comm, distributed, grid, basis, projectors, lattice, sites, species)
-    cr, cc = domain.ao_axes(grid, c)
-    np.testing.assert_allclose(domain.sum(cr.T @ s @ cc), np.eye(grid.nao), atol=2e-7, rtol=0.)
-    dcore = dt + dvnl
-    if int(fields.get('nbspline', -1)) > 0:
-        raise ValueError('LocalIonicPotential requires exact structure factors (nbspline=-1)')
-    ionic = LocalIonicPotential(lattice, sites, species, mesh, projectors, float(fields['ecutrho']),
-                                pseudo_rcut=float(fields['pseudo_rcut']), fft=domain)
-    if check_two_center:
-        from lr.test.water_reference import check_ao_derivatives
-        check_ao_derivatives(out, c.shape, dt, dvnl, grid, distributed)
-    ewald = root_call(comm, lambda: ion_force(lattice, sites, np.array(valence)[species]))
-    result = fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic
-    return (*result, (lattice, sites, species, orbitals)) if with_geometry else result
+    if ks:
+        fields.update(nvirt=len(eps)-np.count_nonzero(occ > 1.), nocc=-1)
+    return GammaOrbitals(lattice, sites, species, orbitals, projectors, np.array(valence)[species],
+                         mesh, c, eps, occ, fields, out=out)
 
 
 def force_components(repo, work, libxc=None, *, check_two_center=False, comm=None, distributed=False,
                      casida_solver="iterative", z_solver="iterative", symmetry_derivatives=False):
     """Compute Gamma LDA forces collectively and return all roots on each rank."""
+    g = load_case(repo, work)
+    force = prepare(g, libxc=libxc, comm=comm, distributed=distributed, casida_solver=casida_solver,
+                    z_solver=z_solver, symmetry_derivatives=symmetry_derivatives, check_two_center=check_two_center)
+    return force.legacy_result(int(g.fields['lr_nstates']))
+
+
+def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=False, radial=None,
+            casida_solver="iterative", z_solver="iterative", symmetry_derivatives=False, check_two_center=False):
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
     comm = get_comm(comm)
-    fields, c, eps, occ, nocc, lattice, mesh, grid, offsets, ds, dcore, ewald, ionic, geometry = load_case(
-        repo, work, check_two_center, comm=comm, distributed=distributed, with_geometry=True)
+    fields, c, eps, occ = g.fields, g.c, g.e, g.occ
+    lattice, sites, species, mesh = g.lattice, g.sites, g.species, g.mesh
+    geometry = lattice, sites, species, g.orbital_files
+    basis = load_orbitals(g.orbital_files)
     domain = GammaGridDomain(mesh, comm if distributed else None)
+    grid = domain.integrator(lattice, sites, species, basis, device, block_size=int(fields["nb2d"]) or 8)
+    nocc = np.count_nonzero(occ > 1.)
+    nactive = int(fields['nvirt']) if nvirt is None else nvirt
+    if (c.shape != (grid.nao, grid.nao) or not isinstance(nactive, (int, np.integer))
+            or not 0 < nactive <= grid.nao - nocc or int(fields['nocc']) not in (-1, nocc)):
+        raise ValueError('Save all MOs with nbands=nao, use all occupied states, and select 0 < nvirt <= nao-nocc')
+    np.testing.assert_allclose(occ[:nocc], 2., rtol=0., atol=1e-9)
+    np.testing.assert_allclose(occ[nocc:], 0., rtol=0., atol=1e-9)
+    s, ds, dt, dvnl, offsets = grid_derivatives(
+        comm, distributed, grid, basis, g.upf, lattice, sites, species, radial=radial)
+    cr, cc = domain.ao_axes(grid, c)
+    np.testing.assert_allclose(domain.sum(cr.T @ s @ cc), np.eye(grid.nao), atol=2e-7, rtol=0.)
+    dcore = dt + dvnl
+    if int(fields.get('nbspline', -1)) > 0:
+        raise ValueError('LocalIonicPotential requires exact structure factors (nbspline=-1)')
+    ionic = LocalIonicPotential(lattice, sites, species, mesh, g.upf, float(fields['ecutrho']),
+                                pseudo_rcut=float(fields['pseudo_rcut']), fft=domain)
+    if check_two_center:
+        from lr.test.water_reference import check_ao_derivatives
+        check_ao_derivatives(g.out, c.shape, dt, dvnl, grid, distributed)
+    charges = g.charges
     nmo = c.shape[1]
     nv = nmo - nocc
-    cr, cc = domain.ao_axes(grid, c)
     gs_dm = (cr * occ) @ cc.T
     derivatives = GammaDerivatives(domain, grid, offsets, gs_dm, geometry=geometry if symmetry_derivatives else None)
     rho_dm = ao_density(grid, gs_dm, symmetric=True)
@@ -121,11 +131,7 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
 
     gaps = (eps[None, nocc:] - eps[:nocc, None]).ravel()
 
-    count = int(fields['lr_nstates'])
-    nactive = int(fields['nvirt'])
     active_pairs = np.arange(gaps.size).reshape(nocc, nv)[:, :nactive].ravel()
-    if not 1 <= count <= active_pairs.size:
-        raise ValueError('lr_nstates must be between one and the number of active transitions')
     active_gaps = gaps[active_pairs].reshape(nocc, nactive)
 
     def interaction_action(x, virtual):
@@ -154,12 +160,9 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
         orbital_hessian = interaction
         orbital_hessian *= 4
         orbital_hessian[np.diag_indices_from(orbital_hessian)] += gaps
-    roots, vectors, _ = casida_roots(tda, active_gaps, count, 1e-12, comm=comm,
-                                      independent=not distributed, solver=casida_solver)
     vgs = ionic.field + hartree(rho0) + 2*vxc
 
-    def excitation_terms(state):
-        vector = vectors[:, state]
+    def excitation_terms(vector):
         x = np.zeros((nocc, nv))
         x[:, :nactive] = vector.reshape(nocc, nactive)
         t = np.zeros((nmo, nmo))
@@ -208,20 +211,16 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
         # C' = C U with U + U^T = -C^T S' C leaves the metric multiplier below.
         edm = cr @ ((g+g.T)/4) @ cc.T
         overlap = domain.sum(np.einsum('auij,ij->au', ds, edm))
-        return (transition, third_derivative, relaxed, overlap), residual
+        return residual, dict(transition=transition, third_derivative=third_derivative,
+                              relaxed=relaxed, overlap=overlap)
 
     def ground_force():
         _, (moving,) = derivatives.forces([(vgs, gs_dm)])
-        gs_force = ewald + ionic.force(rho_dm) - domain.sum(np.einsum('auij,ij->au', dcore, gs_dm)) + moving
+        gs_force = ion_force(lattice, sites, charges) + ionic.force(rho_dm) - domain.sum(np.einsum('auij,ij->au', dcore, gs_dm)) + moving
         gs_edm = (cr * (eps*occ)) @ cc.T
         return gs_force + domain.sum(np.einsum('auij,ij->au', ds, gs_edm))
 
-    states = ([excitation_terms(i) for i in range(count)] if distributed else map_tasks(comm, count, excitation_terms))
-    terms, residuals = zip(*states)
-    names = ('transition', 'third_derivative', 'relaxed', 'overlap')
-    scale = RY_EV / BOHR_ANG
-    components = {name: np.stack(values)*scale for name, values in zip(names, zip(*terms))}
-    return ForceResult(roots, components, (ground_force() if distributed else root_call(comm, ground_force))*scale, np.array(residuals))
+    return GammaForce(active_gaps, tda, excitation_terms, ground_force, comm, distributed, casida_solver)
 
 
 if __name__ == '__main__':

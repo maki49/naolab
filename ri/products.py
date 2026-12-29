@@ -107,11 +107,11 @@ class PairProducts:
 
     @classmethod
     def fit(cls, lattice, sites, species, files, k, weights, counts, coeff, options,
-            thresholds, comm, max_bytes, *, grad_thresholds=None):
+            thresholds, comm, max_bytes, *, grad_thresholds=None, radial=None):
         mesh = bvk_mesh(k, weights)
         cs, vs, dc, dv, labels = fit_periodic(lattice, sites, species, files, mesh, options, comm,
                                               derivatives=grad_thresholds is not None,
-                                              return_auxiliary=True)
+                                              return_auxiliary=True, radial=radial)
         gradients = (dc, dv) if grad_thresholds is not None else None
         return cls.from_blocks(mesh, k, counts, coeff, cs, vs, max_bytes, thresholds=thresholds,
                                comm=comm, auxiliary=labels, gradients=gradients, grad_thresholds=grad_thresholds)

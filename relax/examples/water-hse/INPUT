@@ -1,0 +1,15 @@
+INPUT_PARAMETERS
+calculation relax
+basis_type lcao
+pseudo_dir ../../../tests/PP_ORB
+orbital_dir ../../../tests/PP_ORB
+nspin 1
+dft_functional hse
+gamma_only 1
+symmetry -1
+ecutwfc 20
+nbands 23
+scf_thr 1e-11
+scf_nmax 120
+mixing_beta 0.4
+exx_ccp_rmesh_times 1

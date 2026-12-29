@@ -44,7 +44,7 @@ jobs:
             libfftw3-dev libopenblas-dev libscalapack-openmpi-dev libxc-dev \
             libopenmpi-dev openmpi-bin libcereal-dev
           python -m pip install numpy==2.4.6 scipy==1.17.1 mpi4py==4.1.2 \
-            spglib==2.7.0 spgrep==0.7.0 \
+            ase==3.26.0 spglib==2.7.0 spgrep==0.7.0 \
             'stateid[symmetry] @ https://github.com/maki49/stateid/archive/a3d08c481f305d3a5de6b82384ae8400ce1882a4.tar.gz'
 
       - name: Cache native wheels
@@ -91,4 +91,5 @@ jobs:
             ri.test.test_ri periodic.test.test_domain symbasis.test.test_grid test_exchange.TestGammaExchange \
             dft.test.test_symbasis.AdaptedSCF.test_low_rank_representatives_and_projected_matrix \
             dft.test.test_symbasis.AdaptedSCF.test_nonzero_force_with_one_fit \
-            dfpt.test.test_parallel lr.test.test_force_symmetry lr.test.test_parallel
+            dfpt.test.test_parallel lr.test.test_force_symmetry lr.test.test_parallel \
+            relax.test.test_ground relax.test.test_checkpoint relax.test.test_excited lr.test.test_periodic_force
