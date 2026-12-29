@@ -71,9 +71,13 @@ class GammaGridDomain(GridDomain):
         return None
 
 
-def grid_derivatives(comm, distributed, grid, basis, projectors, lattice, sites, species):
+def grid_derivatives(comm, distributed, grid, basis, projectors, lattice, sites, species, *, radial=None):
     """Compute local Gamma AO axes on each rank, or broadcast one replicated calculation."""
     args = basis, projectors, lattice, sites, species
     if distributed:
-        return two_center_derivatives(*args, grid.block_shapes, grid.rows, grid.cols)
-    return root_call(comm, lambda: two_center_derivatives(*args, grid.block_layout), buffers=True)
+        return two_center_derivatives(*args, grid.block_shapes, grid.rows, grid.cols,
+                                      tables=radial.ao if radial is not None else None)
+    def replicated():
+        tables = radial.ao if radial is not None else None
+        return two_center_derivatives(*args, grid.block_layout, tables=tables)
+    return root_call(comm, replicated, buffers=True)

@@ -370,12 +370,13 @@ class BlochIntegrals:
         return ds, core + fixed, fixed
 
 
-def two_center_derivatives(basis, projectors, lattice, sites, species, layout, rows=None, cols=None):
+def two_center_derivatives(basis, projectors, lattice, sites, species, layout, rows=None, cols=None, *, tables=None):
     """Return real Gamma S, atomic dS, dT, dVnl and global AO offsets for the requested axes.
 
     layout supplies the AO–AO image list. AO–projector images use their own radial cutoffs.
     """
-    tables = TwoCenter(basis, projectors)
+    if tables is None:
+        tables = TwoCenter(basis, projectors)
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     if rows is None and cols is None:

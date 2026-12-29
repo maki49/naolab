@@ -100,9 +100,8 @@ def _check_result(base, result, step):
         compare(label, result.excitation_terms[key], native_tables(log, label, nat), 3e-6)
     ground_ref, = native_tables(log, 'Ground State FORCE (eV/Angstrom)', nat)
     compare('Ground-state force before drift correction', result.ground_force, ground_ref, 3e-6)
-    table = log.split('Excitation-energy force contributions (-dOmega/dR) of each state: (eV/Angstrom)')[1]
-    entries = [row.split('force')[-1].split() for row in table.split('TIME STATISTICS')[0].splitlines() if 'force' in row]
-    native = np.array(entries, dtype=float).reshape(nroot, nat, 3)
+    from lr.test.water_reference import native_excitation_forces
+    native = native_excitation_forces(log, nroot, nat)
     compare('Excitation-energy force vs native', result.excitation_force, native, 3e-6)
     compare('Total force vs native', result.total_force, native+ground_ref, 4e-6)
     excitation_fd = np.empty_like(native)

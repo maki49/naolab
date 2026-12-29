@@ -8,6 +8,23 @@
 
 先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
+## 从 SCF 到指定振幅的解析力
+
+实 Γ 闭壳层单重态 LDA 要求无 NLCC、全带基态和启用 KXC 的 Libxc。以下三个操作可以独立调用。活性窗口只限制 TDA，Z 方程始终使用全带。
+
+```python
+from dft import run_scf
+from lr.gamma_force import GammaForce
+
+state = run_scf("relax/examples/water", forces=True)
+op = GammaForce.from_scf(state, nvirt=2)
+roots = op.solve(nroots=2)
+part = op.excitation_forces(roots.amplitudes[0])
+total = state["forces_Ry_per_bohr"] + part.forces[0]
+```
+
+`from_scf` 也接受 SCF npz 路径、SCFBands 和原生 ABACUS 计算目录。振幅顺序为 (root, occupied, virtual)，可以传单个二维振幅或一批振幅，包括简并态的实线性组合。新接口返回的激发能和残差用 Ry，激发能的力及分项用 Ry/Bohr。原生对照入口 `force_components` 继续返回 eV/Å。
+
 ## Casida 与 Z-vector 的求解方式
 
 LR-TDDFT 目前求解 Casida 方程的共振 TDA 块。默认按需作用算子，求激子态和计算解析力可以分开。求解方法与 MPI 的 `--distributed` 数据布局独立。

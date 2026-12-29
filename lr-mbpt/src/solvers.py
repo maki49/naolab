@@ -1,4 +1,5 @@
 """Transition-space initial guesses, preconditioners and MPI operator application."""
+from dataclasses import dataclass
 from operator import index
 
 import numpy as np
@@ -10,6 +11,18 @@ from linalg.parallel import collective_solver, map_tasks, root_call
 
 
 SOLVERS = ("iterative", "direct")
+
+
+@dataclass(frozen=True)
+class TDAEigenpairs:
+    sector: object
+    energies_ry: np.ndarray
+    x: np.ndarray                 # (hole k, i, a) flattened in C order, then root
+    residuals_ry: np.ndarray       # residuals in the space used by the eigensolver
+
+    @property
+    def amplitudes(self):
+        return self.x.T.reshape(len(self.energies_ry), *self.sector.gaps.shape)
 
 
 def casida_guess(gaps, count):
