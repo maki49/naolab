@@ -172,7 +172,7 @@ def _prepared_blocks(blocks):
             yield block
 
 
-def _solve_batch(blocks, count, tol, solver, adaptive):
+def _solve_batch(blocks, count, tol, solver, adaptive, initial_guess=None):
     """Merge sorted spectra lazily, counting each independent root d times."""
     limits = [min(b.size, (count+b.dimension-1)//b.dimension) for b in blocks]
     targets = limits.copy()
@@ -190,15 +190,19 @@ def _solve_batch(blocks, count, tol, solver, adaptive):
     def solve(i, k):
         nonlocal active
         block = blocks[i]
-        if block is not active:
+        if isinstance(block, IrrepBlock) and block is not active:
             if active is not None:
                 active._release_grid()
             block._prepare_grid()
             active = block
         previous = None if results[i] is None else results[i][1]
+        guess = None
+        if previous is None and initial_guess is not None:
+            guess = np.column_stack([block.project(x, p) for p in range(block.dimension)
+                                     for x in initial_guess.T])
         results[i] = casida_roots(block.apply, block.gaps, k, tol, comm=block.sector.g.comm,
                                   dtype=complex, solver=solver, previous=previous,
-                                  trial_limit=2*limits[i])
+                                  trial_limit=2*limits[i], initial_guess=guess)
 
     for i, k in enumerate(targets):
         solve(i, k)
@@ -220,16 +224,21 @@ def _solve_batch(blocks, count, tol, solver, adaptive):
 
     candidates = []
     for block, (w, z, res) in zip(blocks, results):
-        block._release_grid()
-        block.exchange_matrix = block.ri_exchange = None
+        if isinstance(block, IrrepBlock):
+            block._release_grid()
+            block.exchange_matrix = block.ri_exchange = None
         candidates.extend((e, block, v, error) for e, v, error in zip(w, z.T, res))
     return candidates
 
 
-def solve_irreps(sector, labels, nroots, tol, solver, *, adaptive=True):
+def solve_irreps(sector, labels, nroots, tol, solver, *, adaptive=True, initial_guess=None):
     """Merge physical roots, retaining all partners of the last multiplet."""
     sym = sector.symmetry
     m = sym.multiplicities
+    complete = labels is None and getattr(sym, "anti", None) is not None
+    if initial_guess is not None and (initial_guess.ndim != 2 or initial_guess.shape[0] != sector.gaps.size
+                                      or not initial_guess.shape[1] or not np.isfinite(initial_guess).all()):
+        raise ValueError("Expected trial amplitudes in the full transition space")
     labels = list(np.flatnonzero(m)) if labels is None else list(map(index, labels))
     if not labels or len(set(labels)) != len(labels) or any(
             j < 0 or j >= len(m) or not m[j] for j in labels):
@@ -240,14 +249,18 @@ def solve_irreps(sector, labels, nroots, tol, solver, *, adaptive=True):
         raise ValueError("Invalid root count or tolerance for the selected irreps")
 
     candidates = []
-    blocks = [IrrepBlock(sector, label) for label in labels]
+    blocks = [sector.irrep(label) for label in labels]
+    pairs = {}
+    if complete:
+        blocks, pairs = sym.representatives(blocks)
     # Each batch can independently supply at most the first count physical
     # states. Finish it before allocating the next batch of projected matrices.
-    for batch in _exchange_batches(blocks):
-        candidates.extend(_solve_batch(batch, count, tol, solver, adaptive))
+    batches = _exchange_batches(blocks) if isinstance(blocks[0], IrrepBlock) else [blocks]
+    for batch in batches:
+        candidates.extend(_solve_batch(batch, count, tol, solver, adaptive, initial_guess))
 
     candidates.sort(key=lambda item: item[0])
-    ends = np.cumsum([b.dimension for _, b, _, _ in candidates])
+    ends = np.cumsum([b.dimension*(2 if b.label in pairs else 1) for _, b, _, _ in candidates])
     stop = np.searchsorted(ends, count) + 1
     n = ends[stop-1]
     energies, residuals = np.empty(n), np.empty(n)
@@ -257,4 +270,8 @@ def solve_irreps(sector, labels, nroots, tol, solver, *, adaptive=True):
         sl = slice(end-block.dimension, end)
         energies[sl], residuals[sl], indices[sl] = e, error, block.label
         x[:, sl] = block.partners(vector)
+        if block.label in pairs:
+            other = slice(end-2*block.dimension, end-block.dimension)
+            energies[other], residuals[other], indices[other] = e, error, pairs[block.label]
+            x[:, other] = sym.anti_transform(x[:, sl])
     return energies, x, residuals, indices

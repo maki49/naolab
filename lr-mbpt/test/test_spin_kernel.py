@@ -11,6 +11,17 @@ from xc.spin_response import SpinKernel
 
 
 class KernelDerivatives(unittest.TestCase):
+    def test_signed_gradient(self):
+        from xc.libxc import collinear_xc
+        model = hybrid("rsh", {})
+        rho = np.array([[.12], [.11]])
+        gradients = np.array([[[.1, .0, .0]], [[-.02, .1, .0]]])
+        sigma = np.array([[.01, -.002, .0104]])
+        f = SpinKernel.build(rho, gradients, model, LIBXC)
+        _, _, vs, *fxc = collinear_xc(rho.T, sigma, model, LIBXC, order=2)
+        for actual, expected in zip([f.vs, *f.fxc], [vs, *fxc]):
+            np.testing.assert_allclose(actual, expected, rtol=1.e-10, atol=1.e-11)
+
     def test_third(self):
         require_kxc()
         fft = FourierGrid((8,)*3, np.eye(3)*5, 12., np.zeros(3))

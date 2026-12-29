@@ -6,8 +6,8 @@ import re
 import numpy as np
 from pyabacus.ModuleGint import GridIntegrator
 
-from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
-                       read_input, read_k_mesh, read_k_wavefunctions, read_stru)
+from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_input, read_k_mesh,
+                       read_nao_channels, read_stru, require_core_free_pseudo)
 from abacus_io.scf import SCFBands
 from ao import PeriodicGrid, TwoCenter, cross_overlap, overlap_matrices
 from linalg.parallel import get_comm, root_call
@@ -16,7 +16,7 @@ from periodic.domain import GridDomain
 
 class ScalarOrbitals:
     """Read an unreduced scalar SCF without sampling all wavefunctions on the grid."""
-    def __init__(self, case, *, comm=None):
+    def __init__(self, case, *, comm=None, collinear=False):
         self.comm = get_comm(comm)
         case = Path(case)
         inp = read_input(case/"INPUT")
@@ -33,32 +33,34 @@ class ScalarOrbitals:
                 self.functional = names.pop()
         if self.functional == "pz":
             self.functional = "lda"
-        if (fields["basis_type"], fields["nspin"]) != ("lcao", "1") or int(fields.get("lspinorb", 0)):
-            raise ValueError("Use a closed-shell scalar LCAO ground state")
+        self.nspin = int(fields["nspin"])
+        if (fields["basis_type"] != "lcao" or self.nspin not in ((1, 2) if collinear else (1,))
+                or int(fields.get("lspinorb", 0))):
+            raise ValueError("Unsupported LCAO spin channels for this calculation")
         gamma = fields["gamma_only"] == "1"
         if not gamma and fields["symmetry"] != "-1":
             raise ValueError("Use symmetry -1 to retain the full k mesh")
         self.k, self.weights = read_k_mesh(out)
         if gamma and (len(self.k) != 1 or np.max(abs(self.k)) > 1e-8):
             raise ValueError("gamma_only requires a single Gamma point")
-        if gamma:
-            bands = [read_gamma_wavefunctions(out/"wf_nao.txt")]
-        else:
-            bands = [read_k_wavefunctions(out/f"wfk{k+1}_nao.txt") for k in range(len(self.k))]
-        self.c, self.e, occ = map(np.asarray, zip(*bands))
-        self.occupations = occ/self.weights[:, None]
+        self.c, self.e, self.occupations = read_nao_channels(out, gamma, self.nspin, self.weights)
+        if fields.get("esolver_type") == "ksdft":
+            fields.pop("nocc", None)
+            fields.pop("nvirt", None)
         if not all(np.isfinite(x).all() for x in (self.c, self.e, self.occupations)):
             raise ValueError("Nonfinite SCF wavefunctions, energies or occupations")
         stru = read_stru(case/inp.get("stru_file", "STRU"))
         self.lattice, self.sites, self.species = cell_geometry(stru)
         elements = stru["species"]
+        if self.nspin == 2:
+            self.initial_moments = np.array([a.get("mag", el["mag_each"]) for el in elements for a in el["atom"]])
         self.symbols = tuple(elements[it]["symbol"] for it in self.species)
         self.orbital_files = [case/fields["orbital_dir"]/el["orb_file"] for el in elements]
         self.upf = [case/fields["pseudo_dir"]/el["pp_file"] for el in elements]
         self.auxiliary = [case/el["abfs_file"] for el in elements if "abfs_file" in el]
         self.basis = load_orbitals(self.orbital_files)
         self.channels = [self.basis.orbital_indices(it) for it in self.species]
-        if self.c.shape[1] != sum(map(len, self.channels)):
+        if self.c.shape[-2] != sum(map(len, self.channels)):
             raise ValueError("Orbital file and WFC AO dimensions differ")
         self.mesh = read_charge_mesh(log)
         self.cutoff = float(fields["ecutrho"])
@@ -86,11 +88,20 @@ class PeriodicOrbitals(ScalarOrbitals):
         if isinstance(case, SCFBands):
             self._from_memory(case, comm)
         else:
-            super().__init__(case, comm=comm)
-            self.nspin = 1
+            super().__init__(case, comm=comm, collinear=True)
             self._check_occupations()
         self.dv = abs(np.linalg.det(self.lattice))/np.prod(self.mesh)
         self._check_metric(radial)
+        if self.nspin == 2 and not hasattr(self, "spin_density"):
+            for path in self.upf:
+                require_core_free_pseudo(path)
+            self.nlcc = False
+            rho = np.stack([self.grid.density(dm, self.weights, real=True) for dm in self.density_matrices()])
+            for n, r in zip(self.no, rho):
+                if n:
+                    r *= n/(self.dv*self.domain.sum(r.sum()))
+            self.spin_density = rho.reshape(2, *self.grid.shape)
+            self.density = rho.sum(axis=0)
 
     @classmethod
     def from_scf(cls, state, *, comm=None):
@@ -116,6 +127,7 @@ class PeriodicOrbitals(ScalarOrbitals):
         self.k, self.weights = bands.k, bands.weights
         self.c, self.e, self.occupations = bands.c, bands.e, bands.occ
         self.no = bands.no
+        self.initial_moments, self.symmetry_tol = bands.initial_moments, bands.symmetry_tol
         local = self.domain.real_slice
         if self.nspin == 4:
             self.density = bands.rho[local].ravel()
@@ -127,12 +139,16 @@ class PeriodicOrbitals(ScalarOrbitals):
         self.nlcc = bands.nlcc
 
     def _check_occupations(self):
-        occ = self.occupations
-        self.no = int(np.count_nonzero(occ[0] > 1.))
-        if (not 0 < self.no < self.e.shape[1] or not np.allclose(occ[:, :self.no], 2., atol=2e-6, rtol=0)
-                or not np.allclose(occ[:, self.no:], 0., atol=2e-6, rtol=0)
-                or np.min(self.e[:, self.no:]) <= np.max(self.e[:, :self.no])):
-            raise ValueError("Save occupied and empty bands of a gapped, integer-occupied ground state")
+        occ, e = (a.reshape(self.nspin, len(self.k), -1) for a in (self.occupations, self.e))
+        counts = np.count_nonzero(occ[:, 0] > .5, axis=-1)
+        for n, f, energy in zip(counts, occ, e):
+            expected = (2/self.nspin)*(np.arange(f.shape[1]) < n)
+            if (n >= f.shape[1] or not np.allclose(f, expected, atol=2.e-6, rtol=0.)
+                    or n and energy[:, n:].min() <= energy[:, :n].max()):
+                raise ValueError("Save occupied and empty bands of a gapped, integer-occupied ground state")
+        if not counts.sum():
+            raise ValueError("No occupied bands")
+        self.no = int(counts[0]) if self.nspin == 1 else counts.tolist()
 
     def _check_metric(self, radial=None):
         # Keep self.basis on its original mesh for later Gint calls.

@@ -3,7 +3,7 @@ from itertools import combinations_with_replacement, product
 
 import numpy as np
 
-from .libxc import HSE_SIGMA_FLOOR, collinear_xc
+from .libxc import collinear_xc, lr_sigma_floor
 from .hybrids import Hybrid
 
 
@@ -66,11 +66,13 @@ class SpinKernel:
         if grad is not None:
             sigma = np.moveaxis(sigma_variation(grad, grad), 0, -1)*.5
         screened = isinstance(model, Hybrid) and name != "pbe0"
-        if screened and not ground:
+        floor = 0. if ground else lr_sigma_floor(name)/4
+        if floor:
             # Equal spin components each carry one quarter of scalar sigma.
-            floor = HSE_SIGMA_FLOOR/4
-            jacobian = sigma > floor
-            sigma = np.maximum(sigma, floor)
+            # LC-wPBE needs protection only on the same-spin exchange terms.
+            bound = floor if name == "hse" else np.array([floor, -np.inf, floor])
+            jacobian = sigma > bound
+            sigma = np.maximum(sigma, bound)
         alpha = model.full if name == "pbe0" else 0.
         _, vr, *fields = collinear_xc(np.moveaxis(rho, 0, -1), sigma, model if screened else name,
                                      library, order=3 if third else 2, alpha=alpha)

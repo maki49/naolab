@@ -68,6 +68,25 @@ def read_k_wavefunctions(path):
     return np.asarray(coeff).T, np.array(energy), np.array(occ)
 
 
+def read_nao_channels(out, gamma, nspin, weights):
+    """ABACUS text wavefunctions, with occupations unweighted on each k point."""
+    if nspin not in (1, 2) or gamma and len(weights) != 1:
+        raise ValueError("Expected one or two collinear channels on the full k mesh")
+
+    def channel(spin):
+        prefix = "wf" if nspin == 1 else f"wfs{spin+1}"
+        if gamma:
+            bands = [read_gamma_wavefunctions(out/f"{prefix}_nao.txt")]
+        else:
+            bands = [read_k_wavefunctions(out/f"{prefix}k{k+1}_nao.txt") for k in range(len(weights))]
+        c, e, occ = map(np.stack, zip(*bands))
+        return c, e, occ/np.asarray(weights)[:, None]
+
+    if nspin == 1:
+        return channel(0)
+    return tuple(map(np.stack, zip(channel(0), channel(1))))
+
+
 def cell_geometry(structure):
     """Return row lattice vectors and positions in Bohr, and atom-to-species indices."""
     scale = structure["lat"]["const"]

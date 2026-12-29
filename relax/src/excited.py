@@ -64,6 +64,7 @@ class LRSurface(DFTSurface):
             count = max(count, previous.x.shape[1])
         while True:
             roots = op.solve(count, tol=self.lr_tol, initial_guess=guess)
+            count = len(roots.energies_ry)
             target, group, info = select_group(
                 roots, self.target, self.degen_thr, previous, projected, reference_first=self.degen_mode == "jt")
             if not self.degen_thr or count-1 not in group or count == op.gaps.size:
@@ -85,7 +86,14 @@ class LRSurface(DFTSurface):
         if not self.gamma:
             from lr.periodic_force import PeriodicForce
             operator = PeriodicForce
-        op = operator.from_scf(state, radial=self.radial, comm=self.comm, **self.response)
+        options = dict(self.response)
+        if self.gamma and self.mode == 1:
+            options["symmetry"] = True
+        op = operator.from_scf(state, radial=self.radial, comm=self.comm, **options)
+        if self.gamma and op.symmetry is not None:
+            point.info.update(lr_operations=len(op.symmetry.operations),
+                              lr_spin_swaps=sum(o.flip for o in op.symmetry.operations),
+                              lr_blocks=int(np.count_nonzero(op.symmetry.multiplicities)))
         c = state["coefficients"]
         c = (c.real if self.gamma else c).copy()
         if op.space.unrestricted and c.ndim == 3:

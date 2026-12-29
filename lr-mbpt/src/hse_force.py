@@ -7,7 +7,7 @@ import numpy as np
 from linalg.parallel import get_comm
 from ri.options import add_low_rank_argument
 from xc import HSE_SIGMA_FLOOR, gga_potential, gga_response, gga_third_response, hse_coefficients
-from lr.hybrid_tda import load_case
+from lr.gamma_force import load_case
 from lr.gamma_response import prepare
 from lr.solvers import SOLVERS
 

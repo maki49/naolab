@@ -30,8 +30,11 @@ def band_sewing(operations, partner, kpoints, coeff, overlap, energies, occ, vir
         def sew(bands):
             blocks = []
             for k, target in enumerate(dst):
+                source, metric = coeff[k, :, bands], overlap[k]
+                if op.anti:
+                    source, metric = source.conj(), metric.conj()
                 result = project_sewing_matrix(
-                    coeff[k, :, bands], coeff[target, :, bands], ao[k], overlap[k], overlap[target],
+                    source, coeff[target, :, bands], ao[k], metric, overlap[target],
                     orthonormalize_basis=False, atol=atol)
                 b = result.matrix
                 delta = energies[target, bands, None] - energies[k, None, bands]
@@ -82,6 +85,8 @@ class PairSymmetry:
     def transform(self, index, vectors):
         """U_g X in the original KS gauge. Columns are independent probes."""
         x = vectors.T.reshape(-1, *self.shape)
+        if self.operations[index].anti:
+            x = x.conj()
         out = np.empty(x.shape, complex)
         out[:, self.operations[index].targets] = (
             self.holes[index] @ x @ self.electrons[index].swapaxes(-1, -2))

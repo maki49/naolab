@@ -6,10 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from abacus_io import (cell_geometry, read_charge_mesh,
-                       read_gamma_wavefunctions, read_input, read_stru, read_upf_header)
 from linalg.parallel import get_comm
-from lr.gamma_force import GammaOrbitals
+from lr.gamma_force import load_case
 from lr.gamma_response import prepare
 from lr.solvers import SOLVERS
 
@@ -32,37 +30,6 @@ class ForceResult:
     @property
     def total_force(self):
         return self.ground_force + self.excitation_force
-
-
-def load_case(repo, work):
-    inp = read_input(work / 'INPUT')
-    out = work / ('OUT.' + inp.get('suffix', 'ABACUS'))
-    fields = read_input(out / 'INPUT.info')
-    if (fields['gamma_only'], fields['nspin'], fields['dft_functional'].lower()) != ('1', '1', 'lda'):
-        raise ValueError('Expected a Gamma closed-shell LDA calculation')
-    ks = fields['esolver_type'].lower() == 'ksdft'
-    if not ks and (fields['lr_target_spin'], fields['xc_kernel'], fields['bse_tda']) != ('singlet', 'lda', 'tda'):
-        raise ValueError('Expected a singlet LDA TDA calculation')
-    stru = read_stru(work / 'STRU')
-    if stru['coord_type'] != 'Cartesian':
-        raise ValueError('This driver expects Cartesian positions in units of LATTICE_CONSTANT')
-    orbital_dir = work / inp['orbital_dir'] if 'orbital_dir' in inp else repo / 'tests/PP_ORB'
-    pp_dir = work / inp['pseudo_dir'] if 'pseudo_dir' in inp else repo / 'tests/PP_ORB'
-    orbitals = [str(orbital_dir / el['orb_file']) for el in stru['species']]
-    valence = []
-    for el in stru['species']:
-        head = read_upf_header(pp_dir / el['pp_file'])
-        if head.get('core_correction', '').upper() != 'F' or head.get('pseudo_type') != 'NC':
-            raise ValueError('This driver requires norm-conserving UPF2 potentials without NLCC')
-        valence.append(float(head['z_valence']))
-    lattice, sites, species = cell_geometry(stru)
-    mesh = read_charge_mesh((out / 'running_scf.log').read_text())
-    c, eps, occ = read_gamma_wavefunctions(out / 'wf_nao.txt')
-    projectors = [str(pp_dir / el['pp_file']) for el in stru['species']]
-    if ks:
-        fields.update(nvirt=len(eps)-np.count_nonzero(occ > 1.), nocc="-1")
-    return GammaOrbitals(lattice, sites, species, orbitals, projectors, np.array(valence)[species],
-                         mesh, c, eps, occ, fields, out=out)
 
 
 def force_components(repo, work, libxc=None, *, check_two_center=False, comm=None, distributed=False,

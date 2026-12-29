@@ -1,4 +1,6 @@
 """Real Gamma TDA and static orbital response for restricted and unrestricted references."""
+from types import SimpleNamespace
+
 import numpy as np
 from pyabacus.ModuleGint import LocalIonicPotential
 
@@ -134,7 +136,7 @@ class GammaResponse(GammaGrid):
     """Fixed geometry. All MO matrices have a leading channel axis, including singlets."""
 
     def __init__(self, g, *, nocc=None, nvirt=None, unrestricted=None, libxc=None, z_solver="iterative",
-                 check_two_center=False, symmetry_derivatives=False, **options):
+                 check_two_center=False, symmetry_derivatives=False, symmetry=False, **options):
         super().__init__(g, **options)
         self.g, self.z_solver = g, z_solver
         if self.kernel not in ("lda", "pbe", *HYBRIDS):
@@ -168,6 +170,8 @@ class GammaResponse(GammaGrid):
                                                          g.upf, g.lattice, g.sites, g.species, radial=self.radial)
         for overlap in self.domain.sum(adj(self.cr) @ s @ self.cc):
             np.testing.assert_allclose(overlap, np.eye(nb), atol=2e-7, rtol=0.)
+        if symmetry:
+            self.metric = self.domain.full_density(self.grid, s)
         if check_two_center:
             from lr.test.water_reference import check_ao_derivatives
             check_ao_derivatives(g.out, c.shape[1:], dt, dvnl, self.grid, self.distributed)
@@ -305,10 +309,17 @@ class GammaResponse(GammaGrid):
         return force
 
 
-def prepare(g, *, casida_solver="iterative", z_solver="iterative", **kwargs):
+def prepare(g, *, casida_solver="iterative", z_solver="iterative", symmetry=False, **kwargs):
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
-    r = GammaResponse(g, z_solver=z_solver, **kwargs)
+    r = GammaResponse(g, z_solver=z_solver, symmetry=symmetry, **kwargs)
     op = GammaForce(r.gaps, r.tda, r.evaluate, r.ground_force, r.comm, r.distributed, casida_solver)
     op.space = r.space
+    if symmetry:
+        from lr.magnetic import MagneticSymmetry
+        op.g = SimpleNamespace(lattice=g.lattice, sites=g.sites, species=g.species, mesh=g.mesh,
+                               basis=r.basis, comm=r.comm, k=np.zeros((1, 3)), weights=np.ones(1),
+                               s=r.metric[None], c=r.c[:, None], e=r.e[:, None],
+                               initial_moments=g.initial_moments, symmetry_tol=g.symmetry_tol)
+        op.symmetry = MagneticSymmetry(op.g, r.space, np.zeros(3), np.array([0]))
     return op

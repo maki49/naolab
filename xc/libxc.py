@@ -203,15 +203,25 @@ def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., f
     return tuple((1-alpha)*left + right for left, right in zip(x, c))
 
 
+def lr_sigma_floor(name):
+    """Regularize HSE06 and roundoff at stationary points of LC-wPBE (Libxc 478)."""
+    if name == "hse":
+        return HSE_SIGMA_FLOOR
+    if name in ("rsh", "lc_wpbe"):
+        return 1.e-20
+    return 0.
+
+
 def scalar_gga(rho, sigma, functional, libxc=None, *, order=2, ground=False):
     """Scalar vxc/fxc/kxc and d(sigma_eff)/d(sigma) for the same local model.
 
-    PBE ground and response share the low-gradient switch. Screened LR uses
+    PBE ground and response share the low-gradient switch. HSE06 LR uses
     the ABACUS floor only in the argument to Libxc, preserving explicit gradients.
     """
     if isinstance(functional, Hybrid) and functional.name != "pbe0":
-        mask = sigma > HSE_SIGMA_FLOOR
-        s = sigma if ground else np.maximum(sigma, HSE_SIGMA_FLOOR)
+        floor = 0. if ground else lr_sigma_floor(functional.name)
+        mask = sigma > floor if floor else True
+        s = np.maximum(sigma, floor) if floor else sigma
         # Some LRC PBE models have divergent KXC below the SCF density cutoff.
         # Use the same vacuum domain for all their response orders.
         cutoff = 1e-14 if functional.name == "hse" and order > 1 else 1e-10

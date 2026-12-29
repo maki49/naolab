@@ -39,6 +39,10 @@ class SCFBands:
         self.width = float(np.asarray(state["smearing_sigma_Ry"]).item()) if "smearing_sigma_Ry" in state else 0.
         self.fermi = np.asarray(state["fermi_Ry"], dtype=float) if "fermi_Ry" in state else None
         self.nupdown = float(np.asarray(state["nupdown"]).item()) if "nupdown" in state else 0.
+        self.initial_moments = np.asarray(state.get("initial_moments", np.zeros(len(self.sites))), float)
+        self.symmetry_tol = float(state.get("symmetry_tol", 1.e-6))
+        if self.initial_moments.shape != (len(self.sites),) or not np.isfinite(self.initial_moments).all():
+            raise ValueError("Expected one initial collinear magnetic moment per site")
         leading = (2,) if ns == 2 else ()
         bands = leading + (len(self.k),)
         coefficients = bands + ((2,) if ns == 4 else ())

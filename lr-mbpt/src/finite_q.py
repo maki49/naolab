@@ -58,6 +58,8 @@ class FiniteQTDA:
     @classmethod
     def from_scf(cls, state, q, *, comm=None, **kwargs):
         if isinstance(state, (str, Path)):
+            if Path(state).is_dir():
+                return cls(PeriodicOrbitals(state, comm=comm), q, **kwargs)
             with np.load(state, allow_pickle=False) as arrays:
                 return cls.from_scf(arrays, q, comm=comm, **kwargs)
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
@@ -120,6 +122,8 @@ class FiniteQTDA:
                                            defaults.get("nvirt") if nvirt is None else nvirt)
         self.gaps = self.space.gaps(g.e, self.partner)
         if self.space.unrestricted:
+            if self.integrals.enabled or self.exx_symmetry:
+                raise ValueError("Collinear LR uses primitive integrals. Use solve(symmetry=True) for magnetic blocks")
             self.spin_blocks = self.space.blocks
             if self.alpha:
                 self.exchange = g.exchange
@@ -189,7 +193,10 @@ class FiniteQTDA:
 
     @cached_property
     def symmetry(self):
-        """Compute the scalar finite-Q sewings and small irreps once, in memory."""
+        """Compute the finite-Q sewings and small irreps once, in memory."""
+        if self.spin_blocks:
+            from lr.magnetic import MagneticSymmetry
+            return MagneticSymmetry(self.g, self.space, self.q, self.partner)
         from lr.symmetry import TransitionSymmetry
         return TransitionSymmetry(self)
 
@@ -200,6 +207,9 @@ class FiniteQTDA:
 
     def irrep(self, label):
         """One matrix-free block in the ordering of symmetry.irreps."""
+        if self.spin_blocks:
+            from lr.magnetic import MagneticBlock
+            return MagneticBlock(self, label)
         from lr.irrep import IrrepBlock
         return IrrepBlock(self, label)
 
@@ -286,7 +296,8 @@ class FiniteQTDA:
         """
         if symmetry or irreps is not None or self.integrals.enabled:
             from lr.irrep import solve_irreps
-            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver, adaptive=adaptive))
+            return TDARoots(self, *solve_irreps(self, irreps, nroots, tol, solver, adaptive=adaptive,
+                                                 initial_guess=initial_guess))
         n = self.gaps.size
         count = min(n, 6) if nroots is None else index(nroots)
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
@@ -298,7 +309,7 @@ class FiniteQTDA:
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("case", type=Path, help="Scalar ABACUS SCF directory or naolab SCF NPZ")
+    cli.add_argument("case", type=Path, help="Collinear ABACUS SCF directory or naolab SCF NPZ")
     cli.add_argument("--q", type=reduced_coordinate, nargs=3, required=True, metavar=("Q1", "Q2", "Q3"))
     cli.add_argument("--kernel", choices=KERNELS)
     cli.add_argument("--unrestricted", action="store_true", default=None)

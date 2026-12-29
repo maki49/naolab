@@ -363,6 +363,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
                 lattice=g.lattice, sites=g.sites, converged=converged, iterations=iteration,
                 residual=residual, residuals=np.asarray(residuals), energies_Ry=np.asarray(energies))
     result.update(g.lr_defaults)
+    if g.nspin == 2:
+        result.update(initial_moments=g.initial[0]-g.initial[1], symmetry_tol=symmetry_tol)
     if sym:
         result.update(symmetry=g.symmetry, symmetry_operations=len(sym.ops),
                       irreducible_indices=sym.reps, irreducible_weights=sym.star_weights,

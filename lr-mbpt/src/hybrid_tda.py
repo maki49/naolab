@@ -1,4 +1,4 @@
-"""Closed-shell real Gamma TDA with RI exchange and a Libxc HSE06 response."""
+"""Real Gamma grid, RI exchange and the closed-shell TDA comparison driver."""
 
 import argparse
 from pathlib import Path
@@ -6,8 +6,7 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
-                       read_input, read_stru, read_upf_header, require_core_free_pseudo)
+from abacus_io import load_orbitals
 from ao import density as ao_density, vlocal
 from ao.domain import GammaGridDomain
 from linalg import hermitian_eigenpairs
@@ -17,47 +16,9 @@ from ri.options import add_low_rank_argument, check_mode, ri_options
 from xc import gga_response
 from xc.hybrids import HYBRIDS, hybrid
 from xc.libxc import scalar_gga
-from lr.gamma_force import GammaOrbitals
+from lr.gamma_force import load_case
 from lr.gamma_exchange import GammaExchange, transition_field
 from lr.solvers import SOLVERS, casida_roots
-
-
-def load_case(repo, work):
-    suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
-    out = work / f"OUT.{suffix}"
-    inp = read_input(out / "INPUT.info")
-    kernel = inp["dft_functional"].lower()
-    ks = inp["esolver_type"].lower() == "ksdft"
-    ns = int(inp["nspin"])
-    if kernel not in ("lda", "pbe", *HYBRIDS) or inp["gamma_only"] != "1" or ns not in (1, 2):
-        raise ValueError("Expected real collinear Gamma-point orbitals")
-    restricted = ns == 1 and inp.get("lr_unrestricted", "0") == "0"
-    if not ks and (inp["xc_kernel"].lower() != kernel or inp["bse_tda"] != "tda"
-                   or (restricted and inp["lr_target_spin"] != "singlet")):
-        raise ValueError("Expected a matched spin-conserving TDA kernel")
-    structure = read_stru(work / "STRU")
-    lattice, positions, species = cell_geometry(structure)
-    elements = structure["species"]
-    auxiliary = tuple(work / el["abfs_file"] for el in elements if "abfs_file" in el)
-    upf = [str(work / inp.get("pseudo_dir", ".") / el["pp_file"]) for el in elements]
-    for path in upf:
-        require_core_free_pseudo(path)
-    charges = np.array([float(read_upf_header(path)["z_valence"]) for path in upf])[species]
-    orbital_dir = work / inp.get("orbital_dir", (repo / "tests/PP_ORB").resolve())
-    orbitals = [str(orbital_dir / el["orb_file"]) for el in elements]
-    log = (out / "running_scf.log").read_text()
-    if "#SCF IS CONVERGED#" not in log:
-        raise ValueError("A converged ground state is required")
-    mesh = read_charge_mesh(log)
-    if ns == 1:
-        c, e, occ = read_gamma_wavefunctions(out / "wf_nao.txt")
-    else:
-        channels = [read_gamma_wavefunctions(out / f"wfs{s}_nao.txt") for s in (1, 2)]
-        c, e, occ = map(np.stack, zip(*channels))
-    if ks:
-        inp.pop("nocc", None)
-        inp.pop("nvirt", None)
-    return GammaOrbitals(lattice, positions, species, orbitals, upf, charges, mesh, c, e, occ, inp, auxiliary, out)
 
 
 class GammaGrid:
