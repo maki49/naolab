@@ -4,8 +4,7 @@ from functools import cached_property
 import numpy as np
 
 from ao import BlochIntegrals, PeriodicGrid
-from ao.two_center import bloch_block
-from periodic.images import image_phases
+from ao.two_center import cross_integrals
 from periodic.mesh import k_partners, same_q
 from .phonons import project_vertices
 
@@ -48,23 +47,7 @@ def pulay_modes(ground, response):
 
 
 def _integrals(sc, bra_sites, ket_sites, tables, atoms):
-    """AO columns on selected ket centres, with independently movable bra and ket."""
-    t = sc.g.tables
-    offsets = np.cumsum([0]+[len(t.orbitals[it]) for it in sc.species])
-    cols = np.concatenate([np.arange(offsets[j], offsets[j+1]) for j in atoms])
-    out = np.empty((len(tables), len(sc.super_k), offsets[-1], len(cols)), complex)
-    start = 0
-    for j in atoms:
-        jt = sc.species[j]
-        stop = start+len(t.orbitals[jt])
-        for i, it in enumerate(sc.species):
-            reach = t.basis.rcut_max(it)+t.basis.rcut_max(jt)
-            r, phase = image_phases(sc.lattice, ket_sites[j]-bra_sites[i], reach, sc.super_k)
-            for data, table in zip(out, tables):
-                block, _ = bloch_block(table, t.orbitals[it], t.orbitals[jt], r, phase, gradients=False)
-                data[:, offsets[i]:offsets[i+1], start:stop] = block
-        start = stop
-    return cols, out
+    return cross_integrals(sc.g.tables, sc.lattice, bra_sites, ket_sites, sc.species, sc.super_k, tables, atoms)
 
 
 def cross_overlap(sc, sites, atoms):

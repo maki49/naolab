@@ -44,6 +44,17 @@ class AnalyticForce(unittest.TestCase):
             np.testing.assert_allclose(saved.excitation_forces(x[0]).forces[0], f.forces[0], atol=1e-10)
         self.check_difference(g, f.forces[0] + state["forces_Ry_per_bohr"], .0005, 4.e-6)
 
+    def test_hse(self):
+        require_kxc()
+        g = read_system(ROOT/"relax/examples/water-hse")
+        state = run_scf(g, forces=True, libxc=LIBXC)
+        op = GammaForce.from_scf(state, nvirt=2, libxc=LIBXC)
+        roots = op.solve(2)
+        np.testing.assert_allclose(roots.energies_ry, [.64448205, .79136266], atol=2e-8, rtol=0.)
+        f = op.excitation_forces(roots.amplitudes[0])
+        self.assertLess(f.z_residuals.max(), 1e-10)
+        self.check_difference(g, f.forces[0]+state["forces_Ry_per_bohr"], 1e-5, 5e-6)
+
     def check_difference(self, g, expected, step, tol):
         def energy(dx):
             moved = g.sites.copy()

@@ -34,9 +34,13 @@ def optimize(surface, *, optimizer="bfgs", fmax=.03, steps=100, maxstep=.1, traj
         return RelaxResult(atoms, converged, opt.nsteps, history)
 
 
-def run_relax(case, *, optimizer="bfgs", fmax=.03, steps=100, maxstep=.1, trajectory=None,
+def run_relax(case, *, target=None, optimizer="bfgs", fmax=.03, steps=100, maxstep=.1, trajectory=None,
               logfile=None, **scf):
-    surface = DFTSurface(case, **scf)
+    if target is None:
+        surface = DFTSurface(case, **scf)
+    else:
+        from .excited import LRSurface
+        surface = LRSurface(case, target=target, **scf)
     try:
         return optimize(surface, optimizer=optimizer, fmax=fmax, steps=steps, maxstep=maxstep,
                         trajectory=trajectory, logfile=logfile)

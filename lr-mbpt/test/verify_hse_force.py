@@ -91,7 +91,7 @@ def check(base, result, step, fd_atol):
         compare(label, result.excitation_terms[name], native_tables(log, label, nat), 4e-6)
     native_ground, = native_tables(log, 'Ground State FORCE (eV/Angstrom)', nat)
     from lr.test.water_reference import native_excitation_forces
-    native = native_excitation_forces(log, nroot, nat)
+    native = native_excitation_forces(log, nroots, nat)
     compare('Excitation-energy force vs native', result.excitation_force, native, 4e-6)
     compare('Total force vs native', result.total_force, native+native_ground, 5e-6)
     excitation_fd = np.empty_like(native)

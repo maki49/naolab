@@ -77,24 +77,32 @@ class GammaForce:
             inp = read_input(work/"INPUT")
             out = work/("OUT."+inp.get("suffix", "ABACUS"))
             kernel = read_input(out/"INPUT.info")["dft_functional"].lower()
-            if kernel == "lda":
-                from lr.lda_force import load_case, prepare
-                return prepare(load_case(work, work), **options)
-            raise ValueError("Expected LDA orbitals for analytic Gamma forces")
-        if isinstance(state, (str, Path)):
+            if kernel == "hse":
+                from lr.hybrid_tda import load_case
+            elif kernel == "lda":
+                from lr.lda_force import load_case
+            else:
+                raise ValueError("Expected LDA or HSE for analytic Gamma forces")
+            bands = load_case(work, work)
+        elif isinstance(state, (str, Path)):
             with np.load(state, allow_pickle=False) as saved:
                 return cls.from_scf(saved, **options)
-        bands = gamma_bands(state)
-        if bands.fields["dft_functional"] == "lda":
-            from lr.lda_force import prepare
         else:
-            raise ValueError("Expected LDA orbitals for analytic Gamma forces")
+            bands = gamma_bands(state)
+        kernel = bands.fields["dft_functional"].lower()
+        if kernel == "lda":
+            from lr.lda_force import prepare
+        elif kernel == "hse":
+            from lr.hse_force import prepare
+        else:
+            raise ValueError("Expected LDA or HSE for analytic Gamma forces")
         return prepare(bands, **options)
 
-    def solve(self, nroots, *, tol=1e-12, previous=None):
+    def solve(self, nroots, *, tol=1e-12, initial_guess=None):
         """Return TDAEigenpairs with amplitudes in (root, occupied, active virtual) order."""
         values, x, errors = casida_roots(self.tda, self.gaps, nroots, tol, comm=self.comm,
-                                         independent=not self.distributed, solver=self.solver, previous=previous)
+                                         independent=not self.distributed, solver=self.solver,
+                                         initial_guess=initial_guess)
         return TDAEigenpairs(self, values, x, errors)
 
     def excitation_forces(self, amplitudes):

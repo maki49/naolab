@@ -18,6 +18,7 @@ class Point:
     density: np.ndarray
     symmetry: IonicSymmetry | None
     info: dict = field(default_factory=dict)
+    reference: object = None
 
 
 def density_fields(state):

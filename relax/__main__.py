@@ -14,7 +14,14 @@ def main():
     parser.add_argument("--symmetry", choices=(-1, 0, 1), type=int)
     parser.add_argument("--trajectory", default="relax.traj")
     parser.add_argument("--libxc")
-    result = run_relax(**vars(parser.parse_args()), logfile="-")
+    parser.add_argument("--target", type=int, help="Initial zero-based singlet TDA root")
+    parser.add_argument("--nroots", type=int)
+    parser.add_argument("--nvirt", type=int)
+    parser.add_argument("--lr-tol", type=float)
+    args = {k: v for k, v in vars(parser.parse_args()).items() if v is not None}
+    if "target" not in args and {"nroots", "nvirt", "lr_tol"} & args.keys():
+        parser.error("LR options require --target")
+    result = run_relax(**args, logfile="-")
     if not result.converged:
         raise SystemExit(1)
 

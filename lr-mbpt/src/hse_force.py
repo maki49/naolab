@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from abacus_io import load_orbitals, read_gamma_wavefunctions, read_stru, read_upf_header
+from abacus_io import load_orbitals, read_upf_header
 from ao import density as ao_density
 from ao.domain import grid_derivatives
 from linalg.parallel import get_comm, map_tasks, root_call
@@ -13,9 +13,9 @@ from ri.options import add_low_rank_argument
 from xc import HSE_SIGMA_FLOOR, gga_potential, gga_response, gga_third_response, hse_coefficients
 from lr.force_symmetry import GammaDerivatives
 from lr.gamma_exchange import transition_field
-from lr.hybrid_tda import WaterTDA
-from lr.lda_force import BOHR_ANG, RY_EV, ForceResult
-from lr.solvers import SOLVERS, casida_roots, solve_z
+from lr.hybrid_tda import WaterTDA, load_case
+from lr.gamma_force import GammaForce
+from lr.solvers import SOLVERS, solve_z
 
 
 class SemilocalForce:
@@ -55,40 +55,43 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
                      exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative",
                      low_rank_exchange="off", symmetry_derivatives=False):
     """Return ground, excitation-energy and total forces in eV/Å; ground-state force is unshifted."""
+    op = prepare(load_case(repo, work), libxc=libxc, nvirt=nvirt, device=device, comm=comm,
+                 distributed=distributed, exchange_device=exchange_device, exchange_backend=exchange_backend,
+                 casida_solver=casida_solver, z_solver=z_solver, low_rank_exchange=low_rank_exchange,
+                 symmetry_derivatives=symmetry_derivatives)
+    return op.legacy_result(nroots)
+
+
+def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=False, radial=None,
+            exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative",
+            low_rank_exchange="off", symmetry_derivatives=False):
     from pyabacus.ModuleGint import LocalIonicPotential
 
     if casida_solver not in SOLVERS or z_solver not in SOLVERS:
         raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
-    system = WaterTDA(repo, work, libxc, nvirt=nvirt, device=device, comm=comm, distributed=distributed,
+    system = WaterTDA.from_orbitals(g, libxc, nvirt=nvirt, device=device, comm=comm,
+                      distributed=distributed, radial=radial,
                       exchange_device=exchange_device, exchange_backend=exchange_backend,
                       low_rank_exchange=low_rank_exchange)
     comm = system.comm
     if system.kernel != 'hse':
         raise ValueError('An HSE06 closed-shell Gamma ground state is required')
-    if int(system.input['nbspline']) > 0:
+    if int(system.input.get('nbspline', -1)) > 0:
         raise ValueError('HSE local ionic forces currently require exact structure factors (nbspline=-1)')
     grid = system.grid
-    c, eps, occ = read_gamma_wavefunctions(system.out/'wf_nao.txt')
+    c, eps, occ = g.c, g.e, g.occ
     no, nactive = system.gaps.shape
     nmo = len(eps)
     nv = nmo-no
     if c.shape != (grid.nao, grid.nao):
         raise ValueError('The Z response requires all KS orbitals (nbands=nao)')
-    if not 0 < nroots <= no*nactive:
-        raise ValueError('Specify 1 <= nroots <= the number of active transitions')
-    stru = read_stru(work / 'STRU')
-    upf = [str(work / system.input['pseudo_dir'] / s['pp_file']) for s in stru['species']]
-    charges = []
-    for path in upf:
-        head = read_upf_header(path)
-        if head.get('pseudo_type') != 'NC':
-            raise ValueError('The reference force supports norm-conserving, core-free UPF2 files')
-        charges.append(float(head['z_valence']))
-
+    upf, charges = g.upf, g.charges
+    if any(read_upf_header(path).get("pseudo_type") != "NC" for path in upf):
+        raise ValueError("HSE forces require norm-conserving pseudopotentials")
     domain = system.domain
     basis = load_orbitals(system.orbital_files)
     overlap, ds, dt, dvnl, offsets = grid_derivatives(
-        comm, distributed, grid, basis, upf, system.lattice, system.positions, system.species)
+        comm, distributed, grid, basis, upf, system.lattice, system.positions, system.species, radial=radial)
     cr, cc = domain.ao_axes(grid, c)
     np.testing.assert_allclose(domain.sum(cr.T @ overlap @ cc), np.eye(nmo), atol=2e-7, rtol=0.)
     dcore = dt+dvnl
@@ -155,11 +158,8 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
         del columns
         hessian[np.diag_indices_from(hessian)] += gaps
         np.testing.assert_allclose(hessian, hessian.T, atol=3e-8, rtol=0.)
-    roots, vectors, _ = casida_roots(tda, system.gaps, nroots, 1e-12, comm=comm,
-                                      independent=not distributed, solver=casida_solver)
 
-    def excited_state(root):
-        vector = vectors[:, root]
+    def excited_state(vector):
         x = np.zeros((no, nv))
         x[:, :nactive] = vector.reshape(no, nactive)
         p = np.zeros((nmo, nmo))
@@ -213,17 +213,12 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
         return residual, terms
 
     def ground_force():
-        ewald = ion_force(system.lattice, system.positions, np.array(charges)[system.species])
+        ewald = ion_force(system.lattice, system.positions, charges)
         (operations,), (moving,) = derivatives.forces([(vgs, gs_dm)])
         force = frozen_force(gs_dm, rho_raw) + moving + ewald
         return force + (domain.sum(np.einsum('axij,ij->ax', ds, (cr*(eps*occ))@cc.T)) + alpha/4*exchange_force(gs_dm, gs_dm, operations))
 
-    states = ([excited_state(i) for i in range(nroots)] if distributed else map_tasks(comm, nroots, excited_state))
-    ground = ground_force() if distributed else root_call(comm, ground_force)
-    unit = RY_EV/BOHR_ANG
-    terms = {name: unit*np.stack([forces[name] for _, forces in states]) for name in states[0][1]}
-    residuals = np.array([r for r, _ in states])
-    return ForceResult(roots, terms, ground*unit, residuals)
+    return GammaForce(system.gaps, tda, excited_state, ground_force, comm, distributed, casida_solver)
 
 
 if __name__ == '__main__':

@@ -9,4 +9,7 @@ def __getattr__(name):
     if name == "NaolabCalculator":
         from .src.calculator import NaolabCalculator
         return NaolabCalculator
+    if name == "LRSurface":
+        from .src.excited import LRSurface
+        return LRSurface
     raise AttributeError(name)

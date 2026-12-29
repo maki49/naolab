@@ -66,6 +66,8 @@ def _expanded_guess(gaps, width, previous):
     guess = casida_guess(gaps, width)
     if previous is None:
         return guess
+    if previous.shape[1] == width:
+        return previous.copy()
     # A converged vector can coincide with any of the coordinate seeds. After
     # projection at least width - previous.shape[1] independent columns remain.
     projected = guess - previous @ (previous.conj().T @ guess)
@@ -74,7 +76,7 @@ def _expanded_guess(gaps, width, previous):
 
 
 def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False, dtype=float,
-                 solver="iterative", previous=None, trial_limit=None):
+                 solver="iterative", previous=None, trial_limit=None, initial_guess=None):
     """Solve the TDA block by operator iteration or explicit Hermitian diagonalization."""
     if solver not in SOLVERS:
         raise ValueError(f"Unknown Casida solver {solver!r}")
@@ -85,6 +87,16 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
         raise ValueError("Root count outside the transition space")
     if previous is not None and (previous.ndim != 2 or previous.shape[0] != n or previous.shape[1] >= k):
         raise ValueError("Expected fewer previous Ritz vectors than requested roots")
+    if initial_guess is not None:
+        if (previous is not None or initial_guess.ndim != 2 or initial_guess.shape[0] != n
+                or not np.isfinite(initial_guess).all()):
+            raise ValueError("Expected projected trial amplitudes in the current transition space")
+        # Projection losses are physical diagnostics. Orthonormalize only a
+        # private copy used for the eigensolver, dropping lost directions.
+        basis, r, _ = qr(initial_guess, mode="economic", pivoting=True)
+        rank = np.count_nonzero(abs(np.diag(r)) > 1.e-10)
+        if rank:
+            previous = basis[:, :min(k, rank)]
     independent = independent and comm is not None and comm.size > 1
 
     def solve(op):
@@ -94,6 +106,8 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
         def lanczos():
             # A single band-pair seed can miss whole symmetry sectors.
             v0 = np.random.default_rng(0).standard_normal(n)
+            if previous is not None:
+                v0 = previous.sum(axis=1) + 1.e-3*v0/np.sqrt(n)
             return hermitian_eigenpairs(op, k, method="eigsh", initial_guess=v0, tol=tol)
 
         if n < 5*k:

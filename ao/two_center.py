@@ -153,6 +153,33 @@ def _ao_blocks(basis, lattice, sites, species, kpoints, channels, slices, *, ran
             yield slices[i], slices[j], (bra, ket, r, phase)
 
 
+def cross_integrals(t, lattice, bra_sites, ket_sites, species, kpoints, tables, atoms):
+    """AO columns on selected ket centres, with independently movable bra and ket."""
+    atoms = tuple(atoms)
+    offsets = np.cumsum([0]+[len(t.orbitals[it]) for it in species])
+    cols = np.concatenate([np.arange(offsets[j], offsets[j+1]) for j in atoms])
+    out = np.empty((len(tables), len(kpoints), offsets[-1], len(cols)), complex)
+    start = 0
+    for j in atoms:
+        jt = species[j]
+        stop = start+len(t.orbitals[jt])
+        for i, it in enumerate(species):
+            reach = t.basis.rcut_max(it)+t.basis.rcut_max(jt)
+            r, phase = image_phases(lattice, ket_sites[j]-bra_sites[i], reach, kpoints)
+            for data, table in zip(out, tables):
+                block, _ = bloch_block(table, t.orbitals[it], t.orbitals[jt], r, phase, gradients=False)
+                data[:, offsets[i]:offsets[i+1], start:stop] = block
+        start = stop
+    return cols, out
+
+
+def cross_overlap(tables, lattice, bra_sites, ket_sites, species, kpoints):
+    """Ordered <AO(old)|AO(new)> at each k, without same-geometry symmetrization."""
+    _, (s,) = cross_integrals(tables, lattice, bra_sites, ket_sites, species, kpoints,
+                             [tables.s], range(len(species)))
+    return s
+
+
 def overlap_matrices(basis, lattice, sites, species, kpoints, *, ket_center_derivative=False, hessians=False):
     """Return S(k), optionally paired with <mu,k|d/d(tau_nu) nu,k> of shape (nk,3,nao,nao).
 

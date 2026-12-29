@@ -10,7 +10,7 @@
 
 ## 从 SCF 到指定振幅的解析力
 
-实 Γ 闭壳层单重态 LDA 要求无 NLCC、全带基态和启用 KXC 的 Libxc。以下三个操作可以独立调用。活性窗口只限制 TDA，Z 方程始终使用全带。
+实 Γ 闭壳层单重态 LDA 或 HSE 要求无 NLCC、全带基态和启用 KXC 的 Libxc。以下三个操作可以独立调用。活性窗口只限制 TDA，Z 方程始终使用全带。
 
 ```python
 from dft import run_scf
