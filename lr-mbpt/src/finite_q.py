@@ -88,8 +88,6 @@ class FiniteQTDA:
             raise ValueError(f"Select a response kernel from {KERNELS}")
         if self.kernel in HYBRIDS and g.functional != self.kernel:
             raise ValueError("Use a matched hybrid ground state for exact exchange")
-        if self.kernel in HYBRIDS and getattr(g, "nspin", 1) == 2:
-            raise ValueError("Hybrid LR currently requires a closed shell")
         if exx_symmetry not in (False, True, "auto", "partners"):
             raise ValueError("Choose a boolean, 'auto' or 'partners' for exx_symmetry")
         self.integrals = Integrals(grid=symmetry_grid, exchange=symmetry_exchange, memory_mib=symmetry_memory_mib)
@@ -110,13 +108,16 @@ class FiniteQTDA:
         self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
         self.fx = self.gga = self.exchange = self.xc = None
         self.spin_blocks = []
-        if hasattr(g, "spin_density") and self.kernel in ("lda", "pbe"):
+        spin = getattr(g, "nspin", 1) == 2
+        if hasattr(g, "spin_density") and (self.kernel in ("lda", "pbe")
+                                          or spin and self.kernel in HYBRIDS and self.kernel != "hf"):
             gamma = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=g.domain)
             rho = g.spin_density
             if g.nlcc:
                 core = CoreCharge(gamma, abs(np.linalg.det(g.lattice)), g.upf, g.input["pseudo_rcut"])
                 rho = rho + core.density(g.sites, g.species)/g.nspin
-            self.xc = LocalXC(rho, gamma, self.kernel, libxc, response=True, alpha=self.alpha)
+            model = hybrid(self.kernel, inp) if self.kernel in HYBRIDS else self.kernel
+            self.xc = LocalXC(rho, gamma, model, libxc, response=True, alpha=self.alpha)
 
         defaults = inp if native_lr or hasattr(g, "spin_density") else {}
         self.space = TransitionSpace.build(g.no, g.e.shape[-1], len(g.k),
@@ -125,6 +126,8 @@ class FiniteQTDA:
         self.gaps = self.space.gaps(g.e, self.partner)
         if self.space.unrestricted:
             self.spin_blocks = self.space.blocks
+            if self.alpha:
+                self.exchange = g.exchange
             return
         _, _, self.occ, self.virt, _ = self.space.blocks[0]
         if self.xc is None and self.kernel in ("lda", "pbe", "pbe0", "hse", *RSH):
@@ -205,10 +208,14 @@ class FiniteQTDA:
         from lr.irrep import IrrepBlock
         return IrrepBlock(self, label)
 
-    def _exchange_action(self, x):
+    def _exchange_action(self, x, block=None):
+        if block is None:
+            occ, virt, spin = self.occ, self.virt, None
+        else:
+            occ, virt, spin = block.occ, block.virt, block.spin
         if self.low_rank:
-            return self.exchange.low_rank(x, self.partner, self.occ, self.virt, self.integrals.limit)
-        return self.exchange.apply(x, self.partner, self.occ, self.virt)
+            return self.exchange.low_rank(x, self.partner, occ, virt, self.integrals.limit, spin)
+        return self.exchange.apply(x, self.partner, occ, virt, spin)
 
     def _reduced_exchange(self, vectors, actions):
         from lr.exchange_stars import ExchangeStars
@@ -264,8 +271,11 @@ class FiniteQTDA:
         if self.spin_blocks:
             fields = self.transition_potential(x)
             local = np.empty(x.size, complex)
-            for s, sl, occ, virt, _ in self.spin_blocks:
+            for block in self.spin_blocks:
+                s, sl, occ, virt, _ = block
                 local[sl] = self._project(fields[s], occ, virt, s).ravel()
+                if self.exchange is not None:
+                    local[sl] += self.alpha*self._exchange_action(block.view(x), block).ravel()
         else:
             local = self._scalar_local(x)
             if self.exchange is not None:

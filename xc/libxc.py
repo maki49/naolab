@@ -68,8 +68,8 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
     if order not in (1, 2, 3):
         raise ValueError("Libxc derivative order must be 1, 2 or 3")
     rho = np.ascontiguousarray(rho, dtype=np.float64)
-    if polarized and (rho.shape[-1] != 2 or order > 2):
-        raise ValueError("Polarized Libxc needs two density components and order <= 2")
+    if polarized and rho.shape[-1] != 2:
+        raise ValueError("Polarized Libxc needs two density components")
     shape = rho.shape[:-1] if polarized else rho.shape
     inputs = [rho]
     family = "lda"
@@ -89,7 +89,8 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
     for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
         count = degree + 1 if sigma is not None else 1
         # Polarized Libxc packs rr=(uu,ud,dd), rs=(2 x 3) and ss=(upper triangle).
-        widths = ([2, 3] if degree == 1 else [3, 6, 6])[:count] if polarized else [1]*count
+        packed = ([2, 3], [3, 6, 6], [4, 9, 12, 10])
+        widths = packed[degree-1][:count] if polarized else [1]*count
         if energy and degree == 1:
             name = "exc_vxc"
             widths.insert(0, 1)
