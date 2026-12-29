@@ -38,6 +38,11 @@ class LRSurface(DFTSurface):
             self.response.update(exchange_backend=scf.get("exx_backend", "libri"),
                                  low_rank_exchange=scf.get("low_rank_exchange", "off"))
 
+    def settings(self):
+        return dict(super().settings(), target=self.target, nroots=self.nroots, nvirt=self.nvirt,
+                    lr_tol=self.lr_tol, degen_mode=self.degen_mode, degen_thr=self.degen_thr,
+                    response=self.response)
+
     def start_jt(self):
         """Start a fresh ASE optimization at the last accepted average geometry."""
         if self.degen_mode != "average" or self.accepted is None:

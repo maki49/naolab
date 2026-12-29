@@ -43,12 +43,19 @@ class ExcitedTest(unittest.TestCase):
     def test_periodic_average(self):
         from relax import run_relax
         require_kxc()
-        case = ROOT/"relax/examples/h2"
-        options = dict(target=0, degen_mode="average", libxc=LIBXC, steps=1, maxstep=.005)
+        from abacus_io import read_input, read_stru
+        from dft import System
+        folder = ROOT/"relax/examples/h2"
+        # Fourfold rotations in the yz plane reduce the mesh beyond time reversal.
+        k = np.indices((1, 3, 3)).reshape(3, -1).T/3.
+        case = System(inputs=read_input(folder/"INPUT"), structure=read_stru(folder/"STRU"),
+                      kpoints=(k, np.ones(len(k))), base=folder)
+        options = dict(target=0, degen_mode="average", libxc=LIBXC, steps=1, maxstep=.004)
         a = run_relax(case, symmetry=1, **options)
         b = run_relax(case, symmetry=-1, **options)
-        self.assertEqual([h["nk"] for h in a.history], [2, 2])
-        self.assertEqual([h["nk"] for h in b.history], [3, 3])
+        self.assertEqual([h["nk"] for h in a.history], [3, 3])
+        self.assertEqual([h["nk"] for h in b.history], [9, 9])
+        self.assertEqual([h["dimension"] for h in a.history], [2, 2])
         self.assertGreater(a.history[-1]["score"], .99)
         np.testing.assert_allclose(a.atoms.get_forces(), b.atoms.get_forces(), atol=1.e-8)
         self.assertAlmostEqual(a.atoms.get_potential_energy(), b.atoms.get_potential_energy(), places=9)

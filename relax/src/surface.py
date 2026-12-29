@@ -36,9 +36,13 @@ class DFTSurface:
         self.comm = get_comm(comm)
         self.mode = g.symmetry if symmetry is None else symmetry
         self.tol = symmetry_tol
+        self.initial_density = scf.pop("initial_density", None)
         self.options = scf
         self.radial = RadialTables(g)
         self.accepted = None
+
+    def settings(self):
+        return dict(symmetry=self.mode, symmetry_tol=self.tol, scf=self.options)
 
     def close(self):
         self.radial.close()
@@ -61,7 +65,7 @@ class DFTSurface:
         """Evaluate a trial without changing the reference for subsequent trials."""
         g = self.system.with_positions(sites)
         sym = self.symmetry(g)
-        initial = None if self.accepted is None else self.accepted.density
+        initial = self.initial_density if self.accepted is None else self.accepted.density
         state = run_scf(g, forces=True, comm=self.comm, symmetry=self.mode, symmetry_tol=self.tol,
                         radial=self.radial, initial_density=initial, **self.options)
         if not state["converged"]:
@@ -80,7 +84,12 @@ class DFTSurface:
         """Advance only after the optimizer has finished an ionic step."""
         if self.accepted is not None and point.symmetry is not None:
             old, new = self.accepted.symmetry.signature, point.symmetry.signature
-            if old != new and not self.comm.rank:
-                warnings.warn(f"Space group changed ({len(old)} to {len(new)} operations)",
-                              RuntimeWarning, stacklevel=2)
+            before, after = self.accepted.info, point.info
+            if not self.comm.rank:
+                if old != new:
+                    warnings.warn(f"Space group changed ({len(old)} to {len(new)} operations)",
+                                  RuntimeWarning, stacklevel=2)
+                elif any(before[k] != after[k] for k in ("operations", "nk")):
+                    warnings.warn("Mesh-compatible symmetry changed. SCF representatives were recomputed",
+                                  RuntimeWarning, stacklevel=2)
         self.accepted = point

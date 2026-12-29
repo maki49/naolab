@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 import unittest
@@ -35,7 +36,8 @@ class GroundTest(unittest.TestCase):
         sites[0, 1] += .01
         b = s.evaluate(sites)
         self.assertIs(s.accepted, a)
-        with self.assertWarnsRegex(RuntimeWarning, "Space group changed"):
+        check = self.assertWarnsRegex(RuntimeWarning, "Space group changed") if not s.comm.rank else nullcontext()
+        with check:
             s.commit(b)
         self.assertNotEqual(a.info["operations"], b.info["operations"])
 
@@ -86,6 +88,8 @@ class CalculatorTest(unittest.TestCase):
             atoms.set_positions(atoms.positions+.01)
             self.assertAlmostEqual(atoms.positions[0, 0], g.sites[0, 0]*Bohr)
             atoms.get_forces()
+            trial = calc.evaluate(atoms)
+            self.assertIsNot(trial, a)
             self.assertIs(s.accepted, a)
             self.assertEqual(evaluate.call_count, 2)
             atoms.set_cell(atoms.cell*1.01)

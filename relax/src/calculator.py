@@ -12,7 +12,8 @@ class RelaxAtoms(Atoms):
         if apply_constraint and isinstance(self.calc, NaolabCalculator):
             point = self.calc.surface.accepted
             if point is not None and point.symmetry is not None:
-                newpositions = self.positions + point.symmetry.project(newpositions-self.positions)
+                origin = point.sites*Bohr
+                newpositions = origin + point.symmetry.project(newpositions-origin)
         super().set_positions(newpositions, apply_constraint=apply_constraint)
 
     def get_forces(self, apply_constraint=True, md=False):
@@ -46,14 +47,25 @@ class NaolabCalculator(Calculator):
         super().calculate(atoms, properties, system_changes)
         self.results = {}
         self.trial = None
-        point = self.surface.evaluate(atoms.positions/Bohr)
+        self._cache(self.surface.evaluate(atoms.positions/Bohr))
+
+    def restore(self, atoms):
+        self.atoms = atoms.copy()
+        self._cache(self.surface.accepted)
+
+    def _cache(self, point):
         if not np.isfinite(point.energy) or not np.isfinite(point.forces).all():
             raise RuntimeError("Nonfinite energy or force at trial geometry")
         self.trial = point
         self.results = dict(energy=point.energy*Ry, free_energy=point.energy*Ry,
                             forces=point.forces*(Ry/Bohr))
 
-    def commit(self, atoms):
+    def evaluate(self, atoms):
+        """Return the cached electronic trial in Ry and Bohr without advancing the reference."""
         self.get_property("forces", atoms)
-        self.surface.commit(self.trial)
         return self.trial
+
+    def commit(self, atoms):
+        point = self.evaluate(atoms)
+        self.surface.commit(point)
+        return point
