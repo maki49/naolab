@@ -313,8 +313,7 @@ class GWScreening:
         return blocks
 
     def _libbse_kernels(self, iq, screened, components, *, local=False):
-        from pylri import mbpt
-
+        mbpt = _optional_mbpt()
         if not hasattr(mbpt, "bse_kernels"):
             raise RuntimeError("Rebuild pylri with PYLRI_BSE=ON for the LibBSE kernels")
         if self.spinor and not getattr(mbpt, "spinor_bse", False):
@@ -424,9 +423,9 @@ class GWScreening:
         results = {}
         components = (bool(factor), True, bool(factor) and not tda, not tda)
         mbpt = _optional_mbpt()
-        native_spin = not self.spinor or getattr(mbpt, "spinor_bse", False)
+        can_use_libbse = hasattr(mbpt, "bse_kernels") and (not self.spinor or getattr(mbpt, "spinor_bse", False))
         finite = getattr(mbpt, "finite_q", False)
-        distributed = (solver != "numpy" and native_spin and finite
+        distributed = (solver != "numpy" and can_use_libbse and finite
                        and getattr(mbpt, "distributed_bse", False))
         if solver == "elpa" and not distributed:
             raise RuntimeError("ELPA requires a compatible LibBSE build with PYLRI_BSE_ELPA=ON")
@@ -450,7 +449,7 @@ class GWScreening:
         for iq in requested:
             if iq not in pending:
                 continue
-            native = screened is not None or (native_spin and (iq == self.gamma or finite))
+            native = screened is not None or (can_use_libbse and (iq == self.gamma or finite))
             imq = self.transfer[iq, self.gamma]
             blocks = kernels(iq, native)
             opposite = kernels(imq, native) if not tda and imq != iq else None
