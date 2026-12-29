@@ -1,4 +1,4 @@
-"""Cross-geometry overlaps of spin-singlet TDA amplitudes at q=0."""
+"""Cross-geometry overlaps of spin-conserving TDA amplitudes at q=0."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,6 +15,7 @@ class Reference:
     x: np.ndarray
     group: tuple
     mixing: np.ndarray
+    windows: tuple = ()
 
 
 def project_amplitudes(old, new, overlap, x, no):
@@ -32,14 +33,24 @@ def project_amplitudes(old, new, overlap, x, no):
     return projected.reshape(x.shape[1], -1).T
 
 
-def project_reference(reference, system, c, no, radial, comm):
+def project_reference(reference, system, c, space, radial, comm):
     """Evaluate the periodic cross overlap once for all trial and reference roots."""
     def project():
         cross = cross_overlap(radial.ao, system.lattice, reference.sites, system.sites,
                               system.species, system.k)
         if not np.iscomplexobj(c) and not np.iscomplexobj(reference.coefficients):
             cross = cross.real
-        return project_amplitudes(reference.coefficients, c, cross, reference.x, no)
+        if reference.windows != space.windows or len(reference.x) != space.size:
+            raise ValueError("Spin occupations or transition windows changed during tracking")
+        def project_block(b):
+            active = slice(b.occ.start, b.virt.stop)
+            def bands(coeff):
+                channel = coeff[b.spin] if space.unrestricted else coeff
+                return channel[..., active]
+            return project_amplitudes(bands(reference.coefficients), bands(c), cross,
+                                      reference.x[b.rows], b.shape[1])
+
+        return np.concatenate([project_block(b) for b in space.blocks])
     return root_call(comm, project, buffers=True)
 
 

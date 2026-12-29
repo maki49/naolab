@@ -72,6 +72,11 @@ class TransitionSpace:
     def unrestricted(self):
         return len(self.counts) == 2
 
+    @property
+    def windows(self):
+        """Active band intervals, including their spin label and Fermi boundary."""
+        return tuple((b.spin, b.occ.start, b.occ.stop, b.virt.stop) for b in self.blocks)
+
     def gaps(self, energies, partner):
         """Energy differences in Ry from occupied k to virtual k+q."""
         e = np.asarray(energies).reshape(len(self.counts), self.nk, self.nbands)

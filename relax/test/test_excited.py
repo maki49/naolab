@@ -83,3 +83,11 @@ class ExcitedTest(unittest.TestCase):
         self.assertIsNone(surface.accepted.symmetry)
         step = result.atoms.positions-average.atoms.positions
         np.testing.assert_allclose(step/np.linalg.norm(step), a["jt_direction"], atol=1.e-10)
+
+    def test_forced_unrestricted(self):
+        from lr.test.test_gamma_models import molecule
+        from relax import run_relax
+        g = molecule("lr/examples/bse_h2", "hf", exx_c_threshold=0, exx_v_threshold=0)
+        result = run_relax(g, steps=1, target=0, nroots=2, unrestricted=True,
+                           nocc=1, nvirt=(1, 1), maxstep=.002, fmax=1.e-10)
+        self.assertGreater(result.history[1]["overlap"], .999)

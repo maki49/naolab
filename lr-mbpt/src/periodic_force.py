@@ -46,6 +46,9 @@ class PeriodicForce(TDAForce):
         self.solver, self.z_solver = casida_solver, z_solver
         self.radial = radial
         self.sector = sector = FiniteQTDA(g, np.zeros(3), nvirt=nvirt, libxc=libxc)
+        self.space = sector.space
+        if self.space.unrestricted or sector.occ.start:
+            raise ValueError("Periodic gradients require a singlet with all occupied bands")
         self.gaps, self.alpha = sector.gaps, sector.alpha
         self.gaps_full = g.e[:, None, g.no:]-g.e[:, :g.no, None]
         self.u = sector.sqrtw[:, None, None]

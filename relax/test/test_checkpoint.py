@@ -69,3 +69,17 @@ class CheckpointTest(unittest.TestCase):
         reference = run_relax(H2, steps=2, maxstep=.005, **opts)
         np.testing.assert_allclose(second.atoms.positions, reference.atoms.positions, atol=1.e-12)
         self.assertAlmostEqual(second.history[-1]["score"], reference.history[-1]["score"], places=10)
+
+    def test_open_window(self):
+        from lr.test.test_gamma_models import molecule
+        require_kxc()
+        g = molecule("dft/examples/h3", "pbe")
+        opts = dict(target=0, nroots=2, nocc=(2, 1), nvirt=1, maxstep=.002, libxc=LIBXC)
+        first = run_relax(g, steps=0, **self.files, **opts)
+        second = run_relax(g, resume=True, steps=1, **self.files, **opts)
+        self.assertEqual(first.history[0], second.history[0])
+        self.assertGreater(second.history[1]["score"], .99)
+        self.assertLess(second.history[1]["energy_eV"], first.history[0]["energy_eV"])
+        with np.load(self.path, allow_pickle=False) as saved:
+            np.testing.assert_array_equal(saved["windows"], [[0, 0, 2, 3], [1, 0, 1, 2]])
+            self.assertEqual(saved["amplitudes"].shape, (3, 2))

@@ -30,7 +30,9 @@ print(result.converged, result.atoms.positions, result.history[-1])
 
 `target` 从 0 开始，仅用于初始态。后续几何计算旧 bra 和新 ket 的跨几何重叠，在占据和活性空轨道之间分别变换，再投影上一正式步的 TDA 振幅。投影损失保留在跟踪分数中。只有送入迭代求解器的初猜会正交化。每步重求候选根，只对跟踪的根解 Z 方程。总能量为基态能量加激发能，力为基态力加激发能力。history 保留目标根、重叠、候选根数和两类残差。跟踪分数过低时应检查态是否离开所求根的范围。
 
-要求无 NLCC、全带、闭壳层单重态 LDA 或 HSE，Libxc 启用 KXC。HSE 还需安装 pylri，见 [HSE 算例](examples/water-hse)。保持整个优化过程的活性轨道窗口一致。
+实 Γ 点支持闭壳层单重态和共线开壳层，泛函包括 LDA、PBE、HF、PBE0、HSE 和 RSH。要求无 NLCC、全带和整数占据。除 HF 外需要启用 KXC 的 Libxc。杂化泛函需安装 pylri，见 [HSE 算例](examples/water-hse)。多 k 点解析力仍限闭壳层 LDA 或 HSE。
+
+`--unrestricted` 可强制从闭壳层基态使用两个自旋通道。`--nocc 2 1 --nvirt 1 1` 分别指定上下自旋的窗口，只传一个数时两自旋各取相同数目的轨道。跟踪时先对每个自旋投影前一步振幅，再用拼接后的振幅匹配整个态或简并组。若占据数或窗口变化则停止，避免误用旧参考。
 
 ## 简并组平均
 
