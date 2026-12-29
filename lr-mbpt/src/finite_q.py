@@ -39,11 +39,6 @@ class TDARoots(TDAEigenpairs):
         return np.array([np.linalg.norm(self.sector._apply_full(v) - e*v)
                          for v, e in zip(self.x.T, self.energies_ry)])
 
-    @property
-    def spin_amplitudes(self):
-        """One (root,k,occupied,empty) view per nonempty spin channel."""
-        return self.sector.space.amplitudes(self.x.T)
-
     def to_stateid(self):
         if getattr(self.sector, "spin_blocks", None):
             raise ValueError("The stateid adapter requires scalar singlet amplitudes")

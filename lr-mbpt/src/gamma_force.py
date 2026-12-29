@@ -24,7 +24,7 @@ class ExcitationForces:
 
 @dataclass
 class GammaOrbitals:
-    """Full scalar Gamma orbital space in the AO gauge of one SCF."""
+    """Full scalar or collinear Gamma orbital space in the AO gauge of one SCF."""
     lattice: np.ndarray
     sites: np.ndarray
     species: list
@@ -41,17 +41,17 @@ class GammaOrbitals:
 
     @classmethod
     def from_bands(cls, g):
-        fields = dict(nb2d=8, ecutrho=g.cutoff, pseudo_rcut=g.rcut, nocc=g.no,
-                      nvirt=g.c.shape[-1]-g.no, dft_functional=g.functional, **g.exchange)
+        fields = dict(nb2d=8, ecutrho=g.cutoff, pseudo_rcut=g.rcut, dft_functional=g.functional,
+                      **g.exchange, **g.lr_defaults)
         return cls(g.lattice, g.sites, g.species, g.orbital_files, list(map(str, g.upf)), g.charges,
-                   g.mesh, g.c[0].real, g.e[0], g.occ[0], fields, tuple(g.auxiliary))
+                   g.mesh, g.c[..., 0, :, :].real, g.e[..., 0, :], g.occ[..., 0, :], fields, tuple(g.auxiliary))
 
 
 def gamma_bands(state):
-    """Check the complete, real, closed-shell orbital space needed by Z."""
+    """Check the complete, real, collinear orbital space needed by Z."""
     bands = state if isinstance(state, SCFBands) else SCFBands(state)
-    if bands.nspin != 1 or bands.nlcc or bands.k.shape != (1, 3) or np.any(bands.k):
-        raise ValueError("Analytic Gamma forces require nspin=1, Gamma only and no NLCC")
+    if bands.nspin not in (1, 2) or bands.nlcc or bands.k.shape != (1, 3) or np.any(bands.k):
+        raise ValueError("Analytic Gamma forces require nspin=1 or 2, Gamma only and no NLCC")
     if bands.c.shape[-1] != bands.c.shape[-2]:
         raise ValueError("Z response requires all KS orbitals (nbands=nao)")
     if np.max(abs(bands.c.imag)) > 1e-10:
@@ -102,8 +102,9 @@ class GammaForce(TDAForce):
             work = Path(state)
             inp = read_input(work/"INPUT")
             out = work/("OUT."+inp.get("suffix", "ABACUS"))
-            kernel = read_input(out/"INPUT.info")["dft_functional"].lower()
-            if kernel in ("pbe", *HYBRIDS):
+            fields = read_input(out/"INPUT.info")
+            kernel = fields["dft_functional"].lower()
+            if kernel in ("pbe", *HYBRIDS) or fields["nspin"] == "2":
                 from lr.hybrid_tda import load_case
             elif kernel == "lda":
                 from lr.lda_force import load_case
@@ -115,13 +116,7 @@ class GammaForce(TDAForce):
                 return cls.from_scf(saved, **options)
         else:
             bands = gamma_bands(state)
-        kernel = bands.fields["dft_functional"].lower()
-        if kernel == "lda":
-            from lr.lda_force import prepare
-        elif kernel in ("pbe", *HYBRIDS):
-            from lr.hse_force import prepare
-        else:
-            raise ValueError("Unsupported functional for analytic Gamma forces")
+        from lr.gamma_response import prepare
         return prepare(bands, **options)
 
     def legacy_result(self, nroots):

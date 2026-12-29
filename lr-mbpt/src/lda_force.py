@@ -5,19 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from pyabacus.ModuleGint import LocalIonicPotential
 
-from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh,
+from abacus_io import (cell_geometry, read_charge_mesh,
                        read_gamma_wavefunctions, read_input, read_stru, read_upf_header)
-from ao import density as ao_density
-from periodic.ewald import ion_force
-from xc import derivatives_lda
-
-from ao.domain import GammaGridDomain, grid_derivatives
-from linalg.parallel import get_comm, map_tasks, root_call
-from lr.force_symmetry import GammaDerivatives
-from lr.gamma_force import GammaForce, GammaOrbitals
-from lr.solvers import SOLVERS, solve_z
+from linalg.parallel import get_comm
+from lr.gamma_force import GammaOrbitals
+from lr.gamma_response import prepare
+from lr.solvers import SOLVERS
 
 # Use the output units of the source calculation (source_base/constants.h).
 RY_EV = 13.605698
@@ -66,7 +60,7 @@ def load_case(repo, work):
     c, eps, occ = read_gamma_wavefunctions(out / 'wf_nao.txt')
     projectors = [str(pp_dir / el['pp_file']) for el in stru['species']]
     if ks:
-        fields.update(nvirt=len(eps)-np.count_nonzero(occ > 1.), nocc=-1)
+        fields.update(nvirt=len(eps)-np.count_nonzero(occ > 1.), nocc="-1")
     return GammaOrbitals(lattice, sites, species, orbitals, projectors, np.array(valence)[species],
                          mesh, c, eps, occ, fields, out=out)
 
@@ -78,149 +72,6 @@ def force_components(repo, work, libxc=None, *, check_two_center=False, comm=Non
     force = prepare(g, libxc=libxc, comm=comm, distributed=distributed, casida_solver=casida_solver,
                     z_solver=z_solver, symmetry_derivatives=symmetry_derivatives, check_two_center=check_two_center)
     return force.legacy_result(int(g.fields['lr_nstates']))
-
-
-def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=False, radial=None,
-            casida_solver="iterative", z_solver="iterative", symmetry_derivatives=False, check_two_center=False):
-    if casida_solver not in SOLVERS or z_solver not in SOLVERS:
-        raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
-    comm = get_comm(comm)
-    fields, c, eps, occ = g.fields, g.c, g.e, g.occ
-    lattice, sites, species, mesh = g.lattice, g.sites, g.species, g.mesh
-    geometry = lattice, sites, species, g.orbital_files
-    basis = load_orbitals(g.orbital_files)
-    domain = GammaGridDomain(mesh, comm if distributed else None)
-    grid = domain.integrator(lattice, sites, species, basis, device, block_size=int(fields["nb2d"]) or 8)
-    nocc = np.count_nonzero(occ > 1.)
-    nactive = int(fields['nvirt']) if nvirt is None else nvirt
-    if (c.shape != (grid.nao, grid.nao) or not isinstance(nactive, (int, np.integer))
-            or not 0 < nactive <= grid.nao - nocc or int(fields['nocc']) not in (-1, nocc)):
-        raise ValueError('Save all MOs with nbands=nao, use all occupied states, and select 0 < nvirt <= nao-nocc')
-    np.testing.assert_allclose(occ[:nocc], 2., rtol=0., atol=1e-9)
-    np.testing.assert_allclose(occ[nocc:], 0., rtol=0., atol=1e-9)
-    s, ds, dt, dvnl, offsets = grid_derivatives(
-        comm, distributed, grid, basis, g.upf, lattice, sites, species, radial=radial)
-    cr, cc = domain.ao_axes(grid, c)
-    np.testing.assert_allclose(domain.sum(cr.T @ s @ cc), np.eye(grid.nao), atol=2e-7, rtol=0.)
-    dcore = dt + dvnl
-    if int(fields.get('nbspline', -1)) > 0:
-        raise ValueError('LocalIonicPotential requires exact structure factors (nbspline=-1)')
-    ionic = LocalIonicPotential(lattice, sites, species, mesh, g.upf, float(fields['ecutrho']),
-                                pseudo_rcut=float(fields['pseudo_rcut']), fft=domain)
-    if check_two_center:
-        from lr.test.water_reference import check_ao_derivatives
-        check_ao_derivatives(g.out, c.shape, dt, dvnl, grid, distributed)
-    charges = g.charges
-    nmo = c.shape[1]
-    nv = nmo - nocc
-    gs_dm = (cr * occ) @ cc.T
-    derivatives = GammaDerivatives(domain, grid, offsets, gs_dm, geometry=geometry if symmetry_derivatives else None)
-    rho_dm = ao_density(grid, gs_dm, symmetric=True)
-    rho0 = rho_dm * (occ.sum() / (grid.grid_weight * domain.sum(rho_dm.sum())))
-    vxc, fxc, gxc = derivatives_lda(rho0, libxc)
-    kernel_g, _ = domain.gamma_kernels(lattice, float(fields['ecutrho']))
-
-    def hartree(rho):
-        return domain.irfftn(kernel_g * domain.rfftn(rho))
-
-    def kernel(rho):
-        return hartree(rho) + 2*fxc*rho
-
-    def mo(potential):
-        return domain.project(grid, potential, c, c)
-
-    gaps = (eps[None, nocc:] - eps[:nocc, None]).ravel()
-
-    active_pairs = np.arange(gaps.size).reshape(nocc, nv)[:, :nactive].ravel()
-    active_gaps = gaps[active_pairs].reshape(nocc, nactive)
-
-    def interaction_action(x, virtual):
-        rho = domain.orbital_density(grid, c[:, :nocc], x.reshape(nocc, -1), virtual)
-        return domain.project(grid, kernel(rho), c[:, :nocc], virtual).ravel()
-
-    def tda(x):
-        return active_gaps.ravel()*x + 2*interaction_action(x, c[:, nocc:nocc+nactive])
-
-    if z_solver == "iterative":
-        def orbital_hessian(x):
-            return gaps*x + 4*interaction_action(x, c[:, nocc:])
-    else:
-        def response_column(index):
-            i, a = divmod(index, nv)
-            pair_dm = np.outer(cr[:, i], cc[:, nocc+a])
-            return mo(kernel(ao_density(grid, pair_dm)))[:nocc, nocc:].ravel()
-
-        columns = ([response_column(i) for i in range(gaps.size)] if distributed
-                   else map_tasks(comm, gaps.size, response_column))
-        interaction = np.column_stack(columns)
-        del columns
-        np.testing.assert_allclose(interaction, interaction.T, atol=2e-11, rtol=0.)
-        if casida_solver == "direct":
-            tda = np.diag(active_gaps.ravel()) + 2*interaction[np.ix_(active_pairs, active_pairs)]
-        orbital_hessian = interaction
-        orbital_hessian *= 4
-        orbital_hessian[np.diag_indices_from(orbital_hessian)] += gaps
-    vgs = ionic.field + hartree(rho0) + 2*vxc
-
-    def excitation_terms(vector):
-        x = np.zeros((nocc, nv))
-        x[:, :nactive] = vector.reshape(nocc, nactive)
-        t = np.zeros((nmo, nmo))
-        t[:nocc, :nocc] = -x @ x.T
-        t[nocc:, nocc:] = x.T @ x
-        d = np.zeros_like(t)
-        d[:nocc, nocc:] = x/2
-        d[nocc:, :nocc] = x.T/2
-        dm_trans = cr @ d @ cc.T
-        rho_trans = ao_density(grid, dm_trans, symmetric=True)
-        b_trans = 4*kernel(rho_trans)
-        b_third = 4*gxc*rho_trans**2
-        g_trans = mo(b_trans) @ d
-
-        def orbital_gradient(t_rel):
-            kh = kernel(ao_density(grid, cr @ t_rel @ cc.T, symmetric=True))
-            gradient = 2*(eps[:, None]*t_rel + mo(kh+b_third)*occ + g_trans)
-            return gradient, kh
-
-        g, _ = orbital_gradient(t)
-        if nactive < nv:
-            # A truncated TDA root depends on rotations between kept and omitted virtuals.
-            # Their occupations coincide, so their stationarity Jacobian is diagonal.
-            active = slice(nocc, nocc+nactive)
-            exterior = slice(nocc+nactive, nmo)
-            differences = eps[None, exterior] - eps[active, None]
-            if np.min(differences) < 1e-8:
-                raise ValueError('The chosen TDA window cuts a degenerate virtual orbital manifold')
-            t[active, exterior] = (g-g.T)[active, exterior] / (2*differences)
-            t[exterior, active] = t[active, exterior].T
-            g, _ = orbital_gradient(t)
-        # Differentiate the KS constraints F_ia = 0 with respect to orbital rotations.
-        rhs = (g - g.T)[:nocc, nocc:].ravel()
-        # Replicated ranks solve different roots and must not enter a common Z collective.
-        multiplier = solve_z(orbital_hessian, rhs, gaps, comm=domain.comm, solver=z_solver)
-        t[:nocc, nocc:] = multiplier.reshape(nocc, nv)/2
-        t[nocc:, :nocc] = t[:nocc, nocc:].T
-        g, kh = orbital_gradient(t)
-        residual = np.max(abs(g-g.T))
-        dm_rel = cr @ t @ cc.T
-        directed = cr[:, :nocc] @ x @ cc[:, nocc:].T if symmetry_derivatives else None
-        _, (transition, third_derivative, moving, response) = derivatives.forces(
-            [(b_third, gs_dm), (vgs, dm_rel), (kh, gs_dm)], transition=(b_trans, dm_trans, directed))
-        core_force = ionic.force(ao_density(grid, dm_rel, symmetric=True)) - domain.sum(np.einsum('auij,ij->au', dcore, dm_rel))
-        relaxed = core_force + moving + response
-        # C' = C U with U + U^T = -C^T S' C leaves the metric multiplier below.
-        edm = cr @ ((g+g.T)/4) @ cc.T
-        overlap = domain.sum(np.einsum('auij,ij->au', ds, edm))
-        return residual, dict(transition=transition, third_derivative=third_derivative,
-                              relaxed=relaxed, overlap=overlap)
-
-    def ground_force():
-        _, (moving,) = derivatives.forces([(vgs, gs_dm)])
-        gs_force = ion_force(lattice, sites, charges) + ionic.force(rho_dm) - domain.sum(np.einsum('auij,ij->au', dcore, gs_dm)) + moving
-        gs_edm = (cr * (eps*occ)) @ cc.T
-        return gs_force + domain.sum(np.einsum('auij,ij->au', ds, gs_edm))
-
-    return GammaForce(active_gaps, tda, excitation_terms, ground_force, comm, distributed, casida_solver)
 
 
 if __name__ == '__main__':

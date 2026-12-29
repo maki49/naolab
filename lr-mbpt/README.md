@@ -6,11 +6,11 @@
 
 也可以从 [naolab 的 SCF 数组](../dft/README.md#内存接口)直接调用 `FiniteQTDA.from_scf(state, q)`。这条路径包括标量单重态和共线自旋守恒的 TDA，支持 $q=0$ 及有限 $q$。
 
-先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，LDA 和 HSE 解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
+先按 [积分库安装说明](../ao/README.md#安装) 配置环境。局域与半局域核使用 [Libxc](../xc/README.md)，除 HF 外的解析力需要 KXC。杂化计算的内存积分需要启用 `ModuleRI` 并安装 [pylri](../pybind11/README.md)。[求解器与初猜](../linalg/README.md) 给出谱和 Z-vector 方程的收敛判据。
 
 ## 从 SCF 到指定振幅的解析力
 
-实 Γ 闭壳层单重态 LDA 或 HSE 要求无 NLCC、全带基态和启用 KXC 的 Libxc。以下三个操作可以独立调用。活性窗口只限制 TDA，Z 方程始终使用全带。
+实 Γ 点的闭壳层单重态和共线自旋守恒 TDA 均支持 LDA、PBE、HF、PBE0、HSE 和[通用 RSH](../dft/README.md)。要求全带基态、整数占据、模守恒赝势、无 NLCC。活性窗口只限制 TDA。解析力包括跨越占据和虚轨道窗口边界的旋转响应，不能切开简并轨道组。两自旋的全带 Z 方程联合求解。多 k 点解析力仍限闭壳层 LDA 和 HSE。
 
 ```python
 from dft import run_scf
@@ -23,7 +23,11 @@ part = op.excitation_forces(roots.amplitudes[0])
 total = state["forces_Ry_per_bohr"] + part.forces[0]
 ```
 
-`from_scf` 也接受 SCF npz 路径、SCFBands 和原生 ABACUS 计算目录。振幅顺序为 (root, occupied, virtual)，可以传单个二维振幅或一批振幅，包括简并态的实线性组合。新接口返回的激发能和残差用 Ry，激发能的力及分项用 Ry/Bohr。原生对照入口 `force_components` 继续返回 eV/Å。
+`from_scf` 也接受 SCF npz 路径、SCFBands 和原生 ABACUS 计算目录。闭壳层振幅顺序为 (root, occupied, virtual)。开壳层的每个根使用一维向量，按上、下自旋拼接，各块内虚轨道下标变化最快。两种情况都可以传入单根或一批振幅，包括简并态的实线性组合。新接口返回的激发能和残差用 Ry，激发能的力及分项用 Ry/Bohr。原生对照入口 `force_components` 继续返回 eV/Å。
+
+`nspin=2` 自动使用非限制性 TDA。传 `unrestricted=True` 可从 `nspin=1` 基态构造两自旋通道。`nocc` 和 `nvirt` 分别从每个通道的 HOMO 向下、LUMO 向上取态。传一个数时两自旋取相同数目，传两个数时依次指定上、下自旋。`roots.spin_amplitudes[s]` 的形状为 (root, k, occupied, virtual)。
+
+核对杂化泛函的有限差分时，建议在 SCF 输入中将 `exx_c_threshold` 和 `exx_v_threshold` 设为零，导数阈值默认随之取零。若显式设置了 `exx_c_grad_threshold`、`exx_v_grad_threshold`，也要同时收紧。独立筛选积分和导数可能使解析力与能量差分有可见偏差。
 
 ## Casida 与 Z-vector 的求解方式
 

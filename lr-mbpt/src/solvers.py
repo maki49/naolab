@@ -21,6 +21,11 @@ class TDAEigenpairs:
     residuals_ry: np.ndarray       # residuals in the space used by the eigensolver
 
     @property
+    def spin_amplitudes(self):
+        """Root-major views of each spin channel, with a singleton k axis at Gamma."""
+        return self.sector.space.amplitudes(self.x.T)
+
+    @property
     def amplitudes(self):
         return self.x.T.reshape(len(self.energies_ry), *self.sector.gaps.shape)
 

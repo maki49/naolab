@@ -72,13 +72,30 @@ class SpinKernel:
             jacobian = sigma > floor
             sigma = np.maximum(sigma, floor)
         alpha = model.full if name == "pbe0" else 0.
-        _, _, *fields = collinear_xc(np.moveaxis(rho, 0, -1), sigma, model if screened else name,
+        _, vr, *fields = collinear_xc(np.moveaxis(rho, 0, -1), sigma, model if screened else name,
                                      library, order=3 if third else 2, alpha=alpha)
         vs = fields.pop(0) if grad is not None else None
         n = 3 if grad is not None else 1
         if not ground and not all(np.isfinite(a).all() for a in fields):
             raise FloatingPointError(f"Nonfinite spin derivatives of {name}")
-        return cls(grad, vs, fields[:n], fields[n:], jacobian)
+        if ground and screened:
+            valid = rho.min(axis=0) > 1.e-10
+            vr = np.where(valid[..., None], vr, 0.)
+            active = (rho.min(axis=0) > 1.e-6) & (np.minimum(sigma[..., 0], sigma[..., 2]) > 1.e-20)
+            vs = np.where(active[..., None], vs, 0.)
+        result = cls(grad, vs, fields[:n], fields[n:], jacobian)
+        result.vrho = np.moveaxis(vr, -1, 0)
+        return result
+
+    def stabilize(self, lr):
+        """Use LR curvature near singular screened-exchange stationary points."""
+        if lr.jacobian is None:
+            return
+        finite = np.minimum(*(dot(a, a) for a in self.grad)) > 1.e-20
+        for field in (self.vs, *self.fxc):
+            finite &= np.isfinite(field).all(axis=-1)
+        self.fxc = [np.where(finite[..., None], a, b) for a, b in zip(self.fxc, lr.fxc)]
+        self.vs = np.where(finite[..., None], self.vs, lr.vs)
 
     def apply(self, dn, gradient, divergence):
         dv = symmetric_product(self.fxc[0], dn)
