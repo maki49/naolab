@@ -19,11 +19,12 @@ from symbasis.options import Integrals, add_integral_arguments
 from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
+from xc.hybrids import HYBRIDS, RSH, hybrid
+from xc.libxc import HSE_SIGMA_FLOOR, range_coefficients
 from lr.periodic_orbitals import PeriodicOrbitals
 from lr.solvers import SOLVERS, TDAEigenpairs, casida_roots
 
 
-HYBRIDS = ("hf", "hse", "pbe0")
 KERNELS = ("rpa", "lda", "pbe", *HYBRIDS)
 
 
@@ -98,8 +99,8 @@ class FiniteQTDA:
         self.alpha = 0.
         if self.kernel == "pbe0":
             self.alpha = pbe0_fraction(inp)
-        elif self.kernel in ("hf", "hse"):
-            self.alpha = float(inp["exx_erfc_alpha"] if self.kernel == "hse" else inp["exx_fock_alpha"])
+        elif self.kernel in HYBRIDS:
+            self.alpha = hybrid(self.kernel, inp).scale
         self.fft = FourierGrid(g.mesh, g.lattice, g.cutoff, self.q, domain=g.domain)
         self.fx = self.gga = self.exchange = self.xc = None
         self.spin_blocks = []
@@ -140,7 +141,7 @@ class FiniteQTDA:
         self.occ = slice(g.no-no, g.no)
         self.virt = slice(g.no, g.no+nv)
         self.gaps = g.e[self.partner, None, self.virt]-g.e[:, self.occ, None]
-        if self.xc is None and self.kernel in ("lda", "pbe", "pbe0", "hse"):
+        if self.xc is None and self.kernel in ("lda", "pbe", "pbe0", "hse", *RSH):
             if not hasattr(g, "nlcc"):
                 for path in g.upf:
                     require_core_free_pseudo(path)
@@ -154,7 +155,10 @@ class FiniteQTDA:
                     rho = rho + core.density(g.sites, g.species)
                 self.grad0 = gamma.field((1j*gamma.g*gamma.keep[..., None])*gamma.spectrum(rho)[..., None]).real
                 sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
-                if self.kernel == "hse":
+                if self.kernel in RSH:
+                    self.gga = range_coefficients(rho, np.maximum(sigma, HSE_SIGMA_FLOOR),
+                                                  hybrid(self.kernel, inp), libxc, 2, 1e-14)[1:]
+                elif self.kernel == "hse":
                     self.gga = hse_derivatives(rho, sigma, float(inp["exx_erfc_alpha"]), float(inp["exx_erfc_omega"]), libxc)
                 else:
                     self.gga = pbe_derivatives(rho, sigma, libxc, alpha=self.alpha)

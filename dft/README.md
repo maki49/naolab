@@ -198,3 +198,17 @@ mpiexec -n 4 .venv/bin/python -m dft.test.verify_scf --reuse --device cuda
 [内存接口回归](test/test_memory.py)另检查闭壳层极限、两个自旋窗口不等的有限 $q$ 响应、XC 核和位移后重新自洽的中心差分。
 
 Si 使用很小的 SZ 基组。同一组输入改为 $\Gamma$ 中心的 $2\times2\times2$ 网格时，固定占据下 80 步仍未收敛，最后的归一化密度残差约 0.10。不同网格的能带排序和占据需要重新检查。算例用于回归，实际计算应另外检查基组、网格、$k$ 点与占据收敛。
+
+### 长程修正与自定义 RSH
+
+`dft_functional rsh` 使用可调的 LC-ωPBE 局域补偿项。设 `exx_fock_alpha` 为 $a$、`exx_erfc_alpha` 为 $b$、`exx_erfc_omega` 为 $\omega$（Bohr$^{-1}$）。精确交换作用为 $[a+b\,\mathrm{erfc}(\omega r)]/r$。长程比例 $a$ 和短程比例 $a+b$ 都应在 $[0,1]$。例如 $a=1,b=-0.8$ 表示长程 100%、短程 20%。RI 先组合两项再拟合，使用此仓库锁定的 pyabacus-int 重建 RI 扩展。
+
+| INPUT 名称 | $a$ | $b$ | $\omega$ | Libxc ID |
+| --- | ---: | ---: | ---: | ---: |
+| rsh / lc_wpbe | 1 | -1 | 0.4 | 478 |
+| lrc_wpbe | 1 | -1 | 0.3 | 473 |
+| lrc_wpbeh | 1 | -0.8 | 0.2 | 465 |
+| cam_pbeh | 0.2 | 0.8 | 0.7 | 681 |
+| lc_pbe | 1 | -1 | 0.33 | 637 |
+
+`lc_pbe` 按 ABACUS 的 LC-PBEOP 约定仅允许调整 $\omega$。SCF 输出保留两个带符号的系数及实际使用的 RI 设置，传入 LR 可恢复相同的核。所有泛函继续使用密度与交换矩阵联合混合的单层 SCF。

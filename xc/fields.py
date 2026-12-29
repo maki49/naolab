@@ -1,6 +1,7 @@
 """Grid XC energy, spin potentials and longitudinal linear response in Ry."""
 import numpy as np
 
+from .hybrids import Hybrid, RSH
 from .libxc import collinear_xc, derivatives_lda, ground_state_xc, pbe_coefficients
 from .response import gga_potential, gga_response
 
@@ -60,7 +61,10 @@ class LocalXC:
     """Input and potential have shape (nspin, nx_local, ny, nz). Include frozen cores in rho."""
     def __init__(self, rho, fft, functional, library=None, *, response=False, alpha=0., omega=.11):
         self.nspin = len(rho)
-        self.gga = functional in ("pbe", "pbesol", "pbe0", "hse")
+        if isinstance(functional, Hybrid) and functional.name not in RSH:
+            functional = functional.name
+        screened = isinstance(functional, Hybrid) or functional == "hse"
+        self.gga = screened or functional in ("pbe", "pbesol", "pbe0")
         self.kernel = None
         if response and functional not in ("lda", "pbe", "pbesol", "pbe0"):
             raise ValueError("LocalXC response requires LDA, PBE, PBEsol or the local part of PBE0")
@@ -74,7 +78,7 @@ class LocalXC:
             r = rho[0]
             sigma = _dot(self.grad[0], self.grad[0]) if self.gga else None
             eps, vr, vs = ground_state_xc(abs(r), sigma, functional, library, alpha=alpha, omega=omega)
-            if functional == "hse":
+            if screened:
                 vs = np.where((abs(r) > 1.e-6) & (sigma > 1.e-20), vs, 0.)
             if self.gga:
                 vr = gga_potential(r, self.grad[0], sigma, (vr, vs),
@@ -95,7 +99,7 @@ class LocalXC:
                 sigma = np.stack((_dot(a, a), _dot(a, b), _dot(b, b)), -1)
             eps, vr, *rest = collinear_xc(np.moveaxis(rho, 0, -1), sigma, functional, library,
                                           order=2 if response else 1, alpha=alpha, omega=omega)
-            if functional == "hse":
+            if screened:
                 # Match ABACUS cal_sgn_vxc. At stationary points Libxc's
                 # screened-exchange v_sigma can amplify FFT rounding noise
                 # into a spurious symmetry-breaking magnetic field.

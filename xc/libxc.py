@@ -8,6 +8,7 @@ from functools import lru_cache
 import numpy as np
 
 from linalg.threads import cpu_workers
+from .hybrids import Hybrid
 
 
 HSE_SIGMA_FLOOR = 1e-6
@@ -120,6 +121,9 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
 
 def collinear_xc(rho, sigma, functional, library=None, *, order=1, alpha=0., omega=.11):
     """Energy per electron and polarized derivatives with components on the last axis."""
+    if isinstance(functional, Hybrid):
+        fid, params = functional.libxc
+        return _coefficients(rho, sigma, fid, library, order, 1e-10, params, energy=True, polarized=True)
     if functional == "lda" and sigma is None:
         ids = (1, 9)
     elif functional in ("pbe", "pbe0") and sigma is not None:
@@ -142,6 +146,9 @@ def ground_state_xc(rho, sigma, functional, libxc=None, *, alpha=0., omega=.11):
     ABACUS's built-in PBE switches off the gradient correction in the
     low-density or small-gradient limit. Retain the uniform-gas energy there.
     """
+    if isinstance(functional, Hybrid):
+        fid, params = functional.libxc
+        return _coefficients(rho, sigma, fid, libxc, 1, 1e-10, params, energy=True)
     if functional in ("lda", "pz"):
         if sigma is not None:
             raise ValueError("Pass sigma=None for LDA")
@@ -177,7 +184,12 @@ def derivatives_lda(density, library=None, order=3, *, density_cutoff=0., densit
 
 def hse_coefficients(rho, sigma, alpha, omega, libxc, order, density_threshold):
     """Raw HSE06 derivatives at the supplied density and squared gradient."""
-    return _coefficients(rho, sigma, 428, libxc, order, density_threshold, (alpha, omega, omega))
+    return range_coefficients(rho, sigma, Hybrid("hse", 0., alpha, omega), libxc, order, density_threshold)
+
+
+def range_coefficients(rho, sigma, model, libxc, order, density_threshold):
+    fid, params = model.libxc
+    return _coefficients(rho, sigma, fid, libxc, order, density_threshold, params)
 
 
 def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., functional="pbe"):

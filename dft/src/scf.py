@@ -272,17 +272,18 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
             raise ValueError("Expected finite real initial_density[nspin,nx,ny,nz]")
         rho = fields[(slice(None), *domain.real_slice)].astype(float, copy=True)
     rho = normalize(sym.fields(rho) if sym else rho, g.ne, dv, domain, spinor=g.spinor)
+    functional = getattr(g, "hybrid", g.functional)
     mixer = _Pulay(domain, g.beta, g.weights)
     energies, residuals = [], []
     for iteration in range(1, g.maxiter+1):
         total = total_charge(rho)
         vh = fft.field(fft.kernel*fft.spectrum(total)).real
         if g.spinor:
-            xc = SpinorXC(rho, core, fft, g.functional, libxc, axis=g.spin_axis, alpha=g.alpha, omega=g.omega)
+            xc = SpinorXC(rho, core, fft, functional, libxc, axis=g.spin_axis, alpha=g.alpha, omega=g.omega)
             potential = xc.v.copy()
             potential[0] += ionic.field + vh
         else:
-            xc = LocalXC(rho+core/g.nspin, fft, g.functional, libxc, alpha=g.alpha, omega=g.omega)
+            xc = LocalXC(rho+core/g.nspin, fft, functional, libxc, alpha=g.alpha, omega=g.omega)
             potential = xc.v + (ionic.field + vh)
         solutions = (orbitals.solve(v if not np.ndim(fock) else v+fock[s])
                      for s, v in enumerate(orbitals.matrices(potential)))
@@ -379,8 +380,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         result["forces_Ry_per_bohr"] = force
     if hasattr(g, "ri"):
         result.update({key: g.ri[key] for key in ("lcao_ecut", "lcao_dr", "lcao_dk", "lcao_rmax")})
-        result.update(exx_fock_alpha=g.alpha if g.functional != "hse" else 0.,
-                      exx_erfc_alpha=g.alpha if g.functional == "hse" else 0., exx_erfc_omega=g.omega,
+        result.update(exx_fock_alpha=g.hybrid.full,
+                      exx_erfc_alpha=g.hybrid.erfc, exx_erfc_omega=g.omega,
                       exx_singularity_correction=g.ri["singularity_correction"],
                       exx_pca_threshold=g.ri["pca_threshold"], exx_cs_inv_thr=g.ri["cs_inv_thr"],
                       exx_ccp_rmesh_times=g.ri["rmesh_times"], exx_c_threshold=g.thresholds["c_threshold"],

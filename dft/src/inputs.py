@@ -7,6 +7,7 @@ from scipy.fft import next_fast_len
 
 from abacus_io import cell_geometry, read_input, read_stru, read_upf_header
 from xc.core import has_core
+from xc.hybrids import HYBRIDS, hybrid
 from .occupations import smearing_settings
 
 
@@ -174,26 +175,22 @@ class System:
             raise ValueError("A nonzero nupdown requires nspin 2 and |nupdown| <= nelec")
         if self.smearing == "fixed" and np.any(self.populations % self.degeneracy):
             raise ValueError("Fixed occupations require integer band counts. Use smearing or set nupdown")
-        xc = inp.get("dft_functional", "default").lower()
+        xc = inp.get("dft_functional", "default").lower().replace("-", "_")
         if xc == "default":
             names = {h["functional"].strip().lower() for h in headers}
             if len(names) != 1:
                 raise ValueError("Choose dft_functional explicitly when the UPFs disagree")
             xc, = names
         self.functional = {"pz": "lda", "slapznogxnogc": "lda", "slapwpbxpbc": "pbe", "hse06": "hse"}.get(xc, xc)
-        if self.functional not in ("lda", "pbe", "pbesol", "pbe0", "hf", "hse"):
-            raise ValueError("Supported functionals are LDA (PZ), PBE, PBEsol, HF, HSE and PBE0")
+        if self.functional not in ("lda", "pbe", "pbesol", *HYBRIDS):
+            raise ValueError("Supported functionals are LDA (PZ), PBE, PBEsol and " + ", ".join(HYBRIDS))
         self.alpha, self.omega = 0., .11
-        if self.functional in ("hf", "pbe0", "hse"):
-            screened = self.functional == "hse"
-            self.alpha = float(inp.get("exx_erfc_alpha" if screened else "exx_fock_alpha",
-                                       1. if self.functional == "hf" else .25))
-            self.omega = float(inp.get("exx_erfc_omega", .11))
-            if not 0 <= self.alpha <= 1 or (self.functional == "hf" and self.alpha != 1):
-                raise ValueError("Require a fraction in [0,1] for hybrids and full exchange for HF")
-            if float(inp.get("exx_fock_alpha" if screened else "exx_erfc_alpha", 0)):
-                raise ValueError("Cannot combine full-range and screened exchange")
-            self.ri = dict(kernel="hse" if screened else "hf", omega=self.omega,
+        if self.functional in HYBRIDS:
+            h = self.hybrid = hybrid(self.functional, inp)
+            self.alpha, self.omega = h.scale, h.omega
+            screened = not h.full and bool(h.erfc)
+            extent = 1.5 if screened else (5. if self.functional in ("hf", "pbe0") else 1.)
+            self.ri = dict(**h.ri_kernel,
                            singularity_correction=inp.get("exx_singularity_correction",
                                                           "limits" if screened else "spencer").lower(),
                            lcao_ecut=float(inp.get("lcao_ecut", inp.get("ecutwfc", 50))),
@@ -201,7 +198,7 @@ class System:
                            lcao_rmax=float(inp.get("lcao_rmax", 30)),
                            pca_threshold=float(inp.get("exx_pca_threshold", 1.e-4)),
                            cs_inv_thr=float(inp.get("exx_cs_inv_thr", -1.)),
-                           rmesh_times=float(inp.get("exx_ccp_rmesh_times", 1.5 if screened else 5.)),
+                           rmesh_times=float(inp.get("exx_ccp_rmesh_times", extent)),
                            auxiliary_files=[case/el["abfs_file"] for el in elements if "abfs_file" in el])
             self.thresholds = dict(c_threshold=float(inp.get("exx_c_threshold", 1.e-4)),
                                    v_threshold=float(inp.get("exx_v_threshold", .1)))
