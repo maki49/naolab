@@ -158,3 +158,9 @@ H₂O 的四进程、每进程两线程 CPU 回归中，分布式 LDA 与 HSE �
 `lr.periodic_force.PeriodicForce.from_scf(state, nvirt=...)` 接受 SCF 字典、SCFBands 或 NPZ。用 `roots = op.solve(nroots, initial_guess=...)` 求解，再把选中的 `roots.amplitudes` 传给 `op.excitation_forces`。振幅的轴是根、$k$、占据轨道、活性空轨道。方向性跃迁密度采用 FiniteQTDA 的电子行约定。静态 Z 方程按实部和虚部分块求解，力的单位为 Ry/Bohr。仅支持 $q=0$ 闭壳层 LDA 和 HSE，全带，无 NLCC。多 $k$ 点 HSE 使用均匀 Γ 中心网格。基态 HSE 响应在 $|\nabla\rho|^2\le 10^{-20}$ 或 Libxc 原始二阶导非有限的格点局部回退到 LR 系数，其他格点保持原始曲率。实 Γ 专用接口保持原生 ABACUS 的整格回退约定。
 
 [多步结构优化、态投影和简并组平均](../relax/README.md)
+
+### 自旋守恒跃迁窗口
+
+`FiniteQTDA.from_scf(state, q, nocc=(5, 3), nvirt=(6, 8))` 显式选择上、下自旋的占据和空带数。两组分别从各自的 HOMO 向下、LUMO 向上计数。也可传单个正整数给两个通道相同的态数，省略时保留可用能带。INPUT 和命令行可用空格分隔两个数，例如 `nvirt 6 8` 或 `--nvirt 6 8`。要对齐 ABACUS 的多数自旋窗口，少数自旋的占据数减去自旋粒子数差的绝对值，空带数相应增加。
+
+`nspin=2` 自动使用联合的 updown 空间，包括零净磁矩体系。`unrestricted=True`、INPUT 的 `lr_unrestricted 1` 或 `--unrestricted` 也能将标量基态展开为两套轨道。`sector.space.blocks` 描述每个非空自旋通道的行区间和带窗口，`roots.spin_amplitudes[s]` 的轴依次为根、空穴 $k$、占据带和空带。归一化与态选择都在联合空间进行。

@@ -95,7 +95,7 @@ class PeriodicOrbitals(ScalarOrbitals):
     @classmethod
     def from_scf(cls, state, *, comm=None):
         """Use a converged run_scf result without reading STRU, WFC or charge files."""
-        return cls(SCFBands(state), comm=comm)
+        return cls(state if isinstance(state, SCFBands) else SCFBands(state), comm=comm)
 
     def _from_memory(self, bands, comm):
         self.comm = get_comm(comm)
@@ -109,6 +109,7 @@ class PeriodicOrbitals(ScalarOrbitals):
         self.lattice, self.sites, self.species = bands.lattice, bands.sites, bands.species
         self.symbols, self.upf, self.orbital_files = bands.symbols, bands.upf, bands.orbital_files
         self.input.update(bands.exchange)
+        self.input.update(bands.lr_defaults)
         self.auxiliary = bands.auxiliary
         self.basis = load_orbitals(self.orbital_files)
         self.channels = [self.basis.orbital_indices(it) for it in self.species]

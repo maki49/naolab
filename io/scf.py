@@ -13,6 +13,7 @@ class SCFBands:
         if ns not in (1, 2, 4):
             raise ValueError("Expected scalar, collinear or two-component spinor orbitals")
         self.functional = str(state["functional"])
+        self.lr_defaults = {key: str(state[key]) for key in ("nocc", "nvirt", "lr_unrestricted") if key in state}
         self.exchange = {key: np.asarray(state[key]).item() for key in state
                          if key.startswith(("exx_", "lcao_")) and key != "exx_Ry"}
         self.auxiliary = list(map(Path, state.get("auxiliary_files", ())))

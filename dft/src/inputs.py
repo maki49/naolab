@@ -96,6 +96,8 @@ class System:
         if inp.get("calculation", "scf").lower() not in ("scf", "relax") or inp.get("basis_type", "lcao").lower() != "lcao":
             raise ValueError("Expected calculation scf or relax and basis_type lcao")
         off = ("0", "f", "false", ".false.")
+        self.lr_defaults = {key: " ".join(map(str, np.atleast_1d(value)))
+                            for key, value in (inputs or {}).items() if key in ("nocc", "nvirt", "lr_unrestricted")}
         self.cal_force = inp.get("cal_force", "0").lower() not in off
         self.symmetry = int(inp.get("symmetry", -1))
         self.exx_symmetry_realspace = inp.get("exx_symmetry_realspace", "0").lower() not in off

@@ -22,6 +22,7 @@ from xc.fields import LocalXC
 from xc.hybrids import HYBRIDS, RSH, hybrid
 from xc.libxc import HSE_SIGMA_FLOOR, range_coefficients
 from lr.periodic_orbitals import PeriodicOrbitals
+from lr.transitions import TransitionSpace, unrestricted_orbitals
 from lr.solvers import SOLVERS, TDAEigenpairs, casida_roots
 
 
@@ -41,8 +42,7 @@ class TDARoots(TDAEigenpairs):
     @property
     def spin_amplitudes(self):
         """One (root,k,occupied,empty) view per nonempty spin channel."""
-        return {s: self.x[sl].T.reshape(len(self.energies_ry), *shape)
-                for s, sl, _, _, shape in self.sector.spin_blocks}
+        return self.sector.space.amplitudes(self.x.T)
 
     def to_stateid(self):
         if getattr(self.sector, "spin_blocks", None):
@@ -62,11 +62,17 @@ class FiniteQTDA:
 
     @classmethod
     def from_scf(cls, state, q, *, comm=None, **kwargs):
+        if isinstance(state, (str, Path)):
+            with np.load(state, allow_pickle=False) as arrays:
+                return cls.from_scf(arrays, q, comm=comm, **kwargs)
         return cls(PeriodicOrbitals.from_scf(state, comm=comm), q, **kwargs)
 
-    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, exx_symmetry=False,
+    def __init__(self, ground, q, *, kernel=None, nocc=None, nvirt=None, libxc=None, unrestricted=None,
+                 exx_symmetry=False,
                  symmetry_exchange="ao", symmetry_grid="ao", symmetry_memory_mib=1024, low_rank_exchange="off"):
-        self.g = g = ground
+        if unrestricted is None:
+            unrestricted = str(ground.input.get("lr_unrestricted", "0")).lower() in ("1", "true", "t", ".true.")
+        self.g = g = unrestricted_orbitals(ground) if unrestricted else ground
         if getattr(g, "nspin", 1) == 4:
             raise ValueError("LR-TDDFT does not yet support spinor response kernels")
         q = np.asarray(q, float)
@@ -112,35 +118,15 @@ class FiniteQTDA:
                 rho = rho + core.density(g.sites, g.species)/g.nspin
             self.xc = LocalXC(rho, gamma, self.kernel, libxc, response=True)
 
-        def window(requested, name, available):
-            if requested is not None:
-                return index(requested)
-            value = int(inp[name]) if native_lr else -1
-            return value if value > 0 else available
-        if getattr(g, "nspin", 1) == 2:
-            gaps = []
-            start = 0
-            for s, n in enumerate(g.no):
-                if not n:
-                    continue
-                no = window(nocc, "nocc", n)
-                nv = window(nvirt, "nvirt", g.e.shape[-1]-n)
-                if not 0 < no <= n or not 0 < nv <= g.e.shape[-1]-n:
-                    raise ValueError("Transition window exceeds the available bands for a spin channel")
-                occupied, empty = slice(n-no, n), slice(n, n+nv)
-                delta = g.e[s, self.partner, None, empty]-g.e[s, :, occupied, None]
-                self.spin_blocks.append((s, slice(start, start+delta.size), occupied, empty, delta.shape))
-                start += delta.size
-                gaps.append(delta.ravel())
-            self.gaps = np.concatenate(gaps)
+        defaults = inp if native_lr or hasattr(g, "spin_density") else {}
+        self.space = TransitionSpace.build(g.no, g.e.shape[-1], len(g.k),
+                                           defaults.get("nocc") if nocc is None else nocc,
+                                           defaults.get("nvirt") if nvirt is None else nvirt)
+        self.gaps = self.space.gaps(g.e, self.partner)
+        if self.space.unrestricted:
+            self.spin_blocks = self.space.blocks
             return
-        no = window(nocc, "nocc", g.no)
-        nv = window(nvirt, "nvirt", g.e.shape[1]-g.no)
-        if not 0 < no <= g.no or not 0 < nv <= g.e.shape[1]-g.no:
-            raise ValueError("The transition window exceeds the occupied or empty KS bands")
-        self.occ = slice(g.no-no, g.no)
-        self.virt = slice(g.no, g.no+nv)
-        self.gaps = g.e[self.partner, None, self.virt]-g.e[:, self.occ, None]
+        _, _, self.occ, self.virt, _ = self.space.blocks[0]
         if self.xc is None and self.kernel in ("lda", "pbe", "pbe0", "hse", *RSH):
             if not hasattr(g, "nlcc"):
                 for path in g.upf:
@@ -288,7 +274,7 @@ class FiniteQTDA:
         return (self.gaps*x + g.domain.sum(local)).ravel()
 
     def solve(self, nroots=None, *, tol=1e-10, solver="iterative", symmetry=False, irreps=None,
-              adaptive=True):
+              adaptive=True, initial_guess=None):
         """Solve the full space or selected blocks, keeping complete partners.
 
         Iterative symmetry solves expand only blocks that can contribute more
@@ -302,7 +288,7 @@ class FiniteQTDA:
         if not 1 <= count <= n or not np.isfinite(tol) or tol <= 0:
             raise ValueError("Invalid root count or eigensolver tolerance")
         energies, x, residuals = casida_roots(self.apply, self.gaps, count, tol, comm=self.g.comm,
-                                              dtype=complex, solver=solver)
+                                              dtype=complex, solver=solver, initial_guess=initial_guess)
         return TDARoots(self, energies, x, residuals)
 
 
@@ -311,8 +297,9 @@ def main():
     cli.add_argument("case", type=Path, help="Scalar ABACUS SCF directory or naolab SCF NPZ")
     cli.add_argument("--q", type=reduced_coordinate, nargs=3, required=True, metavar=("Q1", "Q2", "Q3"))
     cli.add_argument("--kernel", choices=KERNELS)
-    cli.add_argument("--nocc", type=int)
-    cli.add_argument("--nvirt", type=int)
+    cli.add_argument("--unrestricted", action="store_true", default=None)
+    cli.add_argument("--nocc", type=int, nargs="+")
+    cli.add_argument("--nvirt", type=int, nargs="+")
     cli.add_argument("--nroots", type=int)
     cli.add_argument("--casida-solver", choices=SOLVERS, default="iterative")
     cli.add_argument("--tol", type=float, default=1e-10, help="Eigensolver tolerance in Ry")
@@ -340,24 +327,31 @@ def main():
             g = PeriodicOrbitals.from_scf(state)
     else:
         g = PeriodicOrbitals(args.case)
-    if g.nspin != 1:
-        cli.error("Use the Python interface for spin-resolved transitions")
-    sector = FiniteQTDA(g, args.q, kernel=args.kernel, nocc=args.nocc, nvirt=args.nvirt,
+    sector = FiniteQTDA(g, args.q, kernel=args.kernel, unrestricted=args.unrestricted,
+                        nocc=args.nocc, nvirt=args.nvirt,
                         libxc=args.libxc, exx_symmetry=args.exx_symmetry,
                         symmetry_exchange=args.symmetry_exchange, symmetry_grid=args.symmetry_grid,
                         symmetry_memory_mib=args.symmetry_memory_mib, low_rank_exchange=args.low_rank_exchange)
+    if args.stateid and sector.spin_blocks:
+        cli.error("stateid requires restricted amplitudes")
     roots = sector.solve(args.nroots, tol=args.tol, solver=args.casida_solver,
                          symmetry=args.symmetry, irreps=args.irreps, adaptive=not args.no_adaptive)
     def output():
-        print(f"q = {sector.q}, {sector.kernel.upper()} singlet TDA, {sector.gaps.size} transitions")
+        channel = "updown" if sector.spin_blocks else "singlet"
+        print(f"q = {sector.q}, {sector.kernel.upper()} {channel} TDA, {sector.gaps.size} transitions")
         extra = {} if roots.irrep_indices is None else dict(irrep_indices=roots.irrep_indices)
         for i, (e, r) in enumerate(zip(roots.energies_ry, roots.residuals_ry), 1):
             label = "" if not extra else f"   irrep {roots.irrep_indices[i-1]}"
             print(f"{i:4d}  {e:.10f} Ry   residual {r:.2e} Ry{label}")
         if args.output:
+            for b in sector.space.blocks:
+                suffix = f"_{b.spin}" if sector.spin_blocks else ""
+                extra["occupied"+suffix] = np.arange(b.occ.start, b.occ.stop)
+                extra["virtual"+suffix] = np.arange(b.virt.start, b.virt.stop)
+                if sector.spin_blocks:
+                    extra["amplitudes"+suffix] = roots.spin_amplitudes[b.spin]
             save_result(args.output, dict(q=sector.q, k=g.k, k_weights=g.weights, electron_k_indices=sector.partner,
                         kernel=sector.kernel, exx_alpha=sector.alpha,
-                        occupied=np.arange(sector.occ.start, sector.occ.stop), virtual=np.arange(sector.virt.start, sector.virt.stop),
                         energies_ry=roots.energies_ry, amplitudes=roots.amplitudes, residuals_ry=roots.residuals_ry, **extra))
         if args.stateid:
             groups = [[int(x) for x in value.split(",")] for value in args.groups] if args.groups else None
