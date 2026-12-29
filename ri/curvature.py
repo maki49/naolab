@@ -19,13 +19,15 @@ class PairCurvature:
     reversing the momentum of each differentiation on that side.
     """
 
-    def __init__(self, products, frame, partner, minus, axes, derivatives, correction, rotations=None):
+    def __init__(self, products, frame, partner, minus, axes=None, derivatives=None, correction=None,
+                 rotations=None):
         self.products, self.frame = products, frame
         self.base = base = products.base
         self.kplus, self.minus = partner, minus
         self.shifts = base.indices[partner[:, 0]] - base.indices[0]
-        self.tables = {(): base, (axes[0],): derivatives[0], (axes[1],): derivatives[1],
-                       axes: derivatives[-1]}
+        self.tables = {(): base}
+        if frame is not None:
+            self.tables.update({(axes[0],): derivatives[0], (axes[1],): derivatives[1], axes: derivatives[-1]})
         self.correction = correction
         self.rotations = rotations
 
@@ -45,8 +47,11 @@ class PairCurvature:
         if not legs:
             return c
         out = self._shift(k, legs)
-        moved = self.frame.coefficients(c, out, [i for _, i in legs],
-                                        [self.kplus[q, k] for q, _ in legs])
+        if self.frame is None:
+            moved = np.zeros_like(c, dtype=complex)
+        else:
+            moved = self.frame.coefficients(c, out, [i for _, i in legs],
+                                            [self.kplus[q, k] for q, _ in legs])
         if self.rotations is None:
             return moved
         # C_PT exp(sum u_I T^I). The independent second generator enters
@@ -59,7 +64,8 @@ class PairCurvature:
             else:
                 mid = self.kplus[q, k]
                 p, j = legs[1-a]
-                moved += self.frame.coefficients(coeff[mid] @ t, out, [j], [out])
+                if self.frame is not None:
+                    moved += self.frame.coefficients(coeff[mid] @ t, out, [j], [out])
                 moved += .5*coeff[out] @ (self.rotations[p][j, mid] @ t)
         return moved
 
@@ -75,6 +81,8 @@ class PairCurvature:
         out = [np.zeros((c.shape[1], aux.stop-aux.start, u.stop-u.start, nb), complex)
                for u, aux in zip(base.ao, base.aux)]
         for fit, coeff in splits(legs):
+            if fit and self.frame is None:
+                continue
             rotation = self._coeff(k, bands, coeff)
             half = self._table(fit).half
             for anchor, translated in splits(fit):
@@ -141,6 +149,13 @@ class PairCurvature:
 
     def weighted(self, vertex, t, legs, *, screened):
         """Derivative of W_uu b, where W_uu = V_uu + V_u0 H_scr V_0u."""
+        if self.frame is None:
+            # The whole transfer is on the rotated band pair. The auxiliary
+            # basis is fixed, so W acts directly without metric derivatives.
+            key = self._transfer(t, legs)
+            metric = self.products.screened[key][0] if screened else self.base.vq[key]
+            b = vertex(legs)
+            return (metric @ b.reshape(self.base.naux, -1)).reshape(b.shape)
         out = 0.
         for metric, pair in splits(legs):
             b = vertex(pair)
@@ -157,6 +172,10 @@ class PairCurvature:
 
 def curvatures(products, frame, partner, minus, *, rotations=None):
     """Build H_scr at equilibrium once. Keep at most one RI Hessian component."""
+    if frame is None:
+        # One equilibrium half transform and one cache for all directions.
+        yield (None, None), PairCurvature(products, None, partner, minus, rotations=rotations)
+        return
     correction = {}
     for t, (w, _) in products.screened.items():
         v = products.base.vq[t]

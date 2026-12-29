@@ -83,6 +83,38 @@ def _quadratic(basis, d, masses, e, w2, valid, mixing):
     return G2
 
 
+def _add_kernel(basis, coupling, z, order, level, mixing, screening, symmetry):
+    """Add the first vertex and return the Cartesian part of the second.
+
+    Only level 2 differentiates the AO basis. With mixing, all levels also
+    apply the same linear map to the second generator during projection.
+    """
+    options = dict(screening=screening, symmetry=symmetry)
+    first = second = None
+    rotations = mixing.cartesian(z) if order == 2 and mixing is not None else None
+    if level != 2:
+        from lr.kernel_rotation import kernel_rotation_response
+        action, second = kernel_rotation_response(basis, rotations=rotations, **options)
+    elif order == 2:
+        from lr.kernel_hessian import kernel_basis_hessian
+        if mixing is None:
+            first, second = kernel_basis_hessian(basis, return_first=True, **options)
+        else:
+            first, second, action = kernel_basis_hessian(basis, return_first=True, rotations=rotations, **options)
+    else:
+        from lr.kernel_motion import kernel_basis_response
+        if mixing is None:
+            first = kernel_basis_response(basis, **options)
+        else:
+            first, action = kernel_basis_response(basis, return_rotation=True, **options)
+    if first is not None:
+        for i in range(len(basis.q)):
+            coupling[i] += np.tensordot(z[i].T, first[i], axes=1)
+    if mixing is not None:
+        mixing.add_linear(coupling, action)
+    return second
+
+
 def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, screening=None,
               kernel_symmetry=False, second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
@@ -93,11 +125,12 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     one-body Pulay terms. Level 2 also transports both sides of the frozen
     electron-hole kernel through the selected order.
     By default, valence-conduction mixing corrects the one-body Hessian
-    at every level and both kernel derivatives at level 2. Set
+    and both kernel derivatives at every level. The kernel uses fixed
+    AOs at levels 0 and 1, including when the one-body AOs move. Set
     interband_mixing=False to omit these terms while retaining the AO
     response selected by level. Supply full-band one-body derivatives
     without the mixing correction.
-    Pass screening=gw for level 2 BSE roots.
+    Pass screening=gw for BSE roots whenever mixing or level 2 is active.
     Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
     For a quadratic model pass a dfpt.second_order.FiniteDisplacements object
@@ -119,10 +152,6 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
         raise ValueError("STE order 2 requires second_order data")
     if order == 1 and second_order is not None:
         raise ValueError("STE order 1 cannot use second_order data")
-    if screening is not None and level != 2:
-        raise ValueError("BSE screening is only used at level 2")
-    if kernel_symmetry and level != 2:
-        raise ValueError("Kernel symmetry is only used at level 2")
     basis = ExcitonBasis(roots)
     g = basis.g
     if len({len(r.energies_ry) for r in basis.roots}) != 1:
@@ -156,9 +185,7 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     e = np.empty((N, nm, nm), complex)
     G = np.zeros((N, nm, N, ns, ns), complex)
     masses = None
-    mixing = None
-    if interband_mixing and (order == 2 or level == 2):
-        mixing = Interband(basis, keep_diagonal=(level == 2 and order == 2))
+    mixing = Interband(basis, keep_diagonal=order == 2) if interband_mixing else None
     seen = np.zeros(N, bool)
     for d in responses:
         if np.shape(d["q"]) != (3,):
@@ -204,37 +231,19 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
         raise ValueError("Missing DFPT momentum")
     # Drop the last response from a streaming input before the displaced SCFs.
     del d, vertices
-    if level == 2:
+    dk2 = None
+    if level == 2 or mixing is not None:
         from dfpt.phonons import zero_point_displacements
-        from lr.kernel_motion import kernel_basis_response
         z = zero_point_displacements(masses, omega2, e, w > 0)
-        options = dict(screening=screening, symmetry=kernel_symmetry)
-        if order == 2:
-            from lr.kernel_hessian import kernel_basis_hessian
-            if mixing is None:
-                derivative, dk2 = kernel_basis_hessian(basis, return_first=True, **options)
-            else:
-                derivative, dk2, action = kernel_basis_hessian(
-                    basis, return_first=True, rotations=mixing.cartesian(z), **options)
-        elif mixing is None:
-            derivative = kernel_basis_response(basis, **options)
-        else:
-            derivative, action = kernel_basis_response(basis, return_rotation=True, **options)
-        for i in range(N):
-            G[i] += np.tensordot(z[i].T, derivative[i], axes=1)
-        if mixing is not None:
-            mixing.add_linear(G, action)
+        dk2 = _add_kernel(basis, G, z, order, level, mixing, screening, kernel_symmetry)
     G2 = None
-    # Only the kernel rotation uses the off-diagonal blocks of D2.
-    # At levels 0 and 1 keep the same batched projection for both settings.
-    kernel_mixing = mixing if level == 2 else None
     if fd is not None:
-        G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0, kernel_mixing)
+        G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0, mixing)
     elif order == 2:
-        G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0, kernel_mixing)
+        G2 = _quadratic(basis, second_order, masses, e, omega2, w > 0, mixing)
     if order == 2 and mixing is not None:
         mixing.accumulate(G2)
-    if level == 2 and order == 2:
+    if dk2 is not None:
         from dfpt.second_order import project_modes
         # Both one-body input routes already contain their own endpoint
         # terms. The frozen real-space interaction is separate and uses

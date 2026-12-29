@@ -69,13 +69,15 @@ def _pair_terms(basis, derivative, screened, exchange):
 
 
 def _coordinates(x, y, nq, natom, t, plus, minus):
-    """One ordering for each pair of Cartesian coordinates and transfers."""
+    """One ordering per pair. Fixed RI integrals cover every axis at once."""
+    rows = range(3*natom) if x is None else range(x, 3*natom, 3)
+    cols = range(3*natom) if y is None else range(y, 3*natom, 3)
     for q in range(nq):
         p = plus[t, minus[q]]
-        for a, b in np.ndindex(natom, natom):
-            i, j = 3*a+x, 3*b+y
-            if x != y or (q, i) <= (p, j):
-                yield (q, i), (p, j)
+        for i in rows:
+            for j in cols:
+                if x != y or (q, i) <= (p, j):
+                    yield (q, i), (p, j)
 
 
 def ri_hessian(basis, frame, plus, minus, result, ri, symmetry, *, rotations=None):

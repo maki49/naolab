@@ -43,7 +43,7 @@ def _local_motion(basis, connection, result, symmetry):
                         result[i, j, :, :, n, rows] += block.conj()
 
 
-def _kernel_setup(roots, screening, symmetry):
+def _kernel_setup(roots, screening, symmetry, *, ao_motion=True):
     basis = roots if isinstance(roots, ExcitonBasis) else ExcitonBasis(roots)
     g, sectors = basis.g, basis.roots
     ns = len(sectors[0].energies_ry)
@@ -51,14 +51,17 @@ def _kernel_setup(roots, screening, symmetry):
         raise ValueError("Kernel motion requires the same number of roots at every Q")
     tda = sectors[0].tda
     if tda is not None:
-        if screening is not None or any(r.tda is None or (r.tda.kernel, r.tda.alpha) != (tda.kernel, tda.alpha)
-                                        for r in sectors):
+        if screening is not None or any(not hasattr(r.tda, "kernel") or
+                                        (r.tda.kernel, r.tda.alpha) != (tda.kernel, tda.alpha) for r in sectors):
             raise ValueError("Use a common finite-Q TDA kernel without BSE screening")
     else:
         spin = sectors[0].bse_spin
         if spin is None or any(r.bse_spin != spin for r in sectors):
-            raise ValueError("Level 2 needs finite-Q TDA or same-spin BSE roots without interpolated screening")
-        if getattr(screening, "ri_options", None) is None:
+            raise ValueError("Kernel response requires tda=FiniteQTDA on each sector or same-spin BSE roots "
+                             "without interpolated screening")
+        if screening is None:
+            raise ValueError("Supply screening=gw with the GWScreening used for BSE kernel response")
+        if ao_motion and getattr(screening, "ri_options", None) is None:
             raise ValueError("Supply the GWScreening used for BSE with internally fitted RI integrals")
         for name in ("k", "weights", "c", "e", "sites", "lattice"):
             a, b = getattr(g, name), getattr(screening.g, name)
@@ -152,6 +155,8 @@ def _ri_products(basis, connection, screening, *, hessians=False):
     g = basis.g
     first = basis.roots[0]
     if screening is None:
+        if not first.tda.alpha:
+            return None
         ex = first.tda.exchange
         thresholds = dict(c_threshold=ex.ct, v_threshold=ex.vt)
         gradients = dict(c_threshold=float(g.input.get("exx_c_grad_threshold", ex.ct)),
@@ -161,7 +166,8 @@ def _ri_products(basis, connection, screening, *, hessians=False):
         alpha, factor = first.tda.alpha, 0
     else:
         products = MovingProducts(g, connection, screening.data["ao"], screening.comm, screening.ri_options,
-                                  screening=(screening.vq, screening.wq), hessians=hessians)
+                                  screening=(screening.vq, screening.wq), hessians=hessians,
+                                  integrals=(screening.cs, screening.vs) if connection is None else None)
         alpha = 1.
         factor = {"singlet": 2, "triplet": 0, "spinor": 1}[first.bse_spin]
 

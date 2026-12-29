@@ -11,15 +11,22 @@ class MovingProducts:
 
     Keep directed derivatives even for periodic images of the same atom.
     They are needed both at finite q and for one-sided auxiliary motion.
+    With connection=None only the electronic coefficients rotate. Reuse
+    equilibrium integrals when supplied and skip all geometry derivatives.
     """
     def __init__(self, g, connection, counts, comm, options, *, thresholds=None, grad_thresholds=None,
-                 screening=None, hessians=False):
+                 screening=None, hessians=False, integrals=None):
         self.connection = connection
         self.c = g.c if g.nspin == 4 else g.c[:, None]
         mesh = bvk_mesh(g.k, g.weights)
-        cs, vs, self.dc, self.dv, *self.second = fit_periodic(
-            g.lattice, g.sites, g.species, g.orbital_files, mesh, options, comm, derivatives=True,
-            hessians=hessians)
+        if integrals is None:
+            cs, vs, self.dc, self.dv, *self.second = fit_periodic(
+                g.lattice, g.sites, g.species, g.orbital_files, mesh, options, comm,
+                derivatives=connection is not None, hessians=hessians)
+        else:
+            if connection is not None or hessians:
+                raise ValueError("Equilibrium RI integrals cannot supply geometry derivatives")
+            cs, vs = integrals
         self.base = PairProducts.from_blocks(mesh, g.k, counts, None, cs, vs, np.inf,
                                              thresholds=thresholds, comm=comm)
         self.comm, self.counts = comm, counts
@@ -32,11 +39,11 @@ class MovingProducts:
                 key = tuple(point % mesh)
                 v = self.base.vq[key]
                 if not np.allclose(v, vq[i], atol=1e-9, rtol=1e-9):
-                    raise ValueError("Screening and derivative RI metrics disagree")
+                    raise ValueError("Screening and kernel RI metrics disagree")
                 w = wq[i]
                 # Freeze W in real space. Extend W-v by Coulomb projection
                 # on the *equilibrium* auxiliary functions on each side.
-                self.screened[key] = w, np.linalg.solve(v, w).conj().T
+                self.screened[key] = w, None if connection is None else np.linalg.solve(v, w).conj().T
 
     def vertex(self, k, l, bands, other):
         base, c = self.base, self.c

@@ -51,7 +51,9 @@ class HydrogenTest(unittest.TestCase):
 
     def test_lda(self):
         s = self.check_solution(self.roots)
-        self.assertAlmostEqual(s.energy_ry, 1.10053554, delta=2e-6)
+        self.assertAlmostEqual(s.energy_ry, 1.10070572, delta=2e-6)
+        previous = self.check_solution(self.roots, interband_mixing=False)
+        self.assertAlmostEqual(previous.energy_ry, 1.10053554, delta=2e-6)
 
     def test_moving_levels(self):
         from lr.kernel_motion import kernel_basis_response
@@ -73,16 +75,21 @@ class HydrogenTest(unittest.TestCase):
             reduced = from_dfpt(self.roots, data, level=2, kernel_symmetry=True, skip_imaginary=True)
             np.testing.assert_allclose(reduced.coupling_ry, model.coupling_ry, atol=1.e-11, rtol=0)
         dk = kernel_basis_response(self.roots)
-        expected = pulay.coupling_ry.copy()
+        one_body = from_dfpt(self.roots, self.data, level=1, interband_mixing=False, skip_imaginary=True)
+        expected = one_body.coupling_ry.copy()
         mass = np.repeat(self.ground.masses, 3)*atomic_mass/electron_mass
         for i, nu in zip(*np.nonzero(pulay.phonon_ry)):
             u = pulay.eigenvectors[i, :, nu]/np.sqrt(mass*pulay.phonon_ry[i, nu])
             expected[i, nu] += np.einsum("a,aqmn->qmn", u, dk[i])
-        self.assertGreater(np.max(abs(expected-pulay.coupling_ry)), 1.e-5)
+        self.assertGreater(np.max(abs(expected-one_body.coupling_ry)), 1.e-5)
         bare = from_dfpt(self.roots, self.data, level=2, interband_mixing=False, skip_imaginary=True)
         np.testing.assert_allclose(bare.coupling_ry, expected, atol=1.e-12)
         full = from_dfpt(self.roots, self.data, level=2, skip_imaginary=True)
         self.assertGreater(np.max(abs(full.coupling_ry-expected)), 1.e-5)
+        # L1 and L2 use the same Pulay-corrected generator. At first order
+        # their difference must contain only the kernel AO derivative.
+        np.testing.assert_allclose(full.coupling_ry-pulay.coupling_ry,
+                                   bare.coupling_ry-one_body.coupling_ry, atol=1.e-12, rtol=0.)
         np.testing.assert_allclose(model.coupling_ry, full.coupling_ry*phase[:, :, None, None, None], atol=1e-12)
         self.assertAlmostEqual(model.solve().energy_ry, self.check_solution(self.roots, level=2).energy_ry,
                                delta=1e-9)
@@ -150,6 +157,9 @@ class HydrogenTest(unittest.TestCase):
             reduced = from_dfpt(roots, [response], level=2, second_order=full,
                                 kernel_symmetry=True, skip_imaginary=True)
             np.testing.assert_allclose(reduced.quadratic_ry, archived.quadratic_ry, atol=1.e-10, rtol=0.)
+            reduced = from_dfpt(roots, [response], level=1, second_order=full,
+                                kernel_symmetry=True, skip_imaginary=True)
+            np.testing.assert_allclose(reduced.quadratic_ry, ref.quadratic_ry, atol=1.e-10, rtol=0.)
         first = from_dfpt(roots, [response], level=2, skip_imaginary=True)
         np.testing.assert_allclose(moving.coupling_ry, first.coupling_ry, atol=1.e-11)
         np.testing.assert_allclose(archived.quadratic_ry, moving.quadratic_ry, atol=1.e-7, rtol=0.)
@@ -265,12 +275,15 @@ class HydrogenTest(unittest.TestCase):
         gw = GWScreening(self.state)
         qp = gw.g0w0()["qp"]
         roots = [ExcitonSector.from_bse(self.g, gw.solve(qp, q, tda=True), 3) for q in self.g.k]
-        s = self.check_solution(roots)
-        self.assertAlmostEqual(s.energy_ry, 1.39545654, delta=5e-5)
+        previous = self.check_solution(roots, interband_mixing=False, screening=gw)
+        self.assertAlmostEqual(previous.energy_ry, 1.39545654, delta=5e-5)
+        s = self.check_solution(roots, screening=gw)
+        self.assertGreater(abs(s.energy_ry-previous.energy_ry), 1e-6)
         moving = self.check_solution(roots, level=2, screening=gw)
         self.assertGreater(abs(moving.energy_ry-s.energy_ry), 1e-5)
-        with self.assertRaisesRegex(ValueError, "GWScreening"):
-            from_dfpt(roots, self.data, level=2, skip_imaginary=True)
+        for level in (0, 1, 2):
+            with self.assertRaisesRegex(ValueError, "GWScreening"):
+                from_dfpt(roots, self.data, level=level, skip_imaginary=True)
 
     def test_invalid_inputs(self):
         with self.assertRaisesRegex(ValueError, "order 1 or 2"):
@@ -281,8 +294,8 @@ class HydrogenTest(unittest.TestCase):
             from_dfpt(self.roots, self.data, order=1, second_order={})
         with self.assertRaisesRegex(ValueError, "level"):
             from_dfpt(self.roots, self.data, level=3)
-        with self.assertRaisesRegex(ValueError, "level"):
-            from_dfpt(self.roots, self.data, kernel_symmetry=True)
+        with self.assertRaisesRegex(ValueError, "without BSE screening"):
+            from_dfpt(self.roots, self.data, screening=object(), skip_imaginary=True)
         with self.assertRaisesRegex(ValueError, "requires STE level 0"):
             from_dfpt(self.roots, self.data, level=2, second_order={})
         with self.assertRaisesRegex(ValueError, "g_pulay_Ry"):

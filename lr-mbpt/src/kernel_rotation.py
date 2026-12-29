@@ -1,5 +1,23 @@
-"""Frozen interaction projected against the first rotation of a KS pair."""
+"""Response of a frozen interaction to rotations of valence and conduction states."""
 import numpy as np
+
+
+def kernel_rotation_response(roots, *, screening=None, symmetry=False, rotations=None):
+    """Return the linear map and optional Cartesian curvature at fixed AO geometry.
+
+    The map acts on both T^I and T^IJ. With first generators in rotations,
+    also differentiate exp(sum u_I T^I) twice, sharing the equilibrium RI fit.
+    """
+    from .kernel_motion import _kernel_setup, _ri_products
+
+    basis, plus, reduction = _kernel_setup(roots, screening, symmetry, ao_motion=False)
+    if rotations is None:
+        hessian = None
+        ri = _ri_products(basis, None, screening)
+    else:
+        from .kernel_hessian import _kernel_hessian
+        hessian, ri = _kernel_hessian(basis, plus, reduction, screening, None, rotations)
+    return KernelRotation(basis, plus, ri), hessian
 
 
 def _ri_action(root, fields, ri):

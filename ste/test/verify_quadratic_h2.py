@@ -12,20 +12,35 @@ from lr.excitons import ExcitonSector
 from ste import displacements_bohr, from_dfpt
 
 
-def check(roots, data, second, direct):
-    model = from_dfpt(roots, reversed(data), second_order=second, skip_imaginary=True)
+def check(roots, data, second, direct, gw):
+    model = from_dfpt(roots, reversed(data), second_order=second, screening=gw, skip_imaginary=True)
+    np.testing.assert_allclose(direct.coupling_ry, model.coupling_ry, atol=1e-12, rtol=0)
     np.testing.assert_allclose(direct.quadratic_ry, model.quadratic_ry, atol=1e-10, rtol=0)
     s = model.solve(tol=1e-11)
     np.testing.assert_allclose(direct.solve(tol=1e-11).energy_ry, s.energy_ry, atol=1e-10, rtol=0)
     print("Iterations, residual (Ry)", s.iterations, s.residual_ry)
     print("Total, formation, distortion, emission (Ry)",
           s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
+    np.testing.assert_allclose(s.energy_ry, 1.41233600, atol=5e-5, rtol=0)
     cells = np.arange(3)[:, None]*np.array([[1, 0, 0]])
-    np.testing.assert_allclose(s.energy_ry, 1.41220540, atol=5e-5, rtol=0)
     # Map the two-phonon data to the primitive k grid independently of STE.
     order = [1, 2, 0]
     np.testing.assert_allclose(second["q"][order], model.q, atol=1e-10)
     d2 = second["D2_Ry_per_bohr2"][order][:, order]
+
+    # Build the equilibrium three-cell density vertices in the folded KS
+    # frame. Rotate both orbital indices directly at each displacement.
+    vertex = np.zeros((3, gw.naux, 6, 6), complex)
+    for k, l in np.ndindex(3, 3):
+        vertex[gw.transfer[k, l], :, 2*k:2*k+2, 2*l:2*l+2] = gw.products[k, l].transpose(2, 0, 1)/np.sqrt(3)
+
+    def kernel(rotation):
+        b = rotation.conj().T @ vertex @ rotation
+        h, e = b[:, :, ::2, ::2], b[:, :, 1::2, 1::2]
+        t = b[:, :, ::2, 1::2].reshape(3, gw.naux, 9)
+        direct = np.einsum("qpij,qpr,qrab->iajb", h.conj(), gw.wq, e).reshape(9, 9)
+        exchange = np.einsum("qpi,qpr,qrj->ij", t.conj(), gw.vq, t)
+        return 2*(2*exchange-direct)
 
     # The solution may preserve translation symmetry. Also probe all finite-q
     # components with a real trial distortion in the retained phonon space.
@@ -53,21 +68,27 @@ def check(roots, data, second, direct):
         # Three occupied and three empty bands of the folded, fixed-AO
         # Hamiltonian. Differentiate separately aligned spectral subspaces.
         e = roots[0].g.e
+
         def separated(t):
             a = (t*v+t*t*h).transpose(0, 2, 1, 3).reshape(6, 6)
             energies, coeff = np.linalg.eigh(np.diag(e.ravel())+a)
+            rotation = np.empty_like(coeff)
             gates = np.zeros_like(v)
             for leg, block in enumerate((slice(3), slice(3, 6))):
                 l, _, r = np.linalg.svd(coeff[leg::2, block].conj().T)
                 w = l @ r
+                rotation[:, leg::2] = coeff[:, block] @ w
                 gates[:, :, leg, leg] = w.conj().T @ (energies[block, None]*w)-np.diag(e[:, leg])
-            return gates
+            gap = np.kron(np.eye(3), gates[:, :, 1, 1]) - np.kron(gates[:, :, 0, 0].T, np.eye(3))
+            return gap + kernel(rotation)
 
-        def second_order(step):
-            return (separated(step)+separated(-step))/(2*step**2)
+        equilibrium = separated(0.)
 
-        v += (4*second_order(.001)-second_order(.002))/3
-        op = np.kron(np.eye(3), v[:, :, 1, 1]) - np.kron(v[:, :, 0, 0].T, np.eye(3))
+        def through_second_order(step):
+            p, m = separated(step), separated(-step)
+            return (p-m)/(2*step) + (p+m-2*equilibrium)/(2*step**2)
+
+        op = (4*through_second_order(.001)-through_second_order(.002))/3
         X = pairs.reshape(9, 9)
         H = np.diag(model.energies_ry.ravel()) + X.conj() @ op @ X.T
         ground, excited = model.energy_surface(b, [1.], nroots=9)
@@ -85,11 +106,11 @@ def main():
     ground = GroundState.from_scf(state)
     data = [calculate(ground, q) for q in ground.k]
     fd = FiniteDisplacements(ground, ground.k[[1, 2, 0]], step=.003)
-    direct = from_dfpt(roots, iter(data), second_order=fd, skip_imaginary=True)
+    direct = from_dfpt(roots, iter(data), second_order=fd, screening=gw, skip_imaginary=True)
     print("Direct projection SCFs", fd.scf_count, flush=True)
     second = two_phonon(ground, [data[2], data[0], data[1]], step=.003)
     assert second["scf_count"] == fd.scf_count == 217
-    check(roots, data, second, direct)
+    check(roots, data, second, direct, gw)
 
 
 if __name__ == "__main__":

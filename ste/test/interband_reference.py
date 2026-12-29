@@ -1,8 +1,11 @@
 """Explicitly rediagonalize a six-band perturbation and transport the two subspaces."""
+from unittest.mock import patch
+
 import numpy as np
 from scipy.constants import atomic_mass, electron_mass
 from scipy.linalg import polar
 
+from ri.integrals import fit_periodic
 from ste import from_dfpt
 
 
@@ -48,12 +51,12 @@ def check_interband(sc, evaluate, screening=None):
     g2 = .5*np.einsum('ia,jb,ijabkmn->ijabkmn', phases, phases, h)
     archive = dict(common, q=q, k_plus_q_qp=partner[plus], eigenvectors=vectors,
                    valid_mode=valid, omega2_au=w2, vertex="transport", g2_Ry=g2)
-    model = from_dfpt(roots, reversed(data), level=2, screening=screening, second_order=archive)
-    linear = from_dfpt(roots, data, level=2, screening=screening)
-    np.testing.assert_allclose(model.coupling_ry, linear.coupling_ry, atol=2.e-12, rtol=0)
+    # Use distinct first and second one-body inputs at L0. The fixed-AO
+    # kernel must respond to the generators selected by each level.
+    for entry in data:
+        entry["g_Ry"] = .7*entry["g_pulay_Ry"]
     u = rng.normal(size=(6, 3))*.3
     cart = np.exp(-2j*np.pi*np.outer(q[:, 0], k)) @ u.reshape(3, 6)/3
-    a, b = model._potentials(-1.5*cart/phases)
     D = np.zeros((3, 2, 3, 2), complex)
     H = np.zeros_like(D)
     for i in range(3):
@@ -62,9 +65,10 @@ def check_interband(sc, evaluate, screening=None):
             H[partner[plus[i, j]], :, k] += np.einsum('a,b,abkmn->kmn', cart[i], cart[j], h[i, j])
     X = sc.x.reshape(9, 9)
 
-    def displaced(t):
-        sites, all_c = sc.displaced(t*u)
-        matrix = np.diag(g.e.ravel())+t*D.reshape(6, 6)+.5*t*t*H.reshape(6, 6)
+    def displaced(t, level):
+        sites, all_c = sc.displaced(t*u) if level == 2 else (sc.sites, sc.c)
+        d1, d2 = (.7*D, .4*H) if level == 0 else (D, H)
+        matrix = np.diag(g.e.ravel())+t*d1.reshape(6, 6)+.5*t*t*d2.reshape(6, 6)
         np.testing.assert_allclose(matrix, matrix.conj().T, atol=1.e-12)
         energy, eig = np.linalg.eigh(matrix)
         c = all_c @ eig
@@ -78,8 +82,26 @@ def check_interband(sc, evaluate, screening=None):
         one = np.kron(np.eye(3), blocks[1])-np.kron(blocks[0].T, np.eye(3))
         return X.conj() @ one @ X.T + evaluate(sites, sep)
 
-    step = .002
-    ref = displaced(0.)
-    p, m = displaced(step), displaced(-step)
-    np.testing.assert_allclose(a, (p-m)/(2*step), atol=2.e-6, rtol=0)
-    np.testing.assert_allclose(b, (p+m-2*ref)/(2*step**2), atol=8.e-6, rtol=0)
+    def compare(level):
+        opts = dict(level=level, screening=screening)
+        second = archive if level else dict(archive, vertex="fixed", g2_Ry=.4*g2)
+        model = from_dfpt(roots, reversed(data), second_order=second, **opts)
+        linear = from_dfpt(roots, data, **opts)
+        np.testing.assert_allclose(model.coupling_ry, linear.coupling_ry, atol=2.e-12, rtol=0)
+        a, b = model._potentials(-1.5*cart/phases)
+        step = .002
+        ref = displaced(0., level)
+        p, m = displaced(step, level), displaced(-step, level)
+        np.testing.assert_allclose(a, (p-m)/(2*step), atol=2.e-6, rtol=0)
+        np.testing.assert_allclose(b, (p+m-2*ref)/(2*step**2), atol=8.e-6, rtol=0)
+
+    compare(2)
+    with patch("lr.kernel_motion.ao_connection", side_effect=AssertionError("AO connection")), \
+         patch("lr.kernel_hessian.PolarTransport", side_effect=AssertionError("AO Hessian")), \
+         patch("ri.motion.fit_periodic", wraps=fit_periodic) as fit:
+        for level in (0, 1):
+            compare(level)
+        for call in fit.call_args_list:
+            assert not call.kwargs.get("derivatives") and not call.kwargs.get("hessians")
+        if screening is not None:
+            fit.assert_not_called()

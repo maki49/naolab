@@ -51,8 +51,8 @@ class Interband:
         return t
 
     def add(self, q, vertices, valid):
-        # For the one-body Hessian retain just the two cross-gap rectangles.
-        # L2 also needs D_diag to rotate the kernel legs to second order.
+        # A first rotation needs only the two cross-gap rectangles.
+        # The second generator also depends on D_diag at every level.
         for nu in np.flatnonzero(valid):
             d = vertices[nu]
             if self.keep_diagonal:
@@ -92,7 +92,7 @@ class Interband:
         return out
 
     def project(self, q, op):
-        """Linear part in D or D2, including the L2 kernel's generator response."""
+        """Linear part in D or D2, including the kernel's generator response."""
         result = np.stack([value for _, _, value in self.basis.scattering(self.basis.q[q], op)])
         if self.action is not None:
             result = result+self.action(q, self._rotate(q, op))

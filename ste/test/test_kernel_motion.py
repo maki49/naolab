@@ -15,6 +15,7 @@ from lr.excitons import ExcitonBasis, ExcitonSector
 from lr.finite_q import FiniteQTDA
 from lr.kernel_motion import _direct, kernel_basis_response
 from lr.kernel_hessian import kernel_basis_hessian
+from lr.kernel_rotation import kernel_rotation_response
 from lr.periodic_orbitals import PeriodicOrbitals
 from periodic.images import image_displacements
 from ri.integrals import ri_tables
@@ -148,6 +149,23 @@ class Supercell:
 
 
 class KernelTest(unittest.TestCase):
+    @staticmethod
+    def compare_rotations(roots, doubled, *, screening=None, spinor=False):
+        """A spin-independent rotation gives the same scalar response."""
+        rng = np.random.default_rng(362)
+        a = rng.normal(size=(len(roots), 6, 3))
+        t = a[..., None, None]*np.array([[0., 1.], [-1., 0.]])
+        # Match generators at opposite transfers by reverse adjunction.
+        if len(t) == 3:
+            t[2] = -t[1][:, roots[2].partner].swapaxes(-2, -1)
+        partner = np.kron(t, np.eye(2)) if spinor else np.stack([t, t], axis=2)
+        one, two = screening or (None, None)
+        linear, hessian = kernel_rotation_response(roots, screening=one, rotations=t)
+        other, curvature = kernel_rotation_response(doubled, screening=two, rotations=partner)
+        for i in range(len(t)):
+            np.testing.assert_allclose(linear(i, t[i, 0]), other(i, partner[i, 0]), atol=2e-12, rtol=0.)
+        np.testing.assert_allclose(curvature, hessian, atol=2e-12, rtol=0.)
+
     def test_direct_projection(self):
         rng = np.random.default_rng(901)
 
@@ -183,6 +201,7 @@ class KernelTest(unittest.TestCase):
         collinear = replace(scalar, sector=sector, x=np.vstack([scalar.x, scalar.x])/np.sqrt(2))
         for response in (kernel_basis_response, kernel_basis_hessian):
             np.testing.assert_allclose(response([scalar]), response([collinear]), atol=1e-12)
+        self.compare_rotations([scalar], [collinear])
 
     @unittest.skipUnless(find_spec("pylri") and find_spec("pyabacus.ModuleRI"), "needs RI exchange")
     def test_ddh(self):
@@ -242,5 +261,6 @@ class KernelTest(unittest.TestCase):
             # cross metric is amplified by the second difference.
             dd = sc.check_hessian(evaluate, dk, gw, step=.005)
             check_interband(sc, evaluate, gw)
+            self.compare_rotations(sc.basis.roots, spinors, screening=(gw, doubled), spinor=True)
             np.testing.assert_allclose(kernel_basis_hessian(spinors, screening=doubled), dd, atol=2e-12)
             np.testing.assert_allclose(kernel_basis_response(spinors, screening=doubled), dk, atol=2e-12)
