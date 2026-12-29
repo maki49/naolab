@@ -73,6 +73,7 @@ class Excitations:
     spin: str = "singlet"
     solver: str = "numpy"
     interpolated: bool = False
+    gaps_ry: np.ndarray | None = None
 
 
 class _BSECache:
@@ -476,7 +477,7 @@ class GWScreening:
                 backend = "LibBSE" if native else "dense RI"
                 results[idx] = Excitations(self.g.k[idx].copy(), backend, *state, spin=spin,
                                             solver="elpa" if distributed else "numpy",
-                                            interpolated=screened is not None)
+                                            interpolated=screened is not None, gaps_ry=2*gaps(idx))
                 pending.remove(idx)
         return [results[iq] for iq in requested]
 

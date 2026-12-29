@@ -17,6 +17,7 @@ class ExcitonSector:
     channels: list
     tda: object | None = None
     bse_spin: str | None = None
+    gaps_ry: np.ndarray | None = None
 
     @classmethod
     def from_tda(cls, root):
@@ -41,7 +42,8 @@ class ExcitonSector:
         channels = [(0, slice(0, g.no), slice(g.no, nb), x)]
         partner = k_partners(g.k, g.weights, states.q)
         spin = None if getattr(states, "interpolated", False) else getattr(states, "spin", "singlet")
-        return cls(g, states.q, partner, 2*states.energies[:n], channels, bse_spin=spin)
+        return cls(g, states.q, partner, 2*states.energies[:n], channels, bse_spin=spin,
+                   gaps_ry=getattr(states, "gaps_ry", None))
 
 
 def _scattering(X, Y, electron, hole, minus):

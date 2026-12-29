@@ -115,7 +115,7 @@ def _add_kernel(basis, coupling, z, order, level, mixing, screening, symmetry):
     return second
 
 
-def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, screening=None,
+def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, sternheimer=True, screening=None,
               kernel_symmetry=False, second_order=None, skip_imaginary=False):
     """Consume dfpt.run.calculate dictionaries in any order, once per exciton Q.
 
@@ -130,7 +130,11 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     interband_mixing=False to omit these terms while retaining the AO
     response selected by level. Supply full-band one-body derivatives
     without the mixing correction.
-    Pass screening=gw for BSE roots whenever mixing or level 2 is active.
+    By default, order 2 also eliminates omitted TDA roots within the same
+    band window by projected Sternheimer solves. Set sternheimer=False to
+    keep only the explicit quadratic vertex. This is independent of level
+    and interband_mixing. Complete transition spaces need no extra solves.
+    Pass screening=gw for BSE kernel motion or external response.
     Set kernel_symmetry=True for spatial reduction of scalar TDA kernel motion.
 
     For a quadratic model pass a dfpt.second_order.FiniteDisplacements object
@@ -158,6 +162,13 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
         raise ValueError("STE requires the same number of roots at every Q")
     E = np.stack([r.energies_ry for r in basis.roots])
     N, ns = E.shape
+    dim = sum(np.prod(x.shape[1:]) for *_, x in basis.roots[0].channels)
+    external = order == 2 and sternheimer and ns < dim
+    if external:
+        for r in basis.roots:
+            if not (r.bse_spin or callable(getattr(r.tda, "apply", None))):
+                raise ValueError("Sternheimer needs FiniteQTDA or resonant BSE sectors. "
+                                 "Set sternheimer=False for projection-only data.")
     fd = None
     if order == 2 and not isinstance(second_order, Mapping):
         from dfpt.second_order import FiniteDisplacements
@@ -186,6 +197,7 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     G = np.zeros((N, nm, N, ns, ns), complex)
     masses = None
     mixing = Interband(basis, keep_diagonal=order == 2) if interband_mixing else None
+    first = mixing.first if mixing is not None else {}
     seen = np.zeros(N, bool)
     for d in responses:
         if np.shape(d["q"]) != (3,):
@@ -224,7 +236,10 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
         w[i, valid] = 2*np.sqrt(w2[valid])  # Ha to Ry. g_Ry is already normalized.
         if mixing is not None:
             mixing.add(i, vertices, valid)
-        if valid.any():
+        elif external:
+            for nu in np.flatnonzero(valid):
+                first[i, nu] = vertices[nu].copy()
+        if not external and valid.any():
             for _, source, block in basis.scattering(basis.q[i], vertices[valid]):
                 G[i, valid, source] = block
     if not seen.all():
@@ -232,10 +247,31 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     # Drop the last response from a streaming input before the displaced SCFs.
     del d, vertices
     dk2 = None
-    if level == 2 or mixing is not None:
+    if level == 2 or mixing is not None or external:
         from dfpt.phonons import zero_point_displacements
         z = zero_point_displacements(masses, omega2, e, w > 0)
+    if external:
+        from lr.kernel_columns import kernel_with_columns
+        from .sternheimer import add_response
+        kernel = ri = None
+        if level == 2 or mixing is not None or basis.roots[0].tda is None:
+            rotations = None if mixing is None else mixing.cartesian(z)
+            kernel, dk2, action, ri = kernel_with_columns(
+                basis, ao_motion=level == 2, rotations=rotations, screening=screening, symmetry=kernel_symmetry)
+            if mixing is not None:
+                mixing.action = action
+    elif level == 2 or mixing is not None:
         dk2 = _add_kernel(basis, G, z, order, level, mixing, screening, kernel_symmetry)
+    if dk2 is not None:
+        from dfpt.second_order import project_modes
+        dk2 = project_modes(dk2, masses, omega2, e, w > 0, inplace=True)
+    if external:
+        if dk2 is None:
+            dk2 = np.zeros((N, N, nm, nm, N, ns, ns), complex)
+        add_response(basis, first, G, dk2, e, z, kernel, ri)
+        del kernel, ri
+        if mixing is None:
+            first.clear()
     G2 = None
     if fd is not None:
         G2 = _displaced_quadratic(basis, fd, q_order, e, omega2, w > 0, mixing)
@@ -244,9 +280,5 @@ def from_dfpt(roots, responses, *, order=None, level=0, interband_mixing=True, s
     if order == 2 and mixing is not None:
         mixing.accumulate(G2)
     if dk2 is not None:
-        from dfpt.second_order import project_modes
-        # Both one-body input routes already contain their own endpoint
-        # terms. The frozen real-space interaction is separate and uses
-        # exactly the same two positive-phase zero-point displacements.
-        G2 += project_modes(dk2, masses, omega2, e, w > 0, inplace=True)
+        G2 += dk2
     return STEModel(basis.q, E, w, G, quadratic_ry=G2, eigenvectors=e, masses_u=masses)

@@ -65,7 +65,7 @@ class ProjectionTest(unittest.TestCase):
         second = dict(common, q=g.k[order], k_plus_q_qp=partners, g2_Ry=v[order][:, order],
                       eigenvectors=np.tile(np.eye(3), (3, 1, 1)), valid_mode=np.ones((3, 3), bool),
                       omega2_au=np.ones((3, 3)))
-        model = from_dfpt(self.roots, reversed(data), second_order=second, interband_mixing=False)
+        model = from_dfpt(self.roots, reversed(data), second_order=second, interband_mixing=False, sternheimer=False)
         for i in range(3):
             ref = np.zeros((2, 2), complex)
             for spin, no in enumerate((1, 2)):
@@ -80,9 +80,9 @@ class ProjectionTest(unittest.TestCase):
         for key, bad in (("eigenvectors", -second["eigenvectors"]), ("omega2_au", second["omega2_au"]*2),
                          ("k_plus_q_qp", (partners+1) % 3), ("nspin", 4)):
             with self.assertRaisesRegex(ValueError, key):
-                from_dfpt(self.roots, data, second_order=dict(second, **{key: bad}), interband_mixing=False)
+                from_dfpt(self.roots, data, second_order=dict(second, **{key: bad}), interband_mixing=False, sternheimer=False)
         with self.assertRaisesRegex(ValueError, "mesh"):
-            from_dfpt(self.roots, data, second_order=dict(second, q=g.k[[0, 0, 1]]), interband_mixing=False)
+            from_dfpt(self.roots, data, second_order=dict(second, q=g.k[[0, 0, 1]]), interband_mixing=False, sternheimer=False)
 
     @patch("lr.kernel_rotation.kernel_rotation_response", return_value=(lambda q, t: 0., None))
     def test_intermediate_bands_outside_lr_window(self, zero_kernel):
@@ -195,7 +195,7 @@ class ProjectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GWScreening"):
             from_dfpt(roots, responses, second_order=second)
         with patch("lr.kernel_rotation.kernel_rotation_response", return_value=(lambda q, t: 0., None)):
-            model = from_dfpt(roots, responses, second_order=second)
+            model = from_dfpt(roots, responses, second_order=second, sternheimer=False)
         basis = ExcitonBasis(roots)
         for nu, op in enumerate(p):
             projected = basis.one_body(g.k[0], op, ncells=3)

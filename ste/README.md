@@ -80,9 +80,9 @@ model = from_dfpt(roots, (calculate(ground, q) for q in g.k), screening=gw, skip
 
 设为 `interband_mixing=False` 时，保留所选 `level` 的全部 AO 移动响应，去掉价导带转动及其与 AO 导数的交叉项。可复用位移 SCF 缓存或完整的二阶电子矩阵元。若 `responses` 是一次性迭代器，每次调用前需重新创建。
 
-要单独提取交叉项，令 $G_{\ell,b}$ 为同一规范下级别 $\ell$、混合开关取 $b=0,1$ 的顶角。对 `quadratic_ry` 计算 $(G_{2,1}-G_{1,1})-(G_{2,0}-G_{1,0})$ 即得二阶交叉项。对 `coupling_ry` 做同样的差应为零。此关系适用于自洽求解前的顶角矩阵。
+要单独提取核的显式交叉项，先设 `sternheimer=False`。令 $G_{\ell,b}$ 为同一规范下级别 $\ell$、混合开关取 $b=0,1$ 的顶角。对 `quadratic_ry` 计算 $(G_{2,1}-G_{1,1})-(G_{2,0}-G_{1,0})$ 即得二阶交叉项。对 `coupling_ry` 做同样的差应为零。此关系适用于自洽求解前的顶角矩阵。
 
-从归档重建 LR 根时，开启混合或选用 L2 都需提供核。使用与原计算相同的泛函和带窗，为每个 `ExcitonSector` 传入对应的 `tda=FiniteQTDA(g, Q, ...)`，可以复用保存的振幅和能量。GW–BSE 则传入 `screening=gw`。L0 和 L1 关闭混合后可只提供能量、振幅和单粒子数据。
+从归档重建 LR 根时，开启混合、选用 L2 或补偿截断激子响应都需提供核。使用与原计算相同的泛函和带窗，为每个 `ExcitonSector` 传入对应的 `tda=FiniteQTDA(g, Q, ...)`，可以复用保存的振幅和能量。GW–BSE 则传入 `screening=gw`。L0 和 L1 同时关闭两种修正后可只提供能量、振幅和单粒子数据。
 
 两种设置均使用全带 DFPT 顶角。开启混合时，价带与导带之间须有正能隙。不要把分别输运后的差分或能级曲率直接作为 `g2_Ry`，以免重复计算。
 
@@ -230,7 +230,35 @@ $$
 
 同端的 $T^{IJ}$ 包含电子和空穴各求一次导数的两项。局域核的跨端项在中间动量 $[Q+p]$ 或 $[Q+q]$ 作用于一阶跃迁密度。L0、L1 保留转动的二阶生成元、归一化项及两条一阶转动的乘积。L2 加入 AO 几何导数和交叉项。杂化交换和 BSE 在 L2 还需计算 [RI 拟合系数与辅助基度量](../ri/curvature.py)的二阶导数。BSE 此时沿用一阶的冻结屏蔽延拓，包含移动与平衡辅助函数的交叉度量曲率。以上均不对 XC 核或介电函数本身求导。
 
-[`kernel_basis_hessian(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_hessian.py) 默认返回纯 AO 几何项投影到激子态的笛卡尔导数，轴为 `[q,p,I,J,Q,final,initial]`，单位 $\mathrm{Ry}/\mathrm{Bohr}^2$。`return_first=True` 同时返回一阶和二阶结果，复用平衡 RI 拟合。L2 开启价导带混合时，`from_dfpt` 还传入 `rotations`，得到 AO 一阶导数、含一阶转动及其乘积的二阶导数和核的线性映射。该映射分别作用于一阶和二阶转动生成元，后者还需要 `g2_Ry` 的跨带块。`kernel_symmetry=True` 时，在初末激子之外还要分别还原两条位移腿。`from_dfpt` 做双声子投影后将修正加到 `model.quadratic_ry`，无需额外的位移 SCF。由一阶顶角引起的激子混合仍通过对角化处理。若激发态晶格 Hessian 非正定，二次模型可能没有稳定极小值。
+[`kernel_basis_hessian(roots, screening=None, symmetry=False)`](../lr-mbpt/src/kernel_hessian.py) 默认返回纯 AO 几何项投影到激子态的笛卡尔导数，轴为 `[q,p,I,J,Q,final,initial]`，单位 $\mathrm{Ry}/\mathrm{Bohr}^2$。`return_first=True` 同时返回一阶和二阶结果，复用平衡 RI 拟合。L2 开启价导带混合时，`from_dfpt` 还传入 `rotations`，得到 AO 一阶导数、含一阶转动及其乘积的二阶导数和核的线性映射。该映射分别作用于一阶和二阶转动生成元，后者还需要 `g2_Ry` 的跨带块。`kernel_symmetry=True` 时，在初末激子之外还要分别还原两条位移腿。`from_dfpt` 做双声子投影后将修正加到 `model.quadratic_ry`，无需额外的位移 SCF。保留态之间的一阶顶角混合仍通过对角化处理。若激发态晶格 Hessian 非正定，二次模型可能没有稳定极小值。
+
+## 截断激子空间的二阶修正
+
+`from_dfpt(..., sternheimer=True)` 默认在二阶补上同一 LR 带窗中被截掉的激子响应。一阶模型和保留全部跃迁的二阶模型不做额外求解。该开关独立于 `level` 和 `interband_mixing`。比较两种效应时可在同一批 DFPT 和位移数据上切换下表中的参数。
+
+| `interband_mixing` | `sternheimer` | 显式 AO 项之外的修正 |
+|---|---|---|
+| False | False | 无 |
+| True | False | 价导带混合 |
+| False | True | 截断激子响应 |
+| True | True | 用含价导带混合的一阶顶角计算截断响应 |
+
+对于初态 $X_i$ 和声子 $(q,\nu)$，在 $J=[Q_i+q]$ 的完整跃迁基上构造 $f_i=V_{q\nu}X_i$。$V$ 包含所选级别的单粒子项和[核的一阶作用](../lr-mbpt/src/kernel_columns.py)。令 $X_J$ 的各列为 $J$ 处全部保留根，$A_J$ 为平衡 TDA 算符。程序将同一个 $f_i$ 分成保留态顶角与外部响应的源项。
+
+$$
+G_{q\nu,:,i}=X_J^\dagger f_i,\qquad R_J=1-X_J X_J^\dagger,\qquad
+R_J(A_J-E_i)R_J y_i=-R_J f_i,\qquad X_J^\dagger y_i=0 .
+$$
+
+沿一个实位移方向，把到达同一中间动量的列组成 $F$ 和 $Y$，则增加的二阶泰勒系数为
+$$
+\Delta U=\tfrac12(F^\dagger Y+Y^\dagger F).
+$$
+一般的两个声子指标还需反转左腿的动量、用 $e(q)^T e(-q)$ 还原声子规范，再对两种声子顺序取平均。保留态不进入分母，后续 STE 对角化不会重复计数。不同修正共用一阶顶角，两项曲率一般不能直接相加。
+
+[求解器](src/sternheimer.py) 按中间动量分批，用 GMRES 迭代，仅用能隙作预条件。默认相对残差阈值为 $10^{-9}$。若截断处存在简并或近共振，宜扩大每个 $Q$ 的保留态数，保持整个简并子空间。未收敛会报错。GW–BSE 需要原 `GWScreening` 和 `solve_many` 返回的准粒子跃迁能隙 `gaps_ry`。补偿范围限于原有的占据带和空带窗口。只给出激子空间内的 $G$ 或 `STEModel` 无法重建外部响应。
+
+若只考察一个方向，`ste.projected_response(apply, energies_ry, retained, columns, diagonal_ry=gaps)` 接受平衡算符的向量作用、初态能量、形状为 `(transition, retained root)` 的保留态矩阵，以及 `(..., initial root, transition)` 的 $f_i$，返回同形状的 $y_i$。[完整谱求和测试](test/test_sternheimer.py) 覆盖独立的复声子规范、不同初末态分母、DDH 和共振 BSE。
 
 ## 直接输入模型
 

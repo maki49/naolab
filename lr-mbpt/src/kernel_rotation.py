@@ -20,13 +20,15 @@ def kernel_rotation_response(roots, *, screening=None, symmetry=False, rotations
     return KernelRotation(basis, plus, ri), hessian
 
 
-def _ri_action(root, fields, ri):
-    """K X in the vv and cc windows. Keep at most one k pair of RI vertices."""
+def _ri_action(root, fields, ri, *, amplitudes=None):
+    """K X in selected output windows. Keep at most one k pair of RI vertices."""
     from ri.low_rank import matrix_pairs
 
     products, alpha, factor = ri
     base = products.base
     _, occ, virt, amp = root.channels[0]
+    if amplitudes is not None:
+        amp = amplitudes
     nk = len(root.partner)
     scale = 2./nk
     for k, l, _ in matrix_pairs(nk, products.comm):

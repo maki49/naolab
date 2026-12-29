@@ -170,7 +170,7 @@ class PairCurvature:
         return out.reshape(b.shape)
 
 
-def curvatures(products, frame, partner, minus, *, rotations=None):
+def curvatures(products, frame, partner, minus, *, rotations=None, first=False):
     """Build H_scr at equilibrium once. Keep at most one RI Hessian component."""
     if frame is None:
         # One equilibrium half transform and one cache for all directions.
@@ -182,6 +182,10 @@ def curvatures(products, frame, partner, minus, *, rotations=None):
         correction[t] = np.linalg.solve(v.T, np.linalg.solve(v, w-v).T).T
     for x in range(3):
         dx = products.derivative_products(x)
+        if first:
+            yield (x, None), PairCurvature(products, frame, partner, minus, (x, x), (dx, dx, None),
+                                          correction, rotations)
+            continue
         for y in range(x, 3):
             dy = dx if y == x else products.derivative_products(y)
             dxy = products.derivative_products(frame.component[x][y], second=True)
