@@ -129,10 +129,9 @@ def casida_roots(hamiltonian, gaps, nroots, tol, *, comm=None, independent=False
                 return iterate(width)
             except EigenpairConvergenceError:
                 if width == maximum:
-                    # A low-rank interaction can also give linearly dependent search directions.
-                    if n <= 64 or n < 10*k:
-                        return lanczos()
-                    raise
+                    # Clustered multiplets can exhaust independent block directions.
+                    # Keep the fallback matrix-free and check the same true residual.
+                    return lanczos()
                 width = min(2*width, maximum)
 
     if isinstance(hamiltonian, np.ndarray):

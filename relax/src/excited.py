@@ -21,8 +21,8 @@ class LRSurface(DFTSurface):
         if nroots is not None and (not isinstance(nroots, (int, np.integer)) or nroots <= target):
             raise ValueError("nroots must include the initial target")
         self.target, self.nroots, self.nvirt = int(target), nroots, nvirt
-        if degen_mode not in ("state", "average") or not 0 <= degen_thr < np.inf:
-            raise ValueError("Choose state or average and a nonnegative degeneracy threshold (Ry)")
+        if degen_mode not in ("state", "average", "jt") or not 0 <= degen_thr < np.inf:
+            raise ValueError("Choose state, average or jt and a nonnegative degeneracy threshold (Ry)")
         if self.mode == 1 and degen_mode != "average":
             if symmetry == 1:
                 raise ValueError("Use average for a symmetry-constrained excited-state relaxation")
@@ -38,6 +38,13 @@ class LRSurface(DFTSurface):
             self.response.update(exchange_backend=scf.get("exx_backend", "libri"),
                                  low_rank_exchange=scf.get("low_rank_exchange", "off"))
 
+    def start_jt(self):
+        """Start a fresh ASE optimization at the last accepted average geometry."""
+        if self.degen_mode != "average" or self.accepted is None:
+            raise ValueError("Expected an accepted average point")
+        self.mode = -1
+        self.degen_mode = "jt"
+
     def _match(self, op, previous, projected):
         count = self.nroots or min(op.gaps.size, max(6, self.target+2))
         if not self.target < count <= op.gaps.size:
@@ -47,7 +54,8 @@ class LRSurface(DFTSurface):
             count = max(count, previous.x.shape[1])
         while True:
             roots = op.solve(count, tol=self.lr_tol, initial_guess=guess)
-            target, group, info = select_group(roots, self.target, self.degen_thr, previous, projected)
+            target, group, info = select_group(
+                roots, self.target, self.degen_thr, previous, projected, reference_first=self.degen_mode == "jt")
             if not self.degen_thr or count-1 not in group or count == op.gaps.size:
                 break
             # Request at least one root above the group to certify its upper edge.
@@ -78,13 +86,30 @@ class LRSurface(DFTSurface):
             projected = project_reference(previous, g, c, no, self.radial, self.comm)
         roots, target, group, info = self._match(op, previous, projected)
         energies = roots.energies_ry[list(group)]
-        result = op.excitation_forces(roots.amplitudes[list(group)])
+        x = roots.amplitudes[list(group)]
         omega = float(energies.mean())
-        mixing = np.eye(len(group))[group.index(target)]
-        point.info.update(info, target=target, group=group, dimension=len(group),
+        if self.degen_mode == "jt" and len(group) > 1:
+            from lr.jt import find_direction, force_matrix
+            if np.ptp(energies) > max(10*self.lr_tol, 1.e-8) and not self.comm.rank:
+                warnings.warn("JT group has a finite splitting. Check degen_thr and the reported spread", RuntimeWarning)
+            matrix, residuals = force_matrix(op, x, point.forces)
+            branch = find_direction(matrix, self.system.movable)
+            mixing, point.forces = branch.mixing, branch.force
+            distortion = float(np.linalg.norm((point.forces-branch.symmetric)*self.system.movable))
+            if not self.comm.rank and distortion < 1.e-8:
+                warnings.warn("No accessible first-order Jahn-Teller distortion", RuntimeWarning)
+            info.update(jt_slope=branch.slope, jt_force=distortion,
+                        jt_symmetric=float(np.linalg.norm(branch.symmetric*self.system.movable)),
+                        jt_iterations=branch.iterations, jt_agreeing=branch.agreeing, jt_starts=branch.starts,
+                        jt_mixing=mixing.tolist(), jt_direction=branch.displacement.tolist())
+        else:
+            result = op.excitation_forces(x)
+            residuals = result.z_residuals
+            mixing = np.eye(len(group))[group.index(target)]
+            point.forces = point.forces + result.forces.mean(axis=0)
+        point.info.update(info, degen_mode=self.degen_mode, target=target, group=group, dimension=len(group),
                           omega_Ry=omega, spread_Ry=float(np.ptp(energies)), nroots=roots.x.shape[1],
-                          lr_residual=float(roots.residuals_ry.max()), z_residual=float(result.z_residuals.max()))
+                          lr_residual=float(roots.residuals_ry.max()), z_residual=float(residuals.max()))
         point.reference = Reference(point.sites, c, roots.x, group, mixing)
         point.energy += omega
-        point.forces = point.forces + result.forces.mean(axis=0)
         return point

@@ -52,3 +52,27 @@ class ExcitedTest(unittest.TestCase):
         self.assertGreater(a.history[-1]["score"], .99)
         np.testing.assert_allclose(a.atoms.get_forces(), b.atoms.get_forces(), atol=1.e-8)
         self.assertAlmostEqual(a.atoms.get_potential_energy(), b.atoms.get_potential_energy(), places=9)
+
+    def test_jt_ch4(self):
+        from relax import optimize
+        require_kxc()
+        surface = LRSurface(ROOT/"relax/examples/ch4", target=0, nroots=6, nvirt=29,
+                            degen_mode="average", symmetry=1, libxc=LIBXC, casida_solver="direct")
+        self.addCleanup(surface.close)
+        average = optimize(surface, steps=0)
+        surface.start_jt()
+        result = optimize(surface, steps=1, fmax=1.e-9, maxstep=.003)
+        a, b = result.history
+        self.assertAlmostEqual(a["energy_eV"], average.history[0]["energy_eV"], places=7)
+        self.assertEqual((a["dimension"], b["dimension"]), (3, 1))
+        self.assertGreater(a["jt_force"], .01)
+        self.assertEqual(a["jt_starts"], 7)
+        self.assertAlmostEqual(np.linalg.norm(a["jt_mixing"]), 1.)
+        self.assertGreater(b["overlap"], .99)
+        self.assertGreater(b["score"], .99)
+        self.assertLess(b["subspace_score"], .34)
+        self.assertTrue(b["optimizer_reset"])
+        self.assertLess(b["energy_eV"], a["energy_eV"])
+        self.assertIsNone(surface.accepted.symmetry)
+        step = result.atoms.positions-average.atoms.positions
+        np.testing.assert_allclose(step/np.linalg.norm(step), a["jt_direction"], atol=1.e-10)

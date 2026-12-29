@@ -42,3 +42,31 @@ print(result.converged, result.atoms.positions, result.history[-1])
 按能量升序分组，组内能量跨度小于 `degen_thr`（默认 $10^{-6}$ Ry）。若选中的组达到求解窗口上边界，会扩大根数复算，直至确认边界或求完活性空间。初始步选中包含 target 的组，以后按相邻几何的重叠矩阵 $M$ 最大化 $\|M\|_F^2/\max(d_\mathrm{old},d_\mathrm{new})$。history 给出匹配得分、次优得分、双向覆盖率和奇异值。低覆盖率和并列候选会触发警告。只对选中组的每个成员解一次 Z 方程，分别平均激发能和激发能力，再各加一次基态贡献。分裂、合并时请检查历史中的组维数和能量跨度。
 
 在 `average` 下可以指定 `symmetry=1`，保留离子空间群，逐步分析并约化 SCF。每步从代表点恢复完整的布洛赫轨道，$q=0$ 的 TDA、Z 和跨步重叠使用完整网格，网格点的原始顺序始终不变。实 Γ 点沿用 Γ 专用实现。多 $k$ 点响应使用 CPU 和 MPI 网格分布，HSE 采用 Γ 中心均匀网格和 RI 密度分解。单态模式默认关掉输入文件中的空间群约束，避免压掉破缺对称性的力。
+
+## Jahn–Teller 畸变和分支跟踪
+
+可从简并几何直接搜索畸变。CH₄ 的低截断算例用于复现原生的三重简并分裂。
+
+```bash
+.venv/bin/python -m relax relax/examples/ch4 --target 0 --nroots 6 --nvirt 29 --degen-mode jt --maxstep .003 --libxc /path/to/libxc.so
+```
+
+也可以先在对称构型上收敛组平均，再关闭空间群约束、保留已接受的参考态和径向表，用新的优化器沿分支下降。
+
+```python
+from relax import LRSurface, optimize
+
+surface = LRSurface("relax/examples/ch4", target=0, nroots=6, nvirt=29,
+                    degen_mode="average", symmetry=1, libxc="/path/to/libxc.so")
+try:
+    avg = optimize(surface, maxstep=.03, fmax=.03, trajectory="average.traj")
+    if avg.converged and avg.history[-1]["dimension"] in (2, 3):
+        surface.start_jt()
+        branch = optimize(surface, maxstep=.01, fmax=.03, trajectory="jt.traj")
+finally:
+    surface.close()
+```
+
+`jt` 支持二重和三重简并。在允许移动的坐标上联合搜索电子混合系数与原子位移。每个实振幅组需 $d(d+1)/2$ 次 Z 求解，复振幅用额外的相对相位探针恢复厄米力矩阵，共 $d^2$ 次。多起点交替搜索给出所找到的最大力分支。history 包含归一化方向、混合系数、共同分量和破缺对称性分量的模长（Ry/Bohr），以及收敛到相同斜率的起点数。
+
+简并点以组平均能量和所选分支力启动。只有精确简并时线性组合仍是本征态，有限劈裂会触发诊断，需结合 `spread_Ry` 选择分组阈值。后续步骤按上一步实际混合态到当前组的投影权重排序，子空间分数用于打破并列。组维数改变时重置优化器历史，分裂为单根后只求该根的力。JT 模式禁用空间群约束，仍遵守 STRU 的冻结标志。

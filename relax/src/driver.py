@@ -28,6 +28,11 @@ def optimize(surface, *, optimizer="bfgs", fmax=.03, steps=100, maxstep=.1, traj
     with OPTIMIZERS[optimizer](atoms, maxstep=maxstep, trajectory=trajectory, logfile=logfile) as opt:
         for converged in opt.irun(fmax=fmax, steps=steps):
             point = calculator.commit(atoms)
+            if (history and point.info.get("degen_mode") == "jt"
+                    and history[-1]["dimension"] != point.info["dimension"]):
+                # The branch has split or merged. Discard secant pairs across the change.
+                opt.initialize()
+                point.info["optimizer_reset"] = True
             maximum = float(np.linalg.norm(atoms.get_forces(), axis=1).max())
             history.append(dict(step=opt.nsteps, energy_eV=atoms.get_potential_energy(),
                                 fmax=maximum, **point.info))
