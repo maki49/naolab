@@ -202,6 +202,31 @@ def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., f
     return tuple((1-alpha)*left + right for left, right in zip(x, c))
 
 
+def scalar_gga(rho, sigma, functional, libxc=None, *, order=2, ground=False):
+    """Scalar vxc/fxc/kxc and d(sigma_eff)/d(sigma) for the same local model.
+
+    PBE ground and response share the low-gradient switch. Screened LR uses
+    the ABACUS floor only in the argument to Libxc, preserving explicit gradients.
+    """
+    if isinstance(functional, Hybrid) and functional.name != "pbe0":
+        mask = sigma > HSE_SIGMA_FLOOR
+        s = sigma if ground else np.maximum(sigma, HSE_SIGMA_FLOOR)
+        # Some LRC PBE models have divergent KXC below the SCF density cutoff.
+        # Use the same vacuum domain for all their response orders.
+        cutoff = 1e-14 if functional.name == "hse" and order > 1 else 1e-10
+        fields = range_coefficients(rho, s, functional, libxc, order, cutoff)
+        return fields, mask
+    alpha = functional.full if isinstance(functional, Hybrid) else 0.
+    if not ground and isinstance(functional, Hybrid):
+        # Keep the Libxc PBE0 LR convention used by finite-Q and native DDH.
+        return pbe_coefficients(rho, sigma, libxc, order, 1.e-14, alpha=alpha), True
+    active = (rho > 1.e-6) & (sigma >= 1.e-10)
+    fields = pbe_coefficients(abs(rho), np.where(active, sigma, 0.), libxc, order, 1.e-10, alpha=alpha)
+    # Differentiating the switch within a smooth interval removes every
+    # derivative containing at least one sigma index on its inactive branch.
+    return tuple(f if i in (0, 2, 5) else np.where(active, f, 0.) for i, f in enumerate(fields)), active
+
+
 def pbe_derivatives(rho, sigma, libxc=None, *, alpha=0., functional="pbe"):
     """PBE/PBEsol/PBE0 local response (v_sigma, f_rhorho, f_rhosigma, f_sigmasigma)."""
     return pbe_coefficients(rho, sigma, libxc, 2, 1e-14, alpha=alpha, functional=functional)[1:]

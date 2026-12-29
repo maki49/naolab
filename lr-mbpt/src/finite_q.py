@@ -20,7 +20,7 @@ from xc import derivatives_lda, gga_response, hse_derivatives, pbe_derivatives
 from xc.core import CoreCharge
 from xc.fields import LocalXC
 from xc.hybrids import HYBRIDS, RSH, hybrid
-from xc.libxc import HSE_SIGMA_FLOOR, range_coefficients
+from xc.libxc import scalar_gga
 from lr.periodic_orbitals import PeriodicOrbitals
 from lr.transitions import TransitionSpace, unrestricted_orbitals
 from lr.solvers import SOLVERS, TDAEigenpairs, casida_roots
@@ -116,7 +116,7 @@ class FiniteQTDA:
             if g.nlcc:
                 core = CoreCharge(gamma, abs(np.linalg.det(g.lattice)), g.upf, g.input["pseudo_rcut"])
                 rho = rho + core.density(g.sites, g.species)/g.nspin
-            self.xc = LocalXC(rho, gamma, self.kernel, libxc, response=True)
+            self.xc = LocalXC(rho, gamma, self.kernel, libxc, response=True, alpha=self.alpha)
 
         defaults = inp if native_lr or hasattr(g, "spin_density") else {}
         self.space = TransitionSpace.build(g.no, g.e.shape[-1], len(g.k),
@@ -142,8 +142,7 @@ class FiniteQTDA:
                 self.grad0 = gamma.field((1j*gamma.g*gamma.keep[..., None])*gamma.spectrum(rho)[..., None]).real
                 sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
                 if self.kernel in RSH:
-                    self.gga = range_coefficients(rho, np.maximum(sigma, HSE_SIGMA_FLOOR),
-                                                  hybrid(self.kernel, inp), libxc, 2, 1e-14)[1:]
+                    self.gga = scalar_gga(rho, sigma, hybrid(self.kernel, inp), libxc)[0][1:]
                 elif self.kernel == "hse":
                     self.gga = hse_derivatives(rho, sigma, float(inp["exx_erfc_alpha"]), float(inp["exx_erfc_omega"]), libxc)
                 else:

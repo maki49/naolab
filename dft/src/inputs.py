@@ -192,6 +192,9 @@ class System:
             self.alpha, self.omega = h.scale, h.omega
             screened = not h.full and bool(h.erfc)
             extent = 1.5 if screened else (5. if self.functional in ("hf", "pbe0") else 1.)
+            # Pure long-range kernels strongly suppress high-frequency
+            # auxiliary modes. Differentiate the truncated metric inverse.
+            inv_thr = 1.e-6 if h.full and h.full+h.erfc == 0. else -1.
             self.ri = dict(**h.ri_kernel,
                            singularity_correction=inp.get("exx_singularity_correction",
                                                           "limits" if screened else "spencer").lower(),
@@ -199,7 +202,7 @@ class System:
                            lcao_dk=float(inp.get("lcao_dk", .01)), lcao_dr=float(inp.get("lcao_dr", .01)),
                            lcao_rmax=float(inp.get("lcao_rmax", 30)),
                            pca_threshold=float(inp.get("exx_pca_threshold", 1.e-4)),
-                           cs_inv_thr=float(inp.get("exx_cs_inv_thr", -1.)),
+                           cs_inv_thr=float(inp.get("exx_cs_inv_thr", inv_thr)),
                            rmesh_times=float(inp.get("exx_ccp_rmesh_times", extent)),
                            auxiliary_files=[case/el["abfs_file"] for el in elements if "abfs_file" in el])
             self.thresholds = dict(c_threshold=float(inp.get("exx_c_threshold", 1.e-4)),

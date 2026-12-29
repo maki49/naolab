@@ -7,6 +7,7 @@ import numpy as np
 from abacus_io import read_input
 from abacus_io.scf import SCFBands
 from linalg.parallel import map_tasks, root_call
+from xc.hybrids import HYBRIDS
 from lr.solvers import TDAEigenpairs, casida_roots
 
 
@@ -102,12 +103,12 @@ class GammaForce(TDAForce):
             inp = read_input(work/"INPUT")
             out = work/("OUT."+inp.get("suffix", "ABACUS"))
             kernel = read_input(out/"INPUT.info")["dft_functional"].lower()
-            if kernel == "hse":
+            if kernel in ("pbe", *HYBRIDS):
                 from lr.hybrid_tda import load_case
             elif kernel == "lda":
                 from lr.lda_force import load_case
             else:
-                raise ValueError("Expected LDA or HSE for analytic Gamma forces")
+                raise ValueError("Unsupported functional for analytic Gamma forces")
             bands = load_case(work, work)
         elif isinstance(state, (str, Path)):
             with np.load(state, allow_pickle=False) as saved:
@@ -117,10 +118,10 @@ class GammaForce(TDAForce):
         kernel = bands.fields["dft_functional"].lower()
         if kernel == "lda":
             from lr.lda_force import prepare
-        elif kernel == "hse":
+        elif kernel in ("pbe", *HYBRIDS):
             from lr.hse_force import prepare
         else:
-            raise ValueError("Expected LDA or HSE for analytic Gamma forces")
+            raise ValueError("Unsupported functional for analytic Gamma forces")
         return prepare(bands, **options)
 
     def legacy_result(self, nroots):

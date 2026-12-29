@@ -10,7 +10,9 @@ from ao.domain import grid_derivatives
 from linalg.parallel import get_comm, map_tasks, root_call
 from periodic.ewald import ion_force
 from ri.options import add_low_rank_argument
-from xc import HSE_SIGMA_FLOOR, gga_potential, gga_response, gga_third_response, hse_coefficients
+from xc import gga_potential, gga_response, gga_third_response
+from xc.libxc import scalar_gga
+from xc.hybrids import Hybrid
 from lr.force_symmetry import GammaDerivatives
 from lr.gamma_exchange import transition_field
 from lr.hybrid_tda import WaterTDA, load_case
@@ -24,12 +26,16 @@ class SemilocalForce:
     def __init__(self, system, rho, libxc, *, pointwise_floor=False):
         self.system = system
         self.domain = system.domain
-        sigma = np.einsum("...i,...i->...", system.grad0, system.grad0)
-        args = system.alpha, system.omega, libxc
-        coefficients = hse_coefficients(rho, sigma, *args, 1, 1e-10)
         hartree = self.domain.irfftn(.5*system.coulomb*self.domain.rfftn(rho))
+        self.hf = getattr(system, "kernel", None) == "hf"
+        if self.hf:
+            self.gs_potential = hartree
+            return
+        sigma = np.einsum("...i,...i->...", system.grad0, system.grad0)
+        model = system.model if hasattr(system, "model") else Hybrid("hse", 0., system.alpha, system.omega)
+        coefficients, _ = scalar_gga(rho, sigma, model, libxc, order=1, ground=True)
         self.gs_potential = hartree + 2*gga_potential(rho, system.grad0, sigma, coefficients, system.divergence)
-        raw = hse_coefficients(rho, sigma, *args, 2, 1e-14)[1:]
+        raw = scalar_gga(rho, sigma, model, libxc, ground=True)[0][1:]
         # KernelXC::Purpose::GroundStateResponse retries using the LR floor only on nonfinite raw coefficients.
         self.used_hessian_floor = bool(self.domain.sum(int(not all(np.isfinite(a).all() for a in raw))))
         floor = (system.vs, system.rr, system.rs, system.ss)
@@ -40,18 +46,22 @@ class SemilocalForce:
             self.gs_fxc = tuple(np.where(finite, a, b) for a, b in zip(raw, floor))
         else:
             self.gs_fxc = floor if self.used_hessian_floor else raw
-        self.kxc = hse_coefficients(rho, np.maximum(sigma, HSE_SIGMA_FLOOR), *args, 3, 1e-14)[5:]
+        fields, self.jacobian = scalar_gga(rho, sigma, model, libxc, order=3)
+        self.kxc = fields[5:]
         if self.domain.sum(int(not all(np.isfinite(a).all() for a in self.kxc))):
-            raise FloatingPointError('Nonfinite HSE third derivative')
-        self.jacobian = sigma > HSE_SIGMA_FLOOR
+            raise FloatingPointError('Nonfinite GGA third derivative')
 
     def gs_response(self, rho):
         spectrum = self.domain.rfftn(rho)
-        grad = self.system.gradient(spectrum)
         hartree = self.domain.irfftn(.5*self.system.coulomb*spectrum)
+        if self.hf:
+            return hartree
+        grad = self.system.gradient(spectrum)
         return hartree + 2*gga_response(rho, grad, self.system.grad0, self.gs_fxc, self.system.divergence)
 
     def third(self, density):
+        if self.hf:
+            return np.zeros_like(density)
         grad = self.system.gradient(self.domain.rfftn(density))
         fxc = self.system.vs, self.system.rr, self.system.rs, self.system.ss
         return 4*gga_third_response(density, grad, self.system.grad0, fxc, self.kxc,
@@ -81,10 +91,8 @@ def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=F
                       exchange_device=exchange_device, exchange_backend=exchange_backend,
                       low_rank_exchange=low_rank_exchange)
     comm = system.comm
-    if system.kernel != 'hse':
-        raise ValueError('An HSE06 closed-shell Gamma ground state is required')
     if int(system.input.get('nbspline', -1)) > 0:
-        raise ValueError('HSE local ionic forces currently require exact structure factors (nbspline=-1)')
+        raise ValueError('Gamma local ionic forces currently require exact structure factors (nbspline=-1)')
     grid = system.grid
     c, eps, occ = g.c, g.e, g.occ
     no, nactive = system.gaps.shape
@@ -94,7 +102,7 @@ def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=F
         raise ValueError('The Z response requires all KS orbitals (nbands=nao)')
     upf, charges = g.upf, g.charges
     if any(read_upf_header(path).get("pseudo_type") != "NC" for path in upf):
-        raise ValueError("HSE forces require norm-conserving pseudopotentials")
+        raise ValueError("Gamma forces require norm-conserving pseudopotentials")
     domain = system.domain
     basis = load_orbitals(system.orbital_files)
     overlap, ds, dt, dvnl, offsets = grid_derivatives(
@@ -106,7 +114,7 @@ def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=F
     gs_dm = (cr*occ)@cc.T
     rho_raw = ao_density(grid, gs_dm, symmetric=True)
     rho = rho_raw * (occ.sum()/(grid.grid_weight*domain.sum(rho_raw.sum())))
-    local = SemilocalForce(system, rho, libxc)
+    local = SemilocalForce(system, rho, libxc, pointwise_floor=g.out is None)
     ionic = LocalIonicPotential(system.lattice, system.positions, system.species, domain.mesh, upf,
                                 float(system.input['ecutrho']), pseudo_rcut=float(system.input['pseudo_rcut']), fft=domain)
     geometry = (system.lattice, system.positions, system.species, system.orbital_files)
@@ -115,11 +123,15 @@ def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=F
     vgs = ionic.field + local.gs_potential
 
     def exchange_force(left, right, operations):
+        if exx is None:
+            return np.zeros_like(system.positions)
         if operations:
             return exx.exchange_force(left, right, operations=operations)
         return exx.exchange_force(left, right)
 
     def mo_exchange(dm, x=None):
+        if exx is None:
+            return np.zeros((nmo, nmo))
         k = (exx.apply_exchange(dm) if x is None else
              transition_field(exx, dm, c[:, :no], x, c[:, no:]))
         return domain.sum(cr.T @ k @ cc)
