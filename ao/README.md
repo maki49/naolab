@@ -210,3 +210,30 @@ Si₁₆、$64^3$ 网格、一个 OpenMP 线程。下表使用 `--derivatives`�
 - `verify_two_center.py` 对 H 双原子 $10\times10$ 导数矩阵的最大绝对误差分别为动能 $3.452\times10^{-9}$、非局域赝势 $2.501\times10^{-10}$ Ry/Bohr。
 - `verify_grid_integrals.py --mesh 48` 对 Si 原胞 13 个平移的重叠矩阵最大误差为 $8.866\times10^{-7}$，积分电子数为 7.999994519，势与密度的伴随残差为 $3.553\times10^{-15}$。
 - 原生 ABACUS v3.11.0-beta14 的四项 Gint CTest 和一项邻居表 CTest 均通过。标准 Autotest 运行 `scf_out_dh`、`scf_force_stress` 和 `scf_out_hsr` 使用 2 个 MPI 进程，`01_LJ_Anderson` 按仓库配置使用 4 个 MPI 进程，各进程 1 个 OpenMP 线程，均匹配仓库参考。额外配置中，关闭 FFT 双中心积分后的 LCAO 数值以及 2 进程的 Anderson 轨迹与相应标准参考有差别。
+
+### Wannier90 overlaps
+
+`ao.wannier_overlaps(tables, lattice, sites, species, kpoints, C, edges, lmax=4)`
+returns the complex band matrix on each directed edge. Each integer row in
+`edges` is `(source, target, Gx, Gy, Gz)` with zero-based point indices.
+Use `ao.read_nnkp_edges(path, kpoints)` to load and verify a Wannier90 neighbor list. Pass the orbitals from the same KS
+run as the downstream amplitudes, with optional zero-based `bands` in
+Wannier file order. `PeriodicOrbitals.plane_wave_tables` supplies the radial
+tables. Increasing `lmax` checks the Rayleigh truncation; radial-table
+resolution is set by the caller. The phase uses the full transfer including
+the reciprocal image. In MPI, call collectively with `comm=ground.comm`,
+then on rank zero call `ao.write_mmn(path, len(kpoints), edges, overlaps)`.
+
+
+```python
+from ao import read_nnkp_edges, wannier_overlaps, write_mmn
+from lr.periodic_orbitals import PeriodicOrbitals
+
+ground = PeriodicOrbitals(run_directory)
+edges = read_nnkp_edges("seed.nnkp", ground.k)
+with ground.plane_wave_tables as tables:
+    m = wannier_overlaps(tables, ground.lattice, ground.sites, ground.species,
+                         ground.k, ground.c, edges, lmax=6, comm=ground.comm)
+if ground.comm.rank == 0:
+    write_mmn("seed.mmn", len(ground.k), edges, m)
+```
