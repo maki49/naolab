@@ -24,6 +24,10 @@ DFT、LR 和 DFPT 共用 `xc`。[Libxc 接口](libxc.py)按 Hartree 返回能量
 
 [分块检查](test_libxc.py)逐项比较单块和多块的标量、共线自旋及 HSE 系数。缺少 KXC 支持时跳过三阶导数验证。
 
+## 自旋极化响应
+
+[SpinKernel](spin_response.py) 在共线基态上使用 Libxc 的压缩排列。密度分量按上、下自旋排列，梯度内积按上上、上下、下下排列。`apply` 作用于两个通道的实或复跃迁密度，`third` 对实 Γ 点跃迁密度收缩两次并给出每个基态自旋通道上的势。两者输出均使用 Ry。`kxc` 的四块分别有 4、9、12、10 个独立分量。HSE06 的 LR 求值保留显式梯度，并在三阶响应中对截断后的参数应用链式法则。RSH 保留带符号的自旋交叉项。为避免 Libxc 478 在密度驻点的三阶导数放大舍入误差，`rsh` 和 `lc_wpbe` 的标量梯度平方下限为 $10^{-20}$，自旋分辨时同自旋分量的下限为该值的四分之一。[核的方向导数测试](../lr-mbpt/test/test_spin_kernel.py)
+
 ## 数值对照
 
 [超胞折叠验证](../lr-mbpt/FINITE_Q_TDA.md#超胞折叠验证)核对 LDA、PBE 和 HSE 的 TDA 矩阵。[LDA](../lr-mbpt/LDA_FORCE.md#验收与复跑)和 [HSE06](../lr-mbpt/HSE_FORCE.md#cpu-验收) 的水分子测试逐项比较解析力、原生力和中心差分。[DFPT 的 H₂ 算例](../dfpt/README.md#h₂-验收)检查 LDA 屏蔽势及其对声子和电声耦合的影响。

@@ -93,7 +93,8 @@ class Checkpoint:
                       density=p.density, history=encode(history), optimizer=encode(opt.state()))
         r = p.reference
         if r is not None:
-            arrays.update(coefficients=r.coefficients, amplitudes=r.x, group=r.group, mixing=r.mixing)
+            arrays.update(coefficients=r.coefficients, amplitudes=r.x, group=r.group, mixing=r.mixing,
+                          windows=np.asarray(r.windows, dtype=int))
         save_result(self.path, arrays)
 
     def restore(self):
@@ -116,6 +117,7 @@ class Checkpoint:
         if "group" in info:
             from lr.state_track import Reference
             point.reference = Reference(g.sites, data["coefficients"], data["amplitudes"],
-                                        tuple(map(int, data["group"])), data["mixing"])
+                                        tuple(map(int, data["group"])), data["mixing"],
+                                        tuple(map(tuple, data["windows"])))
         surface.accepted = point
         return history, decode(str(data["optimizer"]), always_array=False)

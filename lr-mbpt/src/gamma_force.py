@@ -4,9 +4,11 @@ from pathlib import Path
 
 import numpy as np
 
-from abacus_io import read_input
+from abacus_io import (cell_geometry, read_charge_mesh, read_input, read_nao_channels,
+                       read_stru, read_upf_header, require_core_free_pseudo)
 from abacus_io.scf import SCFBands
 from linalg.parallel import map_tasks, root_call
+from xc.hybrids import HYBRIDS
 from lr.solvers import TDAEigenpairs, casida_roots
 
 
@@ -23,7 +25,7 @@ class ExcitationForces:
 
 @dataclass
 class GammaOrbitals:
-    """Full scalar Gamma orbital space in the AO gauge of one SCF."""
+    """Full scalar or collinear Gamma orbital space in the AO gauge of one SCF."""
     lattice: np.ndarray
     sites: np.ndarray
     species: list
@@ -37,20 +39,64 @@ class GammaOrbitals:
     fields: dict
     auxiliary: tuple = ()
     out: Path | None = None
+    initial_moments: np.ndarray | None = None
+    symmetry_tol: float = 1.e-6
 
     @classmethod
     def from_bands(cls, g):
-        fields = dict(nb2d=8, ecutrho=g.cutoff, pseudo_rcut=g.rcut, nocc=g.no,
-                      nvirt=g.c.shape[-1]-g.no, dft_functional=g.functional, **g.exchange)
+        fields = dict(nb2d=8, ecutrho=g.cutoff, pseudo_rcut=g.rcut, dft_functional=g.functional,
+                      **g.exchange, **g.lr_defaults)
         return cls(g.lattice, g.sites, g.species, g.orbital_files, list(map(str, g.upf)), g.charges,
-                   g.mesh, g.c[0].real, g.e[0], g.occ[0], fields, tuple(g.auxiliary))
+                   g.mesh, g.c[..., 0, :, :].real, g.e[..., 0, :], g.occ[..., 0, :], fields, tuple(g.auxiliary),
+                   initial_moments=g.initial_moments, symmetry_tol=g.symmetry_tol)
+
+
+def load_case(repo, work):
+    """Use the same native real-orbital reader for all analytic force models."""
+    settings = read_input(work / "INPUT")
+    suffix = settings.get("suffix", "ABACUS")
+    out = work / f"OUT.{suffix}"
+    inp = read_input(out / "INPUT.info")
+    kernel = inp["dft_functional"].lower()
+    ks = inp["esolver_type"].lower() == "ksdft"
+    ns = int(inp["nspin"])
+    if kernel not in ("lda", "pbe", *HYBRIDS) or inp["gamma_only"] != "1" or ns not in (1, 2):
+        raise ValueError("Expected real collinear Gamma-point orbitals")
+    restricted = ns == 1 and inp.get("lr_unrestricted", "0") == "0"
+    if not ks and (inp["xc_kernel"].lower() != kernel or inp["bse_tda"] != "tda"
+                   or (restricted and inp["lr_target_spin"] != "singlet")):
+        raise ValueError("Expected a matched spin-conserving TDA kernel")
+    structure = read_stru(work / settings.get("stru_file", "STRU"))
+    lattice, positions, species = cell_geometry(structure)
+    elements = structure["species"]
+    auxiliary = tuple(work / el["abfs_file"] for el in elements if "abfs_file" in el)
+    default = (repo / "tests/PP_ORB").resolve()
+    pp_dir = work / settings.get("pseudo_dir", inp.get("pseudo_dir", default))
+    upf = [str(pp_dir / el["pp_file"]) for el in elements]
+    for path in upf:
+        require_core_free_pseudo(path)
+    charges = np.array([float(read_upf_header(path)["z_valence"]) for path in upf])[species]
+    orbital_dir = work / settings.get("orbital_dir", inp.get("orbital_dir", default))
+    orbitals = [str(orbital_dir / el["orb_file"]) for el in elements]
+    log = (out / "running_scf.log").read_text()
+    if "#SCF IS CONVERGED#" not in log:
+        raise ValueError("A converged ground state is required")
+    mesh = read_charge_mesh(log)
+    c, e, occ = read_nao_channels(out, True, ns, [1.])
+    c, e, occ = c[..., 0, :, :], e[..., 0, :], occ[..., 0, :]
+    if ks:
+        inp.pop("nocc", None)
+        inp.pop("nvirt", None)
+    moments = np.array([atom.get("mag", el["mag_each"]) for el in elements for atom in el["atom"]])
+    return GammaOrbitals(lattice, positions, species, orbitals, upf, charges, mesh, c, e, occ, inp, auxiliary,
+                         out, moments if ns == 2 else None)
 
 
 def gamma_bands(state):
-    """Check the complete, real, closed-shell orbital space needed by Z."""
+    """Check the complete, real, collinear orbital space needed by Z."""
     bands = state if isinstance(state, SCFBands) else SCFBands(state)
-    if bands.nspin != 1 or bands.nlcc or bands.k.shape != (1, 3) or np.any(bands.k):
-        raise ValueError("Analytic Gamma forces require nspin=1, Gamma only and no NLCC")
+    if bands.nspin not in (1, 2) or bands.nlcc or bands.k.shape != (1, 3) or np.any(bands.k):
+        raise ValueError("Analytic Gamma forces require nspin=1 or 2, Gamma only and no NLCC")
     if bands.c.shape[-1] != bands.c.shape[-2]:
         raise ValueError("Z response requires all KS orbitals (nbands=nao)")
     if np.max(abs(bands.c.imag)) > 1e-10:
@@ -62,7 +108,7 @@ class TDAForce:
     """Use the same eigensolver and selected-amplitude interface for real and complex orbitals."""
 
     def solve(self, nroots, *, tol=1e-12, initial_guess=None):
-        """Return TDAEigenpairs with amplitudes in (root, [k,] occupied, active virtual) order."""
+        """Return root-major amplitudes, packed by spin for unrestricted references."""
         values, x, errors = casida_roots(self.tda, self.gaps, nroots, tol, comm=self.comm,
                                          independent=not self.distributed, solver=self.solver, dtype=self.dtype,
                                          initial_guess=initial_guess)
@@ -94,33 +140,38 @@ class GammaForce(TDAForce):
         self.distributed = distributed
         self.solver = solver
 
+    symmetry = None
+
+    def apply(self, x):
+        """Complex-linear extension for little-group partner projections."""
+        y = self.tda(x.real)
+        return y + 1j*self.tda(x.imag) if np.any(x.imag) else y
+
+    def irrep(self, label):
+        from lr.magnetic import MagneticBlock
+        return MagneticBlock(self, label)
+
+    def solve(self, nroots, *, tol=1e-12, initial_guess=None):
+        if self.symmetry is None:
+            return super().solve(nroots, tol=tol, initial_guess=initial_guess)
+        from lr.irrep import solve_irreps
+        from lr.magnetic import real_roots
+        values, x, errors, _ = solve_irreps(self, None, nroots, tol, self.solver,
+                                            initial_guess=initial_guess)
+        return TDAEigenpairs(self, values, real_roots(values, x, tol), errors)
+
     @classmethod
     def from_scf(cls, state, **options):
         """Use run_scf arrays, a saved SCF npz, or a native calculation directory."""
         if isinstance(state, (str, Path)) and Path(state).is_dir():
             work = Path(state)
-            inp = read_input(work/"INPUT")
-            out = work/("OUT."+inp.get("suffix", "ABACUS"))
-            kernel = read_input(out/"INPUT.info")["dft_functional"].lower()
-            if kernel == "hse":
-                from lr.hybrid_tda import load_case
-            elif kernel == "lda":
-                from lr.lda_force import load_case
-            else:
-                raise ValueError("Expected LDA or HSE for analytic Gamma forces")
             bands = load_case(work, work)
         elif isinstance(state, (str, Path)):
             with np.load(state, allow_pickle=False) as saved:
                 return cls.from_scf(saved, **options)
         else:
             bands = gamma_bands(state)
-        kernel = bands.fields["dft_functional"].lower()
-        if kernel == "lda":
-            from lr.lda_force import prepare
-        elif kernel == "hse":
-            from lr.hse_force import prepare
-        else:
-            raise ValueError("Expected LDA or HSE for analytic Gamma forces")
+        from lr.gamma_response import prepare
         return prepare(bands, **options)
 
     def legacy_result(self, nroots):

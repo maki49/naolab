@@ -30,7 +30,23 @@ print(result.converged, result.atoms.positions, result.history[-1])
 
 `target` 从 0 开始，仅用于初始态。后续几何计算旧 bra 和新 ket 的跨几何重叠，在占据和活性空轨道之间分别变换，再投影上一正式步的 TDA 振幅。投影损失保留在跟踪分数中。只有送入迭代求解器的初猜会正交化。每步重求候选根，只对跟踪的根解 Z 方程。总能量为基态能量加激发能，力为基态力加激发能力。history 保留目标根、重叠、候选根数和两类残差。跟踪分数过低时应检查态是否离开所求根的范围。
 
-要求无 NLCC、全带、闭壳层单重态 LDA 或 HSE，Libxc 启用 KXC。HSE 还需安装 pylri，见 [HSE 算例](examples/water-hse)。保持整个优化过程的活性轨道窗口一致。
+实 Γ 点支持闭壳层单重态和共线开壳层，泛函包括 LDA、PBE、HF、PBE0、HSE 和 RSH。要求无 NLCC、全带和整数占据。除 HF 外需要启用 KXC 的 Libxc。杂化泛函需安装 pylri，见 [HSE 算例](examples/water-hse)。多 k 点解析力仍限闭壳层 LDA 或 HSE。
+
+`--unrestricted` 可强制从闭壳层基态使用两个自旋通道。`--nocc 2 1 --nvirt 1 1` 分别指定上下自旋的窗口，只传一个数时两自旋各取相同数目的轨道。跟踪时先对每个自旋投影前一步振幅，再用拼接后的振幅匹配整个态或简并组。若占据数或窗口变化则停止，避免误用旧参考。
+
+例如，可从现有 H₃ 算例的结构和输入构造单 Γ 点体系。下面的内存构造省略 `kpoints`，保留该例的开壳层占据。运行时需要带 KXC 的 Libxc。
+
+```python
+from pathlib import Path
+from abacus_io import read_input, read_stru
+from dft import System
+from relax import run_relax
+
+base = Path("dft/examples/h3")
+g = System(inputs=read_input(base/"INPUT"), structure=read_stru(base/"STRU"), base=base)
+result = run_relax(g, target=0, nroots=2, nocc=(2, 1), nvirt=1, steps=1, maxstep=.002,
+                   degen_mode="average", symmetry=1, libxc="/path/to/libxc.so")
+```
 
 ## 简并组平均
 
@@ -41,7 +57,7 @@ print(result.converged, result.atoms.positions, result.history[-1])
 
 按能量升序分组，组内能量跨度小于 `degen_thr`（默认 $10^{-6}$ Ry）。若选中的组达到求解窗口上边界，会扩大根数复算，直至确认边界或求完活性空间。初始步选中包含 target 的组，以后按相邻几何的重叠矩阵 $M$ 最大化 $\|M\|_F^2/\max(d_\mathrm{old},d_\mathrm{new})$。history 给出匹配得分、次优得分、双向覆盖率和奇异值。低覆盖率和并列候选会触发警告。只对选中组的每个成员解一次 Z 方程，分别平均激发能和激发能力，再各加一次基态贡献。分裂、合并时请检查历史中的组维数和能量跨度。
 
-在 `average` 下可以指定 `symmetry=1`，保留离子空间群，逐步分析并约化 SCF。每步从代表点恢复完整的布洛赫轨道，$q=0$ 的 TDA、Z 和跨步重叠使用完整网格，网格点的原始顺序始终不变。实 Γ 点沿用 Γ 专用实现。多 $k$ 点响应使用 CPU 和 MPI 网格分布，HSE 采用 Γ 中心均匀网格和 RI 密度分解。单态模式默认关掉输入文件中的空间群约束，避免压掉破缺对称性的力。
+在 `average` 下可以指定 `symmetry=1`，保留离子空间群，逐步分析并约化 SCF。每步从代表点恢复完整的布洛赫轨道，$q=0$ 的 TDA、Z 和跨步重叠使用完整网格，网格点的原始顺序始终不变。实 Γ 点同时按磁群对 TDA 分块，需安装 `stateid[symmetry]`。每一步在新的 KS 规范下重新求缝合矩阵，并将跨步投影的初猜分配到各个表示。`lr_operations`、`lr_spin_swaps` 和 `lr_blocks` 分别记录线性操作数、其中交换自旋的操作数和非空表示数。多 $k$ 点响应使用 CPU 和 MPI 网格分布，HSE 采用 Γ 中心均匀网格和 RI 密度分解。单态模式默认关掉输入文件中的空间群约束，避免压掉破缺对称性的力。
 
 ## Jahn–Teller 畸变和分支跟踪
 

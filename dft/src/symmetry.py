@@ -3,7 +3,7 @@ import numpy as np
 
 from symbasis.charge import ChargeOrbits
 from symbasis.grid import grid_action
-from symbasis.group import mesh_operations, project_forces, stars
+from symbasis.group import collinear_candidates, mesh_operations, project_forces, stars
 
 
 def _operations(g, mode, fractional, tol):
@@ -17,25 +17,22 @@ def _operations(g, mode, fractional, tol):
     import spglib
 
     cell = (g.lattice, fractional, np.asarray(g.species)+1)
-    allow_swap = False
-    if g.nspin == 1:
-        group = spglib.get_symmetry(cell, symprec=tol)
-    else:
-        moments = g.initial[1:].T if g.spinor else g.initial[0]-g.initial[1]
-        allow_swap = not g.nupdown and np.max(abs(moments)) >= tol
-        group = spglib.get_magnetic_symmetry((*cell, moments), is_axial=g.spinor,
+    if g.nspin == 2:
+        yield from collinear_candidates(cell, g.initial[0]-g.initial[1], g.nupdown, tol)
+        return
+    if g.spinor:
+        group = spglib.get_magnetic_symmetry((*cell, g.initial[1:].T), is_axial=True,
                                             with_time_reversal=True, symprec=tol, mag_symprec=tol)
+    else:
+        group = spglib.get_symmetry(cell, symprec=tol)
     if group is None:
         raise ValueError("spglib could not determine the space group")
     for i, (w, t) in enumerate(zip(group["rotations"], group["translations"])):
-        reverse = g.nspin != 1 and bool(group["time_reversals"][i])
         if g.spinor:
-            yield w, t, reverse, False
-        elif not reverse or allow_swap:
-            # The two collinear Hamiltonians are individually real in real
-            # space. Conjugation is independent of interchanging spin labels.
+            yield w, t, bool(group["time_reversals"][i]), False
+        else:
             for anti in (False, True):
-                yield w, t, anti, reverse
+                yield w, t, anti, False
 
 
 def _compatible(g, basis, mode, tol):

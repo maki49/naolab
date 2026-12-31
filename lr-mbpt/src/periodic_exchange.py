@@ -63,26 +63,30 @@ class PeriodicExchange:
         """One primitive-cell RI half transform shared across Q and small irreps."""
         from ri.products import PairProducts
 
-        window = slice(occ.start, virt.stop)
+        # One pair fit can carry both MO frames. Keep the spin offset
+        # distinct even when the two active windows have equal sizes.
+        window = slice(None) if self.c.ndim == 4 else slice(occ.start, virt.stop)
         if self.window != window:
             self.products = None
         if self.products is None:
             thresholds = dict(c_threshold=self.ct, v_threshold=self.vt)
+            coeff = np.concatenate(self.c, axis=-1) if self.c.ndim == 4 else self.c[:, :, window]
             self.products = PairProducts.fit(self.lattice, self.sites, self.species, self.files,
-                                             self.k, self.weights, self.counts, self.c[:, :, window],
+                                             self.k, self.weights, self.counts, coeff,
                                              self.options, thresholds, self.comm, max_bytes)
             self.window = window
         return self.products
 
-    def low_rank(self, x, partner, occ, virt, max_bytes):
+    def low_rank(self, x, partner, occ, virt, max_bytes, spin=None):
         """Primitive-cell exchange on X^T (electron rows, hole columns)."""
         products = self.pair_products(occ, virt, max_bytes)
         if products is None or products.nbytes > max_bytes:
             raise MemoryError("RI half transforms exceed symmetry_memory_mib")
         nk, no, nv = x.shape
         factors = factor_density(x.swapaxes(-1, -2), hermitian=False)
-        h = exchange_matrix(products, factors, partner=partner, holes=slice(0, no),
-                            electrons=slice(no, no+nv), pairs=matrix_pairs(nk, self.comm))
+        first = 0 if spin is None else spin*self.c.shape[-1]+occ.start
+        h = exchange_matrix(products, factors, partner=partner, holes=slice(first, first+no),
+                            electrons=slice(first+no, first+no+nv), pairs=matrix_pairs(nk, self.comm))
         return h.swapaxes(-1, -2)
 
     def cell_repeat(self, partner):
@@ -121,7 +125,7 @@ class PeriodicExchange:
 
     def _primitive_layout(self, cells):
         """Map the native local rows onto the distinct primitive AO rows they cover."""
-        nat, nao = len(self.counts), self.c.shape[1]
+        nat, nao = len(self.counts), self.c.shape[-2]
         first, stop = self.offsets[self.rows.start], self.offsets[self.rows.stop]
         # A contiguous rank partition can wrap around a primitive-cell boundary.
         self.ao_rows = (first+np.arange(min(stop-first, nao))) % nao
@@ -147,8 +151,8 @@ class PeriodicExchange:
         q = (self.indices[partner[0]]-self.indices[0])/self.mesh
         return np.exp(2j*np.pi*(self.cells @ q))
 
-    def _density(self, x, partner, occ, virt):
-        c, rows = self.c, self.ao_rows
+    def _density(self, x, partner, occ, virt, spin=None):
+        c, rows = (self.c if spin is None else self.c[spin]), self.ao_rows
         dm = np.empty((*self.mesh, len(rows), c.shape[1]), complex)
         flat = dm.reshape(len(c), len(rows), c.shape[1])
         for k, K in enumerate(partner):
@@ -174,8 +178,8 @@ class PeriodicExchange:
             for (i, j, r), value in h.items():
                 yield (i, j, tuple(r % self.period)), factor*value
 
-    def _project(self, blocks, partner, occ, virt, count):
-        c, rows = self.c, self.ao_rows
+    def _project(self, blocks, partner, occ, virt, count, spin=None):
+        c, rows = (self.c if spin is None else self.c[spin]), self.ao_rows
         nat = len(self.counts)
         dm = np.zeros((count, *self.mesh, len(rows), c.shape[1]), complex)
         shape = (count, len(c), len(rows), c.shape[1])
@@ -191,11 +195,11 @@ class PeriodicExchange:
         return np.stack([c[k, rows, occ].T @ h[:, self.k_index[k]] @ c[K, :, virt].conj()
                          for k, K in enumerate(partner)], axis=1)
 
-    def apply(self, x, partner, occ, virt):
+    def apply(self, x, partner, occ, virt, spin=None):
         """Rank-local projection of the signed exchange action on directed X."""
         self._prepare(partner)
-        pairs = self._density(x, partner, occ, virt)
-        return self._project(self._contract(pairs), partner, occ, virt, 1)[0]
+        pairs = self._density(x, partner, occ, virt, spin)
+        return self._project(self._contract(pairs), partner, occ, virt, 1, spin)[0]
 
     def reduced(self, vectors, partner, occ, virt, stars, actions):
         """Full directed input per column, with selected output sectors only."""

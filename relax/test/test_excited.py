@@ -31,14 +31,17 @@ class ExcitedTest(unittest.TestCase):
     def test_average_beh2(self):
         from relax import run_relax
         require_kxc()
-        result = run_relax(ROOT/"relax/examples/beh2", target=0, nroots=2, nvirt=14,
-                           degen_mode="average", libxc=LIBXC, steps=1, fmax=1.e-9, maxstep=.003)
-        a, b = result.history
-        self.assertGreater(a["nroots"], 2)
-        self.assertEqual((a["dimension"], b["dimension"]), (2, 2))
-        self.assertGreater(min(b["singular_values"]), .99)
-        self.assertLess(b["energy_eV"], a["energy_eV"])
-        self.assertLess(b["spread_Ry"], 1.e-9)
+        for unrestricted in (False, True):
+            with self.subTest(unrestricted=unrestricted):
+                result = run_relax(ROOT/"relax/examples/beh2", target=0, nroots=2, nvirt=14,
+                                   degen_mode="average", unrestricted=unrestricted, libxc=LIBXC,
+                                   steps=1, fmax=1.e-9, maxstep=.003)
+                a, b = result.history
+                self.assertGreater(a["nroots"], 2)
+                self.assertEqual((a["dimension"], b["dimension"]), (2, 2))
+                self.assertGreater(min(b["singular_values"]), .99)
+                self.assertLess(b["energy_eV"], a["energy_eV"])
+                self.assertLess(b["spread_Ry"], 1.e-9)
 
     def test_periodic_average(self):
         from relax import run_relax
@@ -83,3 +86,24 @@ class ExcitedTest(unittest.TestCase):
         self.assertIsNone(surface.accepted.symmetry)
         step = result.atoms.positions-average.atoms.positions
         np.testing.assert_allclose(step/np.linalg.norm(step), a["jt_direction"], atol=1.e-10)
+
+    def test_forced_unrestricted(self):
+        from lr.test.test_gamma_models import molecule
+        from relax import run_relax
+        g = molecule("lr/examples/bse_h2", "hf", exx_c_threshold=0, exx_v_threshold=0)
+        result = run_relax(g, steps=1, target=0, nroots=2, unrestricted=True,
+                           nocc=1, nvirt=(1, 1), maxstep=.002, fmax=1.e-10)
+        self.assertGreater(result.history[1]["overlap"], .999)
+
+    def test_magnetic_average(self):
+        from lr.test.test_magnetic import antiferromagnet
+        from relax import run_relax
+        require_kxc()
+        g = antiferromagnet()
+        result = run_relax(g, target=0, degen_mode="average", libxc=LIBXC, nroots=2,
+                           symmetry=1, steps=1, maxstep=.002, fmax=1.e-10)
+        for info in result.history:
+            self.assertGreater(info["lr_spin_swaps"], 0)
+            self.assertEqual(info["lr_blocks"], 2)
+        self.assertGreater(result.history[-1]["score"], .99)
+        np.testing.assert_allclose(result.atoms.get_forces().sum(axis=0), 0., atol=1.e-10)

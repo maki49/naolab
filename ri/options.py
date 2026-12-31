@@ -1,6 +1,9 @@
 """RI integral settings from SCF inputs and low-rank exchange options."""
 
 
+from xc.hybrids import RSH, hybrid
+
+
 def pbe0_fraction(inp):
     """Use the resolved SCF fraction, including the zero-exchange limit."""
     if "exx_fock_alpha" not in inp:
@@ -13,8 +16,12 @@ def pbe0_fraction(inp):
 
 def ri_options(inp, kernel, auxiliary):
     """Rebuild the unit-weight RI kernel from resolved SCF parameters."""
-    return dict(kernel="hf" if kernel == "pbe0" else kernel,
-                omega=float(inp["exx_erfc_omega"]) if kernel == "hse" else 0.,
+    if kernel in RSH:
+        settings = hybrid(kernel, inp).ri_kernel
+    else:
+        settings = dict(kernel="hf" if kernel == "pbe0" else kernel,
+                        omega=float(inp["exx_erfc_omega"]) if kernel == "hse" else 0.)
+    return dict(**settings,
                 singularity_correction=inp["exx_singularity_correction"], lcao_ecut=float(inp["lcao_ecut"]),
                 lcao_dk=float(inp["lcao_dk"]), lcao_dr=float(inp["lcao_dr"]), lcao_rmax=float(inp["lcao_rmax"]),
                 rmesh_times=float(inp["exx_ccp_rmesh_times"]), pca_threshold=float(inp["exx_pca_threshold"]),

@@ -135,6 +135,22 @@ def mesh_operations(g, basis, candidates, tol):
         yield Operation(w, t, q, perm, shift, rotations[key], anti, flip, spinor, indices)
 
 
+def collinear_candidates(cell, moments, nupdown, tol):
+    """Spatial operations with spin exchange and independent complex conjugation."""
+    import spglib
+
+    group = spglib.get_magnetic_symmetry((*cell, moments), is_axial=False, with_time_reversal=True,
+                                        symprec=tol, mag_symprec=tol)
+    if group is None:
+        raise ValueError("spglib could not determine the collinear magnetic group")
+    allow_swap = not nupdown and np.max(abs(moments)) >= tol
+    for w, t, reverse in zip(group["rotations"], group["translations"], group["time_reversals"]):
+        if not reverse or allow_swap:
+            # Each of the two collinear Hamiltonians is real in real space.
+            for anti in (False, True):
+                yield w, t, anti, bool(reverse)
+
+
 def scalar_operations(g, tol=1.e-6):
     """Unitary spatial operations for a scalar crystal, without time reversal."""
     import spglib

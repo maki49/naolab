@@ -4,18 +4,12 @@ from pathlib import Path
 
 import numpy as np
 
-from abacus_io import load_orbitals, read_upf_header
-from ao import density as ao_density
-from ao.domain import grid_derivatives
-from linalg.parallel import get_comm, map_tasks, root_call
-from periodic.ewald import ion_force
+from linalg.parallel import get_comm
 from ri.options import add_low_rank_argument
 from xc import HSE_SIGMA_FLOOR, gga_potential, gga_response, gga_third_response, hse_coefficients
-from lr.force_symmetry import GammaDerivatives
-from lr.gamma_exchange import transition_field
-from lr.hybrid_tda import WaterTDA, load_case
-from lr.gamma_force import GammaForce
-from lr.solvers import SOLVERS, solve_z
+from lr.gamma_force import load_case
+from lr.gamma_response import prepare
+from lr.solvers import SOLVERS
 
 
 class SemilocalForce:
@@ -67,165 +61,6 @@ def force_components(repo, work, libxc=None, *, nvirt=None, nroots=2, device='cp
                  casida_solver=casida_solver, z_solver=z_solver, low_rank_exchange=low_rank_exchange,
                  symmetry_derivatives=symmetry_derivatives)
     return op.legacy_result(nroots)
-
-
-def prepare(g, *, libxc=None, nvirt=None, device="cpu", comm=None, distributed=False, radial=None,
-            exchange_device=None, exchange_backend="libri", casida_solver="iterative", z_solver="iterative",
-            low_rank_exchange="off", symmetry_derivatives=False):
-    from pyabacus.ModuleGint import LocalIonicPotential
-
-    if casida_solver not in SOLVERS or z_solver not in SOLVERS:
-        raise ValueError(f"Choose Casida and Z-vector solvers from {SOLVERS}")
-    system = WaterTDA.from_orbitals(g, libxc, nvirt=nvirt, device=device, comm=comm,
-                      distributed=distributed, radial=radial,
-                      exchange_device=exchange_device, exchange_backend=exchange_backend,
-                      low_rank_exchange=low_rank_exchange)
-    comm = system.comm
-    if system.kernel != 'hse':
-        raise ValueError('An HSE06 closed-shell Gamma ground state is required')
-    if int(system.input.get('nbspline', -1)) > 0:
-        raise ValueError('HSE local ionic forces currently require exact structure factors (nbspline=-1)')
-    grid = system.grid
-    c, eps, occ = g.c, g.e, g.occ
-    no, nactive = system.gaps.shape
-    nmo = len(eps)
-    nv = nmo-no
-    if c.shape != (grid.nao, grid.nao):
-        raise ValueError('The Z response requires all KS orbitals (nbands=nao)')
-    upf, charges = g.upf, g.charges
-    if any(read_upf_header(path).get("pseudo_type") != "NC" for path in upf):
-        raise ValueError("HSE forces require norm-conserving pseudopotentials")
-    domain = system.domain
-    basis = load_orbitals(system.orbital_files)
-    overlap, ds, dt, dvnl, offsets = grid_derivatives(
-        comm, distributed, grid, basis, upf, system.lattice, system.positions, system.species, radial=radial)
-    cr, cc = domain.ao_axes(grid, c)
-    np.testing.assert_allclose(domain.sum(cr.T @ overlap @ cc), np.eye(nmo), atol=2e-7, rtol=0.)
-    dcore = dt+dvnl
-    alpha = system.alpha
-    gs_dm = (cr*occ)@cc.T
-    rho_raw = ao_density(grid, gs_dm, symmetric=True)
-    rho = rho_raw * (occ.sum()/(grid.grid_weight*domain.sum(rho_raw.sum())))
-    local = SemilocalForce(system, rho, libxc)
-    ionic = LocalIonicPotential(system.lattice, system.positions, system.species, domain.mesh, upf,
-                                float(system.input['ecutrho']), pseudo_rcut=float(system.input['pseudo_rcut']), fft=domain)
-    geometry = (system.lattice, system.positions, system.species, system.orbital_files)
-    derivatives = GammaDerivatives(domain, grid, offsets, gs_dm, geometry=geometry if symmetry_derivatives else None)
-    exx = system.exchange('memory', derivatives=True, symmetry_derivatives=len(derivatives.operations) > 1)
-    vgs = ionic.field + local.gs_potential
-
-    def exchange_force(left, right, operations):
-        if operations:
-            return exx.exchange_force(left, right, operations=operations)
-        return exx.exchange_force(left, right)
-
-    def mo_exchange(dm, x=None):
-        k = (exx.apply_exchange(dm) if x is None else
-             transition_field(exx, dm, c[:, :no], x, c[:, no:]))
-        return domain.sum(cr.T @ k @ cc)
-
-    def mo(pot):
-        return domain.project(grid, pot, c, c)
-
-    def frozen_force(dm, rho_dm):
-        force = -domain.sum(np.einsum('axij,ij->ax', dcore, dm))
-        return force + ionic.force(rho_dm)
-
-    gaps = (eps[None, no:] - eps[:no, None]).ravel()
-
-    def tda(x):
-        return system.apply(x, exx)
-
-    if z_solver == "iterative":
-        def hessian(x):
-            dm = cr[:, :no] @ x.reshape(no, nv) @ cc[:, no:].T
-            hx = mo_exchange(dm, x.reshape(no, nv))
-            local_h = mo(local.gs_response(ao_density(grid, dm)))
-            return gaps*x + (4*local_h + alpha*(hx+hx.T))[:no, no:].ravel()
-    else:
-        # Reuse each directed exchange for both matrices when both are requested.
-        def response_column(index):
-            i, a = divmod(index, nv)
-            pair = np.outer(cr[:, i], cc[:, no+a])
-            pair_density = ao_density(grid, pair)
-            hx = mo_exchange(pair)
-            h = (4*mo(local.gs_response(pair_density)) + alpha*(hx+hx.T))[:no, no:].ravel()
-            v = None
-            if casida_solver == "direct" and a < nactive:
-                v = (mo(system.local_potential(pair_density)) + alpha*hx)[:no, no:no+nactive].ravel()
-            return h, v
-
-        columns = ([response_column(i) for i in range(no*nv)] if distributed
-                   else map_tasks(comm, no*nv, response_column))
-        hessian = np.column_stack([h for h, _ in columns])
-        if casida_solver == "direct":
-            tda = np.column_stack([v for _, v in columns if v is not None])
-            tda[np.diag_indices_from(tda)] += system.gaps.ravel()
-            np.testing.assert_allclose(tda, tda.T, atol=3e-10, rtol=0.)
-        del columns
-        hessian[np.diag_indices_from(hessian)] += gaps
-        np.testing.assert_allclose(hessian, hessian.T, atol=3e-8, rtol=0.)
-
-    def excited_state(vector):
-        x = np.zeros((no, nv))
-        x[:, :nactive] = vector.reshape(no, nactive)
-        p = np.zeros((nmo, nmo))
-        p[:no, no:] = x
-        dm_x = cr@p@cc.T
-        rx = ao_density(grid, dm_x)
-        t = np.zeros_like(p)
-        t[:no, :no] = -x@x.T
-        t[no:, no:] = x.T@x
-        b_trans = 2*system.local_potential(rx)
-        b_third = local.third(rx)
-        q = mo_exchange(dm_x, x)
-        # delta(P:H[P]) / delta(U) includes variations of both orbital indices of directed P.
-        g_trans = mo(b_trans) @ ((p+p.T)/2) + alpha*(q@p.T + q.T@p)
-
-        def orbital_gradient(rel):
-            dm = cr@rel@cc.T
-            vh = local.gs_response(ao_density(grid, dm, symmetric=True))
-            fock = alpha/2 * mo_exchange(dm)
-            g = 2*(eps[:, None]*rel + (mo(vh+b_third)+fock)*occ + g_trans)
-            return g, vh
-
-        g, _ = orbital_gradient(t)
-        if nactive < nv:
-            kept = slice(no, no+nactive)
-            omitted = slice(no+nactive, nmo)
-            denom = eps[None, omitted]-eps[kept, None]
-            if np.min(denom) < 1e-8:
-                raise ValueError('TDA window intersects a degenerate virtual manifold')
-            t[kept, omitted] = (g-g.T)[kept, omitted]/(2*denom)
-            t[omitted, kept] = t[kept, omitted].T
-            g, _ = orbital_gradient(t)
-        rhs = (g-g.T)[:no, no:].ravel()
-        z = solve_z(hessian, rhs, gaps, comm=domain.comm, solver=z_solver)
-        t[:no, no:] = z.reshape(no, nv)/2
-        t[no:, :no] = t[:no, no:].T
-        g, vh = orbital_gradient(t)
-        residual = np.max(abs(g-g.T))
-        dm = cr@t@cc.T
-        edm = cr@((g+g.T)/4)@cc.T
-        (trans_ops, _, rel_ops, _), (transition, third, moving, response) = derivatives.forces(
-            [(b_third, gs_dm), (vgs, dm), (vh, gs_dm)], transition=(b_trans, cr @ ((p+p.T)/2) @ cc.T, dm_x))
-        terms = {
-            'transition': transition,
-            'third_derivative': third,
-            'relaxed': frozen_force(dm, ao_density(grid, dm, symmetric=True)) + moving + response,
-            'overlap': domain.sum(np.einsum('axij,ij->ax', ds, edm)),
-            'exchange_transition': alpha*exchange_force(dm_x, dm_x, trans_ops),
-            'exchange_relaxed': alpha/2*exchange_force(dm, gs_dm, rel_ops),
-        }
-        return residual, terms
-
-    def ground_force():
-        ewald = ion_force(system.lattice, system.positions, charges)
-        (operations,), (moving,) = derivatives.forces([(vgs, gs_dm)])
-        force = frozen_force(gs_dm, rho_raw) + moving + ewald
-        return force + (domain.sum(np.einsum('axij,ij->ax', ds, (cr*(eps*occ))@cc.T)) + alpha/4*exchange_force(gs_dm, gs_dm, operations))
-
-    return GammaForce(system.gaps, tda, excited_state, ground_force, comm, distributed, casida_solver)
 
 
 if __name__ == '__main__':

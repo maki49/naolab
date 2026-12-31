@@ -1,12 +1,30 @@
 # 有限 $q$ 的 LR-TDA 与激子特征标
 
-用一次 ABACUS LCAO 基态计算不同总动量 $q$ 的电子–空穴激发。输入是闭壳层、整数占据、有带隙的标量基态。当前实现共振 TDA 块，提供 RPA（Hartree）、LDA（Slater/PZ）、PBE、HF、PBE0 和 HSE 核。输出为激发能、复振幅和本征对残差。stateid 可以直接读取同次求解的数组，分析 $q$ 的小群和指定根子空间的特征标。[求解器](src/finite_q.py) · [内存适配](src/stateid_adapter.py)
+用一次 ABACUS LCAO 基态计算不同总动量 $q$ 的电子–空穴激发。输入是整数占据、有带隙的标量或共线自旋基态。当前实现共振 TDA 块，提供 RPA（Hartree）、LDA（Slater/PZ）、PBE、HF、PBE0、HSE 和[通用 RSH](../dft/README.md#长程修正与自定义-rsh) 核。输出为激发能、复振幅和本征对残差。闭壳层可用 stateid 直接读取同次求解的数组，分析 $q$ 的小群和指定根子空间的特征标。[求解器](src/finite_q.py) · [内存适配](src/stateid_adapter.py)
 
 ## 从内存读取基态
 
-[`FiniteQTDA.from_scf(state, q)`](src/finite_q.py) 接受 [`run_scf` 返回的状态](../dft/README.md#内存接口)。同一基态算多个 $q$ 时，可先构造 `g = PeriodicOrbitals.from_scf(state)`，再调用 `FiniteQTDA(g, q)`。支持 LDA、PBE、仅含 Hartree 核的 RPA 和闭壳层 PBE0。含 NLCC 时在价密度加芯密度上求核，激发过程中固定原子核。
+[`FiniteQTDA.from_scf(state, q)`](src/finite_q.py) 接受 [`run_scf` 返回的状态](../dft/README.md#内存接口)。同一基态算多个 $q$ 时，可先构造 `g = PeriodicOrbitals.from_scf(state)`，再调用 `FiniteQTDA(g, q)`。杂化泛函使用与基态匹配的局域核和 RI 相互作用。含 NLCC 时在价密度加芯密度上求核，激发过程中固定原子核。
 
-`nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
+`nspin 1` 使用单重态。`nspin 2` 保留 $i\uparrow\to a\uparrow$ 和 $i\downarrow\to a\downarrow$ 两块，Hartree 势来自两块之和，自旋 XC 核耦合两块。精确交换按相同自旋收缩，两块共用一次 RI 拟合。不同自旋的占据带数可以不同，`roots.spin_amplitudes[s]` 返回该通道的 `(root,k,i,a)` 数组，跳过没有占据态的通道。自旋翻转和磁态的 stateid 分析尚未接入。
+
+`unrestricted=True` 或 `--unrestricted` 在 `nspin 1` 的轨道和能量上展开两自旋，电荷密度与占据平分。`nocc` 和 `nvirt` 可各给一个数或依次给上、下自旋两个数。单值指定两通道相同的态数。省略时沿用输入窗口，未指定窗口则用所有可用带。开壳层每根振幅按自旋、空穴 $k$、占据带、空带依次展平。命令行的 `--output` 同时保存各自旋的轨道区间和振幅。
+
+```python
+from dft import run_scf
+from lr.finite_q import FiniteQTDA
+
+state = run_scf("dft/examples/h3", symmetry=1)
+op = FiniteQTDA.from_scf(state, [1/3, 0, 0], nocc=(2, 1), nvirt=(1, 2))
+roots = op.solve(2, symmetry=True)
+up, down = roots.spin_amplitudes[0], roots.spin_amplitudes[1]
+```
+
+## 共线磁群
+
+`solve(symmetry=True)` 用 SCF 的初始磁矩以及实际 FFT 和 $k$ 网格确定保持 $q$ 的操作。无 SOC 时，自旋互换与复共轭可以独立处理。线性操作作用在（自旋，$k$）上。若某个操作互换上下自旋，两个通道的活性带窗口必须相同。其余情况允许窗口大小不同。程序会检查 KS 缝合矩阵的闭合性、度量和能量。
+
+对含磁子晶格平移的非原胞，按旋转和原子置换标识操作，保留平移的 Bloch 相位。求全谱的低根时，若反幺正操作关联两个不同表示，只求其中一个，另一个由缝合矩阵和复共轭恢复。最终根数可能超过请求值，以保留完整的伙伴态。`roots.full_residuals()` 可在原空间检查各根。开壳层分块使用原胞积分，支持低秩交换。下节的标量交换约化和预投影积分选项限闭壳层。
 
 ## 有向交换输出块的对称性约化
 
@@ -90,7 +108,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 以下命令使用 ABACUS 文件。
 
-基态用 `basis_type lcao`、`nspin 1`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。文件入口的 LDA、PBE、PBE0 和 HSE 局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
+基态用 `basis_type lcao`、`nspin 1` 或 `nspin 2`、`symmetry -1`、`out_wfc_lcao 1`，并用 `nbands` 留出空带。算例目录包含 `INPUT`、`STRU`、`KPT`、`OUT.<suffix>`，以及输入中指向的轨道和赝势。$q$ 用原胞倒格分数坐标，每个 $k$ 必须能在已有全网格中找到等权重的 $[k+q]$。同一份基态可以重复用于满足这个条件的多个 $q$。文件入口的局域 XC 核使用价电子密度，目前要求 UPF2 的 `core_correction` 为假。[基态读取与原胞轨道](src/periodic_orbitals.py)
 
 下面以岩盐 LiF 的 $4\times4\times4$ 网格为例。轨道和赝势目录采用 SG15 和 Orb-v2 的布局，可以把前两条路径改为本机的位置。只运行谱时，Python 环境需要 [pyabacus-int](../ao/README.md#安装)、NumPy、SciPy，以及对应核使用的 Libxc 或 pylri。计算特征标时再安装带有限 $q$ 支持的 stateid，本次验证使用提交 `f04ff36`。[LiF 输入](examples/lif/INPUT) · [原胞和轨道文件名](examples/lif/STRU) · [k 网格](examples/lif/KPT)
 
@@ -127,7 +145,7 @@ for q in ([0.25, 0, 0.25], [0.5, 0, 0.5]):
             print(op["rotation_fractional"], op["translation_fractional"], op["character"])
 ```
 
-- `roots.amplitudes` 的四个轴依次是根、空穴 $k$、占据带 $i$、空带 $a$。`roots.to_stateid()` 将 `X`、$C(k)$ 和 $S(k)$ 的内存数组、实球谐 AO 标签、晶胞、能量及 $k\to[k+q]$ 索引放进 `TDAData`。可选的 NPZ 和 JSON 分别保存谱和分析报告。
+- 闭壳层 `roots.amplitudes` 的四个轴依次是根、空穴 $k$、占据带 $i$、空带 $a$。`roots.to_stateid()` 将 `X`、$C(k)$ 和 $S(k)$ 的内存数组、实球谐 AO 标签、晶胞、能量及 $k\to[k+q]$ 索引放进 `TDAData`。可选的 NPZ 和 JSON 分别保存谱和分析报告。
 - `nocc` 从 HOMO 向下取，`nvirt` 从 LUMO 向上取。纯 KS 输入默认使用所有已保存的带。读取已有 `ks-lr` 输入时沿用其带窗口。各 $k$ 的占据端和空带端使用带的全局序号。
 - `analyze([[1,2],[3]])` 中根从 1 开始计数。省略分组时按相邻能量差 $10^{-4}$ eV 分组。所选带窗口、网格和根子空间须在小群操作下闭合。若最后一根切断多重态，增加 `nroots` 或指定前面完整的根组。默认报告激发算符的特征标，可传 `scope="total_state"` 包含基态行列式的相位。报告保留 Seitz 平移及复特征标。`little_co_group` 是相应旋转点群的 Hermann–Mauguin 符号。
 
@@ -150,7 +168,7 @@ $$
 +\alpha(K_{\rm x}X)_{kia}.
 $$
 
-最后一项用于 HF、PBE0 和 HSE。Hartree 和半局域 XC 只需对单坐标响应场剥去 $q$ 相位，始终在原胞计算。精确交换依赖两个端点的有向跃迁密度，满足 $P_q(r+R,r'+R)=e^{2\pi i q\cdot R}P_q(r,r')$。周期 RI 接口按两个端点同时平移后矩阵不变来还原实空间块。因此只显式展开使 $q$ 相位为 1 的最小对角周期。均匀含 Γ 的完整直积网格上，若第 $j$ 轴有 $N_j$ 点且 $q_j=m_j/N_j$，该方向展开 $L_j=N_j/\gcd(N_j,m_j)$ 胞，保留 $M_j=N_j/L_j$ 个超胞动量。Spencer 截断仍按完整 Born–von Kármán 体积计算。
+最后一项用于 HF、PBE0、HSE 和 RSH。Hartree 和半局域 XC 只需对单坐标响应场剥去 $q$ 相位，始终在原胞计算。精确交换依赖两个端点的有向跃迁密度，满足 $P_q(r+R,r'+R)=e^{2\pi i q\cdot R}P_q(r,r')$。周期 RI 接口按两个端点同时平移后矩阵不变来还原实空间块。因此只显式展开使 $q$ 相位为 1 的最小对角周期。均匀含 Γ 的完整直积网格上，若第 $j$ 轴有 $N_j$ 点且 $q_j=m_j/N_j$，该方向展开 $L_j=N_j/\gcd(N_j,m_j)$ 胞，保留 $M_j=N_j/L_j$ 个超胞动量。Spencer 截断仍按完整 Born–von Kármán 体积计算。
 
 记 $n=\prod_j L_j$，$M=\prod_j M_j$，$nM=N_k$。用 $e^{2\pi i k\cdot s}/\sqrt n$ 将两端轨道嵌入显式晶胞内的第 $s$ 个原胞，记为 $U(k)$。$k,K$ 折到同一超胞动量 $\kappa=[Lk]=[LK]$。空穴在左、电子在右，故相对平移 $T$ 的 Fourier 相位为正。
 
@@ -241,4 +259,4 @@ python -m lr.finite_q scf.npz --q 0 0 0 --irreps 0 --nroots 2 \
     --symmetry-exchange auto --symmetry-grid auto --symmetry-memory-mib 1024
 ```
 
-轨道、格点、基组、KS 规范或带窗口有变化时重新构造基态和响应对象。小表示计算要求标量闭壳层、带窗口在小群下闭合，并安装 stateid 的对称性依赖。
+轨道、格点、基组、KS 规范或带窗口有变化时重新构造基态和响应对象。小表示计算要求带窗口在小群下闭合，并安装 stateid 的对称性依赖。

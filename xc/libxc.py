@@ -8,6 +8,7 @@ from functools import lru_cache
 import numpy as np
 
 from linalg.threads import cpu_workers
+from .hybrids import Hybrid
 
 
 HSE_SIGMA_FLOOR = 1e-6
@@ -67,8 +68,8 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
     if order not in (1, 2, 3):
         raise ValueError("Libxc derivative order must be 1, 2 or 3")
     rho = np.ascontiguousarray(rho, dtype=np.float64)
-    if polarized and (rho.shape[-1] != 2 or order > 2):
-        raise ValueError("Polarized Libxc needs two density components and order <= 2")
+    if polarized and rho.shape[-1] != 2:
+        raise ValueError("Polarized Libxc needs two density components")
     shape = rho.shape[:-1] if polarized else rho.shape
     inputs = [rho]
     family = "lda"
@@ -88,7 +89,8 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
     for degree, name in enumerate(("vxc", "fxc", "kxc")[:order], 1):
         count = degree + 1 if sigma is not None else 1
         # Polarized Libxc packs rr=(uu,ud,dd), rs=(2 x 3) and ss=(upper triangle).
-        widths = ([2, 3] if degree == 1 else [3, 6, 6])[:count] if polarized else [1]*count
+        packed = ([2, 3], [3, 6, 6], [4, 9, 12, 10])
+        widths = packed[degree-1][:count] if polarized else [1]*count
         if energy and degree == 1:
             name = "exc_vxc"
             widths.insert(0, 1)
@@ -120,6 +122,9 @@ def _coefficients(rho, sigma, functional, library, order, threshold, parameters=
 
 def collinear_xc(rho, sigma, functional, library=None, *, order=1, alpha=0., omega=.11):
     """Energy per electron and polarized derivatives with components on the last axis."""
+    if isinstance(functional, Hybrid):
+        fid, params = functional.libxc
+        return _coefficients(rho, sigma, fid, library, order, 1e-10, params, energy=True, polarized=True)
     if functional == "lda" and sigma is None:
         ids = (1, 9)
     elif functional in ("pbe", "pbe0") and sigma is not None:
@@ -142,6 +147,9 @@ def ground_state_xc(rho, sigma, functional, libxc=None, *, alpha=0., omega=.11):
     ABACUS's built-in PBE switches off the gradient correction in the
     low-density or small-gradient limit. Retain the uniform-gas energy there.
     """
+    if isinstance(functional, Hybrid):
+        fid, params = functional.libxc
+        return _coefficients(rho, sigma, fid, libxc, 1, 1e-10, params, energy=True)
     if functional in ("lda", "pz"):
         if sigma is not None:
             raise ValueError("Pass sigma=None for LDA")
@@ -177,7 +185,12 @@ def derivatives_lda(density, library=None, order=3, *, density_cutoff=0., densit
 
 def hse_coefficients(rho, sigma, alpha, omega, libxc, order, density_threshold):
     """Raw HSE06 derivatives at the supplied density and squared gradient."""
-    return _coefficients(rho, sigma, 428, libxc, order, density_threshold, (alpha, omega, omega))
+    return range_coefficients(rho, sigma, Hybrid("hse", 0., alpha, omega), libxc, order, density_threshold)
+
+
+def range_coefficients(rho, sigma, model, libxc, order, density_threshold):
+    fid, params = model.libxc
+    return _coefficients(rho, sigma, fid, libxc, order, density_threshold, params)
 
 
 def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., functional="pbe"):
@@ -188,6 +201,41 @@ def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., f
     x = _coefficients(rho, sigma, ix, libxc, order, density_threshold)
     c = _coefficients(rho, sigma, ic, libxc, order, density_threshold)
     return tuple((1-alpha)*left + right for left, right in zip(x, c))
+
+
+def lr_sigma_floor(name):
+    """Regularize HSE06 and roundoff at stationary points of LC-wPBE (Libxc 478)."""
+    if name == "hse":
+        return HSE_SIGMA_FLOOR
+    if name in ("rsh", "lc_wpbe"):
+        return 1.e-20
+    return 0.
+
+
+def scalar_gga(rho, sigma, functional, libxc=None, *, order=2, ground=False):
+    """Scalar vxc/fxc/kxc and d(sigma_eff)/d(sigma) for the same local model.
+
+    PBE ground and response share the low-gradient switch. HSE06 LR uses
+    the ABACUS floor only in the argument to Libxc, preserving explicit gradients.
+    """
+    if isinstance(functional, Hybrid) and functional.name != "pbe0":
+        floor = 0. if ground else lr_sigma_floor(functional.name)
+        mask = sigma > floor if floor else True
+        s = np.maximum(sigma, floor) if floor else sigma
+        # Some LRC PBE models have divergent KXC below the SCF density cutoff.
+        # Use the same vacuum domain for all their response orders.
+        cutoff = 1e-14 if functional.name == "hse" and order > 1 else 1e-10
+        fields = range_coefficients(rho, s, functional, libxc, order, cutoff)
+        return fields, mask
+    alpha = functional.full if isinstance(functional, Hybrid) else 0.
+    if not ground and isinstance(functional, Hybrid):
+        # Keep the Libxc PBE0 LR convention used by finite-Q and native DDH.
+        return pbe_coefficients(rho, sigma, libxc, order, 1.e-14, alpha=alpha), True
+    active = (rho > 1.e-6) & (sigma >= 1.e-10)
+    fields = pbe_coefficients(abs(rho), np.where(active, sigma, 0.), libxc, order, 1.e-10, alpha=alpha)
+    # Differentiating the switch within a smooth interval removes every
+    # derivative containing at least one sigma index on its inactive branch.
+    return tuple(f if i in (0, 2, 5) else np.where(active, f, 0.) for i, f in enumerate(fields)), active
 
 
 def pbe_derivatives(rho, sigma, libxc=None, *, alpha=0., functional="pbe"):

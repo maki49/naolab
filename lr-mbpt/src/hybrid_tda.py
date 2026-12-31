@@ -1,4 +1,4 @@
-"""Closed-shell real Gamma TDA with RI exchange and a Libxc HSE06 response."""
+"""Real Gamma grid, RI exchange and the closed-shell TDA comparison driver."""
 
 import argparse
 from pathlib import Path
@@ -6,67 +6,26 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from abacus_io import (cell_geometry, load_orbitals, read_charge_mesh, read_gamma_wavefunctions,
-                       read_input, read_stru, read_upf_header, require_core_free_pseudo)
+from abacus_io import load_orbitals
 from ao import density as ao_density, vlocal
 from ao.domain import GammaGridDomain
 from linalg import hermitian_eigenpairs
 from linalg.parallel import configure_device, get_comm, root_call
 from ri.integrals import ri_tables
 from ri.options import add_low_rank_argument, check_mode, ri_options
-from xc import gga_response, hse_derivatives
-from lr.gamma_force import GammaOrbitals
+from xc import gga_response
+from xc.hybrids import HYBRIDS, hybrid
+from xc.libxc import scalar_gga
+from lr.gamma_force import load_case
 from lr.gamma_exchange import GammaExchange, transition_field
 from lr.solvers import SOLVERS, casida_roots
 
 
-def load_case(repo, work):
-    suffix = read_input(work / "INPUT").get("suffix", "ABACUS")
-    out = work / f"OUT.{suffix}"
-    inp = read_input(out / "INPUT.info")
-    kernel = inp["dft_functional"].lower()
-    ks = inp["esolver_type"].lower() == "ksdft"
-    if kernel not in ("hf", "hse") or inp["gamma_only"] != "1" or inp["nspin"] != "1":
-        raise ValueError("Expected closed-shell Gamma-point HF or HSE orbitals")
-    if not ks and (inp["xc_kernel"].lower() != kernel or inp["lr_target_spin"] != "singlet"
-                   or int(inp["nocc"]) != -1 or inp["bse_tda"] != "tda" or inp["lr_unrestricted"] != "0"):
-        raise ValueError("The native reference must use a matched, restricted singlet TDA kernel")
-    structure = read_stru(work / "STRU")
-    lattice, positions, species = cell_geometry(structure)
-    elements = structure["species"]
-    auxiliary = tuple(work / el["abfs_file"] for el in elements if "abfs_file" in el)
-    upf = [str(work / inp.get("pseudo_dir", ".") / el["pp_file"]) for el in elements]
-    charges = None
-    if kernel == "hse":
-        for path in upf:
-            require_core_free_pseudo(path)
-        charges = np.array([float(read_upf_header(path)["z_valence"]) for path in upf])[species]
-    orbital_dir = work / inp.get("orbital_dir", (repo / "tests/PP_ORB").resolve())
-    orbitals = [str(orbital_dir / el["orb_file"]) for el in elements]
-    log = (out / "running_scf.log").read_text()
-    if "#SCF IS CONVERGED#" not in log:
-        raise ValueError("A converged ground state is required")
-    mesh = read_charge_mesh(log)
-    c, e, occ = read_gamma_wavefunctions(out / "wf_nao.txt")
-    if ks:
-        inp["nvirt"] = len(e)-np.count_nonzero(occ > 1.)
-    return GammaOrbitals(lattice, positions, species, orbitals, upf, charges, mesh, c, e, occ, inp, auxiliary, out)
+class GammaGrid:
+    """One real Gamma AO layout and one RI interaction shared by all spin channels."""
 
-
-class WaterTDA:
-    """One fixed-geometry, closed-shell singlet HF/HSE Gamma response operator."""
-
-    def __init__(self, repo, work, libxc=None, **options):
-        self._init(load_case(repo, work), libxc, **options)
-
-    @classmethod
-    def from_orbitals(cls, g, libxc=None, **options):
-        system = cls.__new__(cls)
-        system._init(g, libxc, **options)
-        return system
-
-    def _init(self, g, libxc, *, nvirt=None, device="cpu", comm=None, distributed=False,
-              exchange_device=None, exchange_backend="libri", low_rank_exchange="off", radial=None):
+    def __init__(self, g, *, device="cpu", comm=None, distributed=False, exchange_device=None,
+                 exchange_backend="libri", low_rank_exchange="off", radial=None):
         self.comm = get_comm(comm)
         configure_device(self.comm, device)
         self.out, self.radial = g.out, radial
@@ -79,42 +38,22 @@ class WaterTDA:
         self.lattice, self.positions, self.species = g.lattice, g.sites, g.species
         self.auxiliary_files = list(g.auxiliary)
         self.orbital_files = g.orbital_files
-        basis = load_orbitals(g.orbital_files)
+        basis = self.basis = load_orbitals(g.orbital_files)
         self.nao_per_atom = [len(basis.orbital_indices(it)) for it in g.species]
         self.distributed = distributed
         self.domain = GammaGridDomain(g.mesh, self.comm if distributed else None)
         self.block_size = int(inp["nb2d"]) or 8
         self.grid = self.domain.integrator(self.lattice, self.positions, g.species, basis, device, block_size=self.block_size)
-        c, eps, occupations = g.c, g.e, g.occ
-        nocc = np.count_nonzero(occupations > 1.)
-        if nvirt is None:
-            nvirt = int(inp["nvirt"])
-        if not isinstance(nvirt, (int, np.integer)):
-            raise ValueError("nvirt must be a positive integer")
-        np.testing.assert_allclose(occupations[:nocc], 2., atol=1e-8)
-        np.testing.assert_allclose(occupations[nocc:], 0., atol=1e-8)
-        if sum(self.nao_per_atom) != c.shape[0] or not 0 < nvirt <= len(eps) - nocc:
-            raise ValueError("Wavefunction AO layout or band window mismatch")
-        self.occ = c[:, :nocc]
-        self.virt = c[:, nocc:nocc+nvirt]
-        self.gaps = eps[None, nocc:nocc+nvirt] - eps[:nocc, None]
-        self.coulomb, self.ig = self.domain.gamma_kernels(self.lattice, float(inp["ecutrho"]),
-                                                          gradient=self.kernel == "hse")
-        self.coulomb *= 2  # Closed-shell singlet.
-        self.alpha = float(inp["exx_erfc_alpha"] if self.kernel == "hse" else inp["exx_fock_alpha"])
-        self.omega = float(inp["exx_erfc_omega"]) if self.kernel == "hse" else 0.
-        if self.kernel == "hse":
-            row, col = self.domain.ao_axes(self.grid, self.occ)
-            rho = ao_density(self.grid, 2*row @ col.T, symmetric=True)
-            rho *= occupations.sum() / (self.domain.sum(rho.sum())*self.grid.grid_weight)
-            self.grad0 = self.gradient(self.domain.rfftn(rho))
-            sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
-            self.vs, self.rr, self.rs, self.ss = hse_derivatives(rho, sigma, self.alpha, self.omega, libxc)
-        self.c_threshold = float(inp["exx_c_threshold"])
-        self.v_threshold = float(inp["exx_v_threshold"])
+        self.model = hybrid(self.kernel, inp) if self.kernel in HYBRIDS else self.kernel
+        self.alpha = self.model.scale if self.kernel in HYBRIDS else 0.
+        self.omega = self.model.omega if self.kernel in HYBRIDS else 0.
+        self.c_threshold = float(inp.get("exx_c_threshold", 0.))
+        self.v_threshold = float(inp.get("exx_v_threshold", 0.))
 
     def exchange(self, source, *, derivatives=False, symmetry_derivatives=False):
         """Build the exchange operator with the same AO ownership as Gint."""
+        if not self.alpha:
+            return None
         if self.low_rank_exchange != "all":
             from pylri import RIExchange
         if source not in ("files", "memory"):
@@ -168,10 +107,56 @@ class WaterTDA:
     def divergence(self, flux):
         return self.domain.irfftn(np.einsum("...i,...i->...", self.ig, self.domain.rfftn(flux)))
 
+
+class WaterTDA(GammaGrid):
+    """One fixed-geometry, closed-shell singlet HF/HSE Gamma response operator."""
+
+    def __init__(self, repo, work, libxc=None, **options):
+        self._init(load_case(repo, work), libxc, **options)
+
+    @classmethod
+    def from_orbitals(cls, g, libxc=None, **options):
+        system = cls.__new__(cls)
+        system._init(g, libxc, **options)
+        return system
+
+    def _init(self, g, libxc, *, nvirt=None, device="cpu", comm=None, distributed=False,
+              exchange_device=None, exchange_backend="libri", low_rank_exchange="off", radial=None):
+        super().__init__(g, device=device, comm=comm, distributed=distributed, radial=radial,
+                         exchange_device=exchange_device, exchange_backend=exchange_backend,
+                         low_rank_exchange=low_rank_exchange)
+        inp = g.fields
+        c, eps, occupations = g.c, g.e, g.occ
+        if c.ndim != 2 or self.kernel == "lda":
+            raise ValueError("Use GammaForce for LDA or spin-polarized references")
+        nocc = np.count_nonzero(occupations > 1.)
+        if nvirt is None:
+            nvirt = int(inp.get("nvirt", len(eps)-nocc))
+        if not isinstance(nvirt, (int, np.integer)):
+            raise ValueError("nvirt must be a positive integer")
+        np.testing.assert_allclose(occupations[:nocc], 2., atol=1e-8)
+        np.testing.assert_allclose(occupations[nocc:], 0., atol=1e-8)
+        if sum(self.nao_per_atom) != c.shape[0] or not 0 < nvirt <= len(eps) - nocc:
+            raise ValueError("Wavefunction AO layout or band window mismatch")
+        self.occ = c[:, :nocc]
+        self.virt = c[:, nocc:nocc+nvirt]
+        self.gaps = eps[None, nocc:nocc+nvirt] - eps[:nocc, None]
+        self.coulomb, self.ig = self.domain.gamma_kernels(self.lattice, float(inp["ecutrho"]),
+                                                          gradient=self.kernel != "hf")
+        self.coulomb *= 2  # Closed-shell singlet.
+        if self.kernel != "hf":
+            row, col = self.domain.ao_axes(self.grid, self.occ)
+            rho = ao_density(self.grid, 2*row @ col.T, symmetric=True)
+            rho *= occupations.sum() / (self.domain.sum(rho.sum())*self.grid.grid_weight)
+            self.grad0 = self.gradient(self.domain.rfftn(rho))
+            sigma = np.einsum("...i,...i->...", self.grad0, self.grad0)
+            fields, _ = scalar_gga(rho, sigma, self.model, libxc)
+            self.vs, self.rr, self.rs, self.ss = fields[1:]
+
     def local_potential(self, rho):
         rg = self.domain.rfftn(rho)
         potential = self.domain.irfftn(self.coulomb*rg)
-        if self.kernel == "hse":
+        if self.kernel != "hf":
             grad = self.gradient(rg)
             potential += 4*gga_response(rho, grad, self.grad0, (self.vs, self.rr, self.rs, self.ss), self.divergence)
         return potential
@@ -191,7 +176,7 @@ class WaterTDA:
         virt = self.virt[self.grid.cols] if self.distributed else self.virt
         p = occ @ amplitude @ virt.T
         potential = self.local_potential(ao_density(self.grid, p))
-        k = transition_field(exchange, p, self.occ, amplitude, self.virt)
+        k = transition_field(exchange, p, self.occ, amplitude, self.virt) if exchange else 0.
         h = vlocal(self.grid, potential) + self.alpha*k
         return (self.gaps*amplitude + self.domain.sum(occ.T @ h @ virt)).ravel()
 

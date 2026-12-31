@@ -17,9 +17,11 @@ def main():
     parser.add_argument("--checkpoint", help="Save accepted steps to this NPZ")
     parser.add_argument("--resume", action="store_true", help="Continue from --checkpoint")
     parser.add_argument("--libxc")
-    parser.add_argument("--target", type=int, help="Initial zero-based singlet TDA root")
+    parser.add_argument("--target", type=int, help="Initial zero-based TDA root")
     parser.add_argument("--nroots", type=int)
-    parser.add_argument("--nvirt", type=int)
+    parser.add_argument("--nocc", type=int, nargs="+", help="Occupied counts, one or up down")
+    parser.add_argument("--nvirt", type=int, nargs="+", help="Virtual counts, one or up down")
+    parser.add_argument("--unrestricted", action="store_true", default=None)
     parser.add_argument("--lr-tol", type=float)
     parser.add_argument("--casida-solver", choices=("direct", "iterative"))
     parser.add_argument("--z-solver", choices=("direct", "iterative"))
@@ -27,7 +29,7 @@ def main():
     parser.add_argument("--degen-mode", choices=("state", "average", "jt"))
     parser.add_argument("--degen-thr", type=float, help="Maximum group width in Ry")
     args = {k: v for k, v in vars(parser.parse_args()).items() if v is not None}
-    lr = {"nroots", "nvirt", "lr_tol", "degen_mode", "degen_thr", "casida_solver", "z_solver", "distributed"}
+    lr = {"nroots", "nocc", "nvirt", "unrestricted", "lr_tol", "degen_mode", "degen_thr", "casida_solver", "z_solver", "distributed"}
     if "target" not in args and lr & args.keys():
         parser.error("LR options require --target")
     if args["resume"] and "checkpoint" not in args:
